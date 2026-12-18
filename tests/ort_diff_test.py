@@ -85,6 +85,13 @@ supported v3 operator and real pinned model:
     Cout=96, asymmetric pads, output_padding, output_shape) & 1D (s=1, s=2 kF=4, H-transposed
     9<=kF<=16, dense s=4/s=8 non-32-aligned phase widths, s=32 direct-reshape), and multi-op
     encoder-decoder UNet & face/landmark chains
+  - Audio / TTS neural vocoder ops (M19): Sin & Cos (4D/3D/2D over [-pi, pi] & wide [-6pi, 6pi],
+    plus Snake1d x + (1/alpha)*Sin(alpha*x)^2 at alpha=0.75 & 2.0), Pad(mode="reflect") (3D pL=1/pR=0
+    & pL=3/pR=2, 4D H/W/H+W, zero-pad identity, extreme FP16 magnitudes & subnormals at literal 0 ULP,
+    plus fail-closed rejects), dilated 1D Conv (general path, blocked-32 fast path, 9<=K<=16 k=11 d=3,
+    depthwise, bias/no-bias, SAME_UPPER/SAME_LOWER, plus dilations=[0] reject), scalable ConvTranspose1D
+    (Kokoro s=6 & s=10 blocked-32 flatten fast path, chunked trBackNd kFx0=10 qConvX=160 > 128), and
+    end-to-end multi-op ISTFTNet ResBlock chain
 """
 
 from __future__ import annotations
@@ -657,6 +664,7 @@ def verify_case_multi(
     validate_hwx: bool = False,
     check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
     targets: Sequence[str] = ("h16", "h17"),
+    ort_model_bytes: Optional[bytes] = None,
 ) -> str:
     do_validate = validate_hwx or (check_tasks is not None)
     with tempfile.TemporaryDirectory(prefix="vane_ort_diff_") as td:
@@ -668,7 +676,13 @@ def verify_case_multi(
             mpath = work / "model.onnx"
             mpath.write_bytes(model_bytes)
 
-        ort_outs = run_ort(mpath, {k: v for k, v in feeds})
+        if ort_model_bytes is not None:
+            ort_mpath = work / "ort_ref.onnx"
+            ort_mpath.write_bytes(ort_model_bytes)
+        else:
+            ort_mpath = mpath
+
+        ort_outs = run_ort(ort_mpath, {k: v for k, v in feeds})
         assert len(ort_outs) == len(out_shapes), (
             f"{label}: expected {len(out_shapes)} ORT outputs, got {len(ort_outs)}"
         )
@@ -799,6 +813,7 @@ def verify_case(
     validate_hwx: bool = False,
     check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
     targets: Sequence[str] = ("h16", "h17"),
+    ort_model_bytes: Optional[bytes] = None,
 ) -> str:
     return verify_case_multi(
         label,
@@ -818,6 +833,7 @@ def verify_case(
         validate_hwx=validate_hwx,
         check_tasks=check_tasks,
         targets=targets,
+        ort_model_bytes=ort_model_bytes,
     )
 
 
@@ -1293,6 +1309,7 @@ def main() -> int:
         validate_hwx: bool = False,
         check_tasks: Optional[Callable[[Dict[str, int]], None]] = None,
         targets: Sequence[str] = ("h16", "h17"),
+        ort_model_bytes: Optional[bytes] = None,
     ) -> None:
         info = verify_case(
             label,
@@ -1312,6 +1329,7 @@ def main() -> int:
             validate_hwx=validate_hwx,
             check_tasks=check_tasks,
             targets=targets,
+            ort_model_bytes=ort_model_bytes,
         )
         record(label, info)
 
@@ -6320,6 +6338,472 @@ def main() -> int:
         [1, 8, 8, 8],
         max_abs_limit=3.5e-2,
         rmse_limit=2.0e-2,
+        validate_hwx=True,
+    )
+
+    # ------------------------------------------------------------------
+    # 15. Audio / TTS neural vocoder ops (M19): Sin, Cos, Snake1d,
+    #     Pad(reflect), dilated 1D Conv, scalable ConvTranspose1D, and
+    #     multi-op ISTFTNet ResBlock chain (h16 + h17, validate_hwx=True)
+    # ------------------------------------------------------------------
+    # 15a. Sin & Cos (4D, 3D, 2D over [-pi, pi] & wide [-6pi, 6pi]; ARM64-safe LUT tolerances)
+    pi_val = float(np.pi)
+    m19_trig_shapes = [
+        ("4D", [1, 8, 4, 8]),
+        ("3D", [1, 8, 16]),
+        ("2D", [4, 8]),
+    ]
+    for range_tag, lo, hi, max_lim, rmse_lim in [
+        ("pi", -pi_val, pi_val, 3.5e-2, 1.2e-2),
+        ("6pi", -6.0 * pi_val, 6.0 * pi_val, 1.2e-1, 3.5e-2),
+    ]:
+        for sh_tag, sh in m19_trig_shapes:
+            x_trig = _canon_ne_norm(rng.uniform(lo, hi, sh))
+            for op_name in ("Sin", "Cos"):
+                run_and_record(
+                    f"M19 {op_name} {sh_tag} {sh} [{range_tag}]",
+                    _pb_model(
+                        f"m19_{op_name.lower()}_{sh_tag.lower()}_{range_tag}",
+                        [("x", sh)],
+                        [("y", sh)],
+                        [_pb_node(op_name, "trig", ["x"], ["y"])],
+                        opset=20,
+                    ),
+                    [("x", x_trig)],
+                    sh,
+                    max_abs_limit=max_lim,
+                    rmse_limit=rmse_lim,
+                    validate_hwx=True,
+                )
+
+    # Snake1d pattern: x + (1/alpha) * Sin(alpha * x)^2 with realistic alpha = 0.75 and 2.0
+    m19_snake_x = _canon_ne_norm(rng.uniform(-3.0, 3.0, (1, 8, 16)))
+    for alpha_tag, alpha_val in [("a0p75", 0.75), ("a2p0", 2.0)]:
+        alpha_arr = _canon_ne_norm(np.full((1, 8, 1), alpha_val, dtype=np.float32))
+        inv_alpha_arr = _canon_ne_norm(np.full((1, 8, 1), 1.0 / alpha_val, dtype=np.float32))
+        two_arr = _canon_ne_norm(np.array([2.0], dtype=np.float32))
+        run_and_record(
+            f"M19 Snake1d 3D [1,8,16] alpha={alpha_val}",
+            _pb_model(
+                f"m19_snake1d_{alpha_tag}",
+                [("x", [1, 8, 16])],
+                [("y", [1, 8, 16])],
+                [
+                    _pb_node("Mul", "sn_m1", ["x", "alpha"], ["ax"]),
+                    _pb_node("Sin", "sn_sin", ["ax"], ["sax"]),
+                    _pb_node("Pow", "sn_pow2", ["sax", "two"], ["s2"]),
+                    _pb_node("Mul", "sn_m2", ["s2", "inv_alpha"], ["scaled"]),
+                    _pb_node("Add", "sn_add", ["x", "scaled"], ["y"]),
+                ],
+                initializers=[
+                    ("alpha", alpha_arr),
+                    ("inv_alpha", inv_alpha_arr),
+                    ("two", two_arr),
+                ],
+                opset=20,
+            ),
+            [("x", m19_snake_x)],
+            [1, 8, 16],
+            max_abs_limit=8e-2,
+            rmse_limit=2.5e-2,
+            validate_hwx=True,
+        )
+
+    # 15b. Pad(mode="reflect"): 3D, 4D (H-only, W-only, H+W), zero-pad identity,
+    #      extreme FP16 magnitudes + subnormals (0 ULP exact), and fail-closed rejects
+    m19_pad3 = _canon_ne_norm(rng.uniform(-4.0, 4.0, (1, 4, 8)))
+    m19_pad4 = _canon_ne_norm(rng.uniform(-4.0, 4.0, (1, 4, 5, 6)))
+    for tag, x_arr, in_sh, out_sh, pads in [
+        ("3D_pL1_pR0_kokoro", m19_pad3, [1, 4, 8], [1, 4, 9], [0, 0, 1, 0, 0, 0]),
+        ("3D_pL3_pR2", m19_pad3, [1, 4, 8], [1, 4, 13], [0, 0, 3, 0, 0, 2]),
+        ("4D_H_only", m19_pad4, [1, 4, 5, 6], [1, 4, 8, 6], [0, 0, 1, 0, 0, 0, 2, 0]),
+        ("4D_W_only", m19_pad4, [1, 4, 5, 6], [1, 4, 5, 9], [0, 0, 0, 2, 0, 0, 0, 1]),
+        ("4D_HW", m19_pad4, [1, 4, 5, 6], [1, 4, 10, 9], [0, 0, 2, 2, 0, 0, 3, 1]),
+    ]:
+        run_and_record(
+            f"M19 Pad(reflect) {tag} {in_sh}->{out_sh}",
+            _pb_model(
+                f"m19_pad_reflect_{tag}",
+                [("x", in_sh)],
+                [("y", out_sh)],
+                [_pb_node("Pad", "p", ["x", "pads"], ["y"], [_pb_attr_str("mode", "reflect")])],
+                extra_initializers=[_pb_tensor_i64("pads", pads)],
+                opset=20,
+            ),
+            [("x", x_arr)],
+            out_sh,
+            bit_exact=True,
+            max_abs_limit=0.0,
+            rmse_limit=0.0,
+            validate_hwx=True,
+        )
+
+    # Zero-pad identity (3D & 4D composed with Relu)
+    for tag, x_arr, sh, z_pads in [
+        ("3D", m19_pad3, [1, 4, 8], [0, 0, 0, 0, 0, 0]),
+        ("4D", m19_pad4, [1, 4, 5, 6], [0, 0, 0, 0, 0, 0, 0, 0]),
+    ]:
+        run_and_record(
+            f"M19 Pad(reflect) {tag} zero-pad identity {sh}",
+            _pb_model(
+                f"m19_pad_reflect_zero_{tag}",
+                [("x", sh)],
+                [("y", sh)],
+                [
+                    _pb_node("Pad", "p", ["x", "pads"], ["p0"], [_pb_attr_str("mode", "reflect")]),
+                    _pb_node("Relu", "r", ["p0"], ["y"]),
+                ],
+                extra_initializers=[_pb_tensor_i64("pads", z_pads)],
+                opset=20,
+            ),
+            [("x", x_arr)],
+            sh,
+            bit_exact=True,
+            max_abs_limit=0.0,
+            rmse_limit=0.0,
+            validate_hwx=True,
+        )
+
+    # Extreme FP16 magnitudes (40000.0, -49984.0, +-65504.0, 0.001, +-1e-5, subnormals 0x0001/0x8001/0x03ff)
+    m19_ext_words = np.array(
+        [0x78E2, 0xFA1A, 0x7BFF, 0xFBFF, 0x1419, 0x00A8, 0x80A8, 0x0001, 0x8001, 0x03FF, 0x3C00, 0x0000],
+        dtype=np.uint16,
+    )
+    m19_pad3_ext = np.resize(m19_ext_words, (1, 4, 8)).view("<f2").copy()
+    m19_pad4_ext = np.resize(m19_ext_words, (1, 4, 5, 6)).view("<f2").copy()
+    run_and_record(
+        "M19 Pad(reflect) Extreme FP16 Magnitudes & Subnormals 3D [1,4,8]->[1,4,13]",
+        _pb_model(
+            "m19_pad_reflect_ext_3d",
+            [("x", [1, 4, 8])],
+            [("y", [1, 4, 13])],
+            [_pb_node("Pad", "p", ["x", "pads"], ["y"], [_pb_attr_str("mode", "reflect")])],
+            extra_initializers=[_pb_tensor_i64("pads", [0, 0, 3, 0, 0, 2])],
+            opset=20,
+        ),
+        [("x", m19_pad3_ext)],
+        [1, 4, 13],
+        bit_exact=True,
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M19 Pad(reflect) Extreme FP16 Magnitudes & Subnormals 4D [1,4,5,6]->[1,4,9,9]",
+        _pb_model(
+            "m19_pad_reflect_ext_4d",
+            [("x", [1, 4, 5, 6])],
+            [("y", [1, 4, 9, 9])],
+            [_pb_node("Pad", "p", ["x", "pads"], ["y"], [_pb_attr_str("mode", "reflect")])],
+            extra_initializers=[_pb_tensor_i64("pads", [0, 0, 2, 2, 0, 0, 2, 1])],
+            opset=20,
+        ),
+        [("x", m19_pad4_ext)],
+        [1, 4, 9, 9],
+        bit_exact=True,
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+
+    # Pad(reflect) fail-closed rejects
+    run_and_record_reject(
+        "M19 Pad(reflect) Reject pL >= W",
+        _pb_model(
+            "m19_pad_reflect_reject_pl_ge_w",
+            [("x", [1, 4, 8])],
+            [("y", [1, 4, 16])],
+            [_pb_node("Pad", "p", ["x", "pads"], ["y"], [_pb_attr_str("mode", "reflect")])],
+            extra_initializers=[_pb_tensor_i64("pads", [0, 0, 8, 0, 0, 0])],
+            opset=20,
+        ),
+        expected_substr="Pad",
+    )
+    run_and_record_reject(
+        "M19 Pad(reflect) Reject non-empty constant_value",
+        _pb_model(
+            "m19_pad_reflect_reject_cv",
+            [("x", [1, 4, 8])],
+            [("y", [1, 4, 9])],
+            [_pb_node("Pad", "p", ["x", "pads", "cv"], ["y"], [_pb_attr_str("mode", "reflect")])],
+            initializers=[("cv", _canon_ne_norm(np.array(1.0, dtype=np.float32)))],
+            extra_initializers=[_pb_tensor_i64("pads", [0, 0, 1, 0, 0, 0])],
+            opset=20,
+        ),
+        expected_substr="Pad",
+    )
+    run_and_record_reject(
+        "M19 Pad Reject unsupported mode='edge'",
+        _pb_model(
+            "m19_pad_reject_edge",
+            [("x", [1, 4, 8])],
+            [("y", [1, 4, 10])],
+            [_pb_node("Pad", "p", ["x", "pads"], ["y"], [_pb_attr_str("mode", "edge")])],
+            extra_initializers=[_pb_tensor_i64("pads", [0, 0, 1, 0, 0, 1])],
+            opset=20,
+        ),
+        expected_substr="Pad",
+    )
+
+    # 15c. Dilated 1D Conv (general, blocked-32 fast path, 9<=K<=16, depthwise, bias/nobias, SAME_UPPER/SAME_LOWER)
+    m19_dconv_cases = [
+        (
+            "general_w12_k3_d3_bias",
+            [1, 4, 12],
+            [8, 4, 3],
+            [1, 8, 12],
+            True,
+            [_pb_attr_ints("kernel_shape", [3]), _pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [3, 3])],
+        ),
+        (
+            "general_w12_k3_d3_nobias",
+            [1, 4, 12],
+            [8, 4, 3],
+            [1, 8, 12],
+            False,
+            [_pb_attr_ints("kernel_shape", [3]), _pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [3, 3])],
+        ),
+        (
+            "fast32_w192_k3_d3",
+            [1, 4, 192],
+            [8, 4, 3],
+            [1, 8, 192],
+            True,
+            [_pb_attr_ints("kernel_shape", [3]), _pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [3, 3])],
+        ),
+        (
+            "fast32_w160_k7_d5",
+            [1, 4, 160],
+            [8, 4, 7],
+            [1, 8, 160],
+            True,
+            [_pb_attr_ints("kernel_shape", [7]), _pb_attr_ints("dilations", [5]), _pb_attr_ints("pads", [15, 15])],
+        ),
+        (
+            "largek_w96_k11_d3_kokoro",
+            [1, 4, 96],
+            [8, 4, 11],
+            [1, 8, 96],
+            True,
+            [_pb_attr_ints("kernel_shape", [11]), _pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [15, 15])],
+        ),
+        (
+            "dw_g8_w18_k3_d3",
+            [1, 8, 18],
+            [8, 1, 3],
+            [1, 8, 18],
+            True,
+            [
+                _pb_attr_int("group", 8),
+                _pb_attr_ints("kernel_shape", [3]),
+                _pb_attr_ints("dilations", [3]),
+                _pb_attr_ints("pads", [3, 3]),
+            ],
+        ),
+        (
+            "valid_w18_k3_d3",
+            [1, 4, 18],
+            [8, 4, 3],
+            [1, 8, 12],
+            False,
+            [_pb_attr_ints("dilations", [3]), _pb_attr_str("auto_pad", "VALID")],
+            None,
+        ),
+        # ORT's CPU Conv rejects dilation > 1 with auto_pad=SAME_{UPPER,LOWER}; compare Vane's
+        # auto_pad lowering against ORT executing the exact equivalent explicit pads=[3, 3].
+        (
+            "same_upper_w18_k3_d3",
+            [1, 4, 18],
+            [8, 4, 3],
+            [1, 8, 18],
+            True,
+            [_pb_attr_ints("dilations", [3]), _pb_attr_str("auto_pad", "SAME_UPPER")],
+            [_pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [3, 3])],
+        ),
+        (
+            "same_lower_w18_k3_d3",
+            [1, 4, 18],
+            [8, 4, 3],
+            [1, 8, 18],
+            False,
+            [_pb_attr_ints("dilations", [3]), _pb_attr_str("auto_pad", "SAME_LOWER")],
+            [_pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [3, 3])],
+        ),
+    ]
+    for item in m19_dconv_cases:
+        if len(item) == 6:
+            tag, in_sh, w_sh, out_sh, with_bias, attrs = item
+            ort_attrs = None
+        else:
+            tag, in_sh, w_sh, out_sh, with_bias, attrs, ort_attrs = item
+        dc_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, in_sh))
+        dc_w = _canon_ne_norm(rng.uniform(-0.25, 0.25, w_sh))
+        inits = [("w", dc_w)]
+        ins = ["x", "w"]
+        if with_bias:
+            dc_b = _canon_ne_norm(rng.uniform(-0.2, 0.2, (out_sh[1],)))
+            inits.append(("b", dc_b))
+            ins.append("b")
+        ort_ref_bytes = (
+            _pb_model(
+                f"m19_dconv1d_{tag}_ort_ref",
+                [("x", in_sh)],
+                [("y", out_sh)],
+                [_pb_node("Conv", "dc", ins, ["y"], ort_attrs)],
+                initializers=inits,
+                opset=20,
+            )
+            if ort_attrs is not None
+            else None
+        )
+        run_and_record(
+            f"M19 Dilated Conv1D {tag} {in_sh}->{out_sh}",
+            _pb_model(
+                f"m19_dconv1d_{tag}",
+                [("x", in_sh)],
+                [("y", out_sh)],
+                [_pb_node("Conv", "dc", ins, ["y"], attrs)],
+                initializers=inits,
+                opset=20,
+            ),
+            [("x", dc_x)],
+            out_sh,
+            max_abs_limit=4e-3,
+            rmse_limit=1e-3,
+            validate_hwx=True,
+            ort_model_bytes=ort_ref_bytes,
+        )
+
+    # Dilated 1D Conv fail-closed reject (dilations = [0])
+    run_and_record_reject(
+        "M19 Dilated Conv1D Reject dilations=[0]",
+        _pb_model(
+            "m19_dconv1d_reject_d0",
+            [("x", [1, 4, 12])],
+            [("y", [1, 8, 12])],
+            [_pb_node("Conv", "dc", ["x", "w"], ["y"], [_pb_attr_ints("dilations", [0])])],
+            initializers=[("w", _canon_ne_norm(rng.uniform(-0.25, 0.25, (8, 4, 3))))],
+            opset=20,
+        ),
+        expected_substr="dilation",
+    )
+
+    # 15d. Scalable ConvTranspose1D (Kokoro s=6 & s=10 blocked-32 flatten + chunked trBackNd qConvX=160>128)
+    m19_ct1_cases = [
+        (
+            "kokoro_s6_k12_q64_fast32",
+            [1, 4, 64],
+            [4, 8, 12],
+            [1, 8, 384],
+            [_pb_attr_ints("strides", [6]), _pb_attr_ints("pads", [3, 3])],
+        ),
+        (
+            "kokoro_s10_k20_q64_fast32",
+            [1, 4, 64],
+            [4, 8, 20],
+            [1, 8, 640],
+            [_pb_attr_ints("strides", [10]), _pb_attr_ints("pads", [5, 5])],
+        ),
+        (
+            "chunked_trback_kfx10_s3_q160",
+            [1, 4, 160],
+            [4, 8, 30],
+            [1, 8, 480],
+            [_pb_attr_ints("strides", [3]), _pb_attr_ints("pads", [13, 14])],
+        ),
+    ]
+    for tag, in_sh, w_sh, out_sh, attrs in m19_ct1_cases:
+        ct_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, in_sh))
+        ct_w = _canon_ne_norm(rng.uniform(-0.2, 0.2, w_sh))
+        ct_b = _canon_ne_norm(rng.uniform(-0.2, 0.2, (out_sh[1],)))
+        run_and_record(
+            f"M19 Scalable ConvTranspose1D {tag} {in_sh}->{out_sh}",
+            _pb_model(
+                f"m19_ct1d_{tag}",
+                [("x", in_sh)],
+                [("y", out_sh)],
+                [_pb_node("ConvTranspose", "ct1d", ["x", "w", "b"], ["y"], attrs)],
+                initializers=[("w", ct_w), ("b", ct_b)],
+                opset=20,
+            ),
+            [("x", ct_x)],
+            out_sh,
+            max_abs_limit=4e-3,
+            rmse_limit=1e-3,
+            validate_hwx=True,
+        )
+
+    # 15e. Multi-op ISTFTNet ResBlock chain:
+    #      ConvTranspose1d(s=6) -> Snake1d(Mul+Sin+Pow2+Mul+Add)
+    #      -> Dilated Conv1d(k=7,d=3) -> Dilated Conv1d(k=11,d=5)
+    #      -> Pad(reflect,[1,0]) -> Conv1d(k=7)
+    istft_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, (1, 4, 10)))
+    istft_alpha = _canon_ne_norm(rng.uniform(0.6, 1.8, (1, 8, 1)))
+    istft_inv_alpha = _canon_ne_norm(1.0 / istft_alpha.astype(np.float32))
+    istft_inits = [
+        ("w_up", _canon_ne_norm(rng.uniform(-0.2, 0.2, (4, 8, 12)))),
+        ("b_up", _canon_ne_norm(rng.uniform(-0.15, 0.15, (8,)))),
+        ("alpha", istft_alpha),
+        ("inv_alpha", istft_inv_alpha),
+        ("two", _canon_ne_norm(np.array([2.0], dtype=np.float32))),
+        ("w_d3", _canon_ne_norm(rng.uniform(-0.18, 0.18, (8, 8, 7)))),
+        ("b_d3", _canon_ne_norm(rng.uniform(-0.15, 0.15, (8,)))),
+        ("w_d5", _canon_ne_norm(rng.uniform(-0.15, 0.15, (8, 8, 11)))),
+        ("b_d5", _canon_ne_norm(rng.uniform(-0.15, 0.15, (8,)))),
+        ("w_out", _canon_ne_norm(rng.uniform(-0.18, 0.18, (4, 8, 7)))),
+        ("b_out", _canon_ne_norm(rng.uniform(-0.15, 0.15, (4,)))),
+    ]
+    istft_nodes = [
+        _pb_node(
+            "ConvTranspose",
+            "up",
+            ["x", "w_up", "b_up"],
+            ["h0"],
+            [_pb_attr_ints("strides", [6]), _pb_attr_ints("pads", [3, 3])],
+        ),
+        _pb_node("Mul", "sn_m1", ["h0", "alpha"], ["sn1"]),
+        _pb_node("Sin", "sn_sin", ["sn1"], ["sn2"]),
+        _pb_node("Pow", "sn_p2", ["sn2", "two"], ["sn3"]),
+        _pb_node("Mul", "sn_m2", ["sn3", "inv_alpha"], ["sn4"]),
+        _pb_node("Add", "sn_add", ["h0", "sn4"], ["h1"]),
+        _pb_node(
+            "Conv",
+            "dc_k7_d3",
+            ["h1", "w_d3", "b_d3"],
+            ["h2"],
+            [_pb_attr_ints("kernel_shape", [7]), _pb_attr_ints("dilations", [3]), _pb_attr_ints("pads", [9, 9])],
+        ),
+        _pb_node(
+            "Conv",
+            "dc_k11_d5",
+            ["h2", "w_d5", "b_d5"],
+            ["h3"],
+            [_pb_attr_ints("kernel_shape", [11]), _pb_attr_ints("dilations", [5]), _pb_attr_ints("pads", [25, 25])],
+        ),
+        _pb_node("Pad", "ref_pad", ["h3", "ref_pads"], ["h4"], [_pb_attr_str("mode", "reflect")]),
+        _pb_node(
+            "Conv",
+            "conv_post",
+            ["h4", "w_out", "b_out"],
+            ["y"],
+            [_pb_attr_ints("kernel_shape", [7]), _pb_attr_ints("strides", [1]), _pb_attr_ints("pads", [3, 2])],
+        ),
+    ]
+    run_and_record(
+        "M19 ISTFTNet ResBlock Chain (ConvT1D s=6 -> Snake1d -> Dilated Conv1D k=7,d=3 & k=11,d=5 -> Pad reflect -> Conv1D k=7)",
+        _pb_model(
+            "m19_istftnet_resblock_chain",
+            [("x", [1, 4, 10])],
+            [("y", [1, 4, 60])],
+            istft_nodes,
+            initializers=istft_inits,
+            extra_initializers=[_pb_tensor_i64("ref_pads", [0, 0, 1, 0, 0, 0])],
+            opset=20,
+        ),
+        [("x", istft_x)],
+        [1, 4, 60],
+        max_abs_limit=4e-2,
+        rmse_limit=1.5e-2,
         validate_hwx=True,
     )
 
