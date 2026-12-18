@@ -1558,6 +1558,7 @@ private theorem collectStaticFp16Env_sub
           simp only [hNe, Bool.false_eq_true, ↓reduceIte] at hLu
           exact collectStaticFp16Env_sub hRel rest tail h2 nm tv hLu
 
+set_option maxHeartbeats 400000 in
 private theorem evalOnnxNodeExtended_foldable_lift
     {opset : Int} {st : LowerState} {evalSt : OnnxEvalState} {envCore : Env CoreQuantScalar}
     {nd : OnnxNode} {fp16Ins : List String} {localEnv : OnnxValEnv} {stLocal' : OnnxEvalState}

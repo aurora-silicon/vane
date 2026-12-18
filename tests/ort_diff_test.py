@@ -75,6 +75,16 @@ supported v3 operator and real pinned model:
     without bias), chunked 3D transpose (M > 128), non-32-aligned W flatten, arbitrary-rank
     Unsqueeze/Squeeze/Split, 5D QKV unpack view-chain collapsing, and selective 0-ULP
     channels-first lifting (large MatMul, Erf-GELU MLP, and raw tokens-first 1-block ViT)
+  - Vision & dense-prediction ops (M18): LeakyRelu (4D default/custom alpha, 3D), Elu
+    (4D default/custom alpha), Swish (opset 24 alpha=1.0 default/explicit + alpha=1.5 reject),
+    Abs (4D/3D, 0 ULP bit-exact), Exp (4D bounded [-3, 3]), PRelu (4D [C,1,1]/[1,C,1,1]/[1],
+    3D [C,1], 2D [4,8] + non-standard 'PReLU' reject), InstanceNormalization (4D/3D with
+    affine scale/B & eps=1e-5), Resize (4D nearest 2x scales with PyTorch cubic_coeff_a &
+    empty F32 roi, 4D nearest 4x sizes, 4D linear 2x half_pixel/pytorch_half_pixel/asymmetric,
+    3D nearest & linear 2x), ConvTranspose 2D (s=1, s=2 dense/depthwise with bias, SOK-split
+    Cout=96, asymmetric pads, output_padding, output_shape) & 1D (s=1, s=2 kF=4, H-transposed
+    9<=kF<=16, dense s=4/s=8 non-32-aligned phase widths, s=32 direct-reshape), and multi-op
+    encoder-decoder UNet & face/landmark chains
 """
 
 from __future__ import annotations
@@ -5605,6 +5615,712 @@ def main() -> int:
         "M17B INT64 Overflow Reject Div(INT64_MIN,-1)",
         m_i64_div_ovf,
         expected_substr="overflows signed 64-bit integer range",
+    )
+
+    # =========================================================================
+    # 14. Vision & Dense-Prediction ONNX Operators (M18)
+    # =========================================================================
+    # 14a. LeakyRelu (4D default alpha=0.01, 4D custom alpha=0.2, 3D)
+    m18_x4 = _canon_ne_norm(rng.uniform(-2.5, 2.5, (1, 8, 4, 8)))
+    m18_x3 = _canon_ne_norm(rng.uniform(-2.5, 2.5, (1, 8, 16)))
+    m18_x2 = _canon_ne_norm(rng.uniform(-2.5, 2.5, (4, 8)))
+
+    run_and_record(
+        "M18 LeakyRelu 4D default alpha=0.01 [1,8,4,8]",
+        _pb_model(
+            "m18_leaky_relu_4d_def",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("LeakyRelu", "lr", ["x"], ["y"])],
+            opset=20,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        max_ulp_limit=1,
+        max_abs_limit=1e-3,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 LeakyRelu 4D custom alpha=0.2 [1,8,4,8]",
+        _pb_model(
+            "m18_leaky_relu_4d_0p2",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("LeakyRelu", "lr", ["x"], ["y"], [_pb_attr_float("alpha", 0.2)])],
+            opset=20,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        max_ulp_limit=1,
+        max_abs_limit=1e-3,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 LeakyRelu 3D alpha=0.1 [1,8,16]",
+        _pb_model(
+            "m18_leaky_relu_3d",
+            [("x", [1, 8, 16])],
+            [("y", [1, 8, 16])],
+            [_pb_node("LeakyRelu", "lr", ["x"], ["y"], [_pb_attr_float("alpha", 0.1)])],
+            opset=20,
+        ),
+        [("x", m18_x3)],
+        [1, 8, 16],
+        max_ulp_limit=1,
+        max_abs_limit=1e-3,
+        validate_hwx=True,
+    )
+
+    # 14b. Elu (4D default alpha=1.0, 4D custom alpha=0.5; aarch64-safe LUT tolerances)
+    run_and_record(
+        "M18 Elu 4D default alpha=1.0 [1,8,4,8]",
+        _pb_model(
+            "m18_elu_4d_def",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Elu", "elu", ["x"], ["y"])],
+            opset=20,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        max_abs_limit=2.5e-2,
+        rmse_limit=6e-3,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Elu 4D custom alpha=0.5 [1,8,4,8]",
+        _pb_model(
+            "m18_elu_4d_0p5",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Elu", "elu", ["x"], ["y"], [_pb_attr_float("alpha", 0.5)])],
+            opset=20,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        max_abs_limit=1.5e-2,
+        rmse_limit=4e-3,
+        validate_hwx=True,
+    )
+
+    # 14c. Swish (opset 24: default alpha=1.0, explicit alpha=1.0, and fail-closed alpha=1.5 reject)
+    run_and_record(
+        "M18 Swish 4D opset-24 default alpha=1.0 [1,8,4,8]",
+        _pb_model(
+            "m18_swish_4d_def",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Swish", "sw", ["x"], ["y"])],
+            opset=24,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        max_abs_limit=3e-2,
+        rmse_limit=1.2e-2,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Swish 4D opset-24 explicit alpha=1.0 [1,8,4,8]",
+        _pb_model(
+            "m18_swish_4d_explicit",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Swish", "sw", ["x"], ["y"], [_pb_attr_float("alpha", 1.0)])],
+            opset=24,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        max_abs_limit=3e-2,
+        rmse_limit=1.2e-2,
+        validate_hwx=True,
+    )
+    run_and_record_reject(
+        "M18 Swish Reject opset-24 alpha=1.5",
+        _pb_model(
+            "m18_swish_reject_alpha1p5",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Swish", "sw", ["x"], ["y"], [_pb_attr_float("alpha", 1.5)])],
+            opset=24,
+        ),
+        expected_substr="Swish unsupported alpha bits",
+    )
+
+    # 14d. Abs (4D & 3D, bit-exact 0 ULP)
+    run_and_record(
+        "M18 Abs 4D [1,8,4,8]",
+        _pb_model(
+            "m18_abs_4d",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Abs", "ab", ["x"], ["y"])],
+            opset=20,
+        ),
+        [("x", m18_x4)],
+        [1, 8, 4, 8],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Abs 3D [1,8,16]",
+        _pb_model(
+            "m18_abs_3d",
+            [("x", [1, 8, 16])],
+            [("y", [1, 8, 16])],
+            [_pb_node("Abs", "ab", ["x"], ["y"])],
+            opset=20,
+        ),
+        [("x", m18_x3)],
+        [1, 8, 16],
+        bit_exact=True,
+        validate_hwx=True,
+    )
+
+    # 14e. Exp (4D bounded [-3, 3] so FP16 stays finite; aarch64-safe LUT tolerance)
+    m18_x_exp = _canon_ne_norm(rng.uniform(-3.0, 3.0, (1, 8, 4, 8)))
+    run_and_record(
+        "M18 Exp 4D bounded [-3,3] [1,8,4,8]",
+        _pb_model(
+            "m18_exp_4d",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("Exp", "ex", ["x"], ["y"])],
+            opset=20,
+        ),
+        [("x", m18_x_exp)],
+        [1, 8, 4, 8],
+        max_abs_limit=1.2e-1,
+        rmse_limit=2.5e-2,
+        validate_hwx=True,
+    )
+
+    # 14f. PRelu (official ONNX 'PRelu': 4D [C,1,1], [1,C,1,1], [1], 3D [C,1], 2D [4,8], plus 'PReLU' reject)
+    m18_slope_c = _canon_ne_norm(rng.uniform(-0.35, 0.45, (8,)))
+    m18_slope_s = _canon_ne_norm(np.array([0.25], dtype="<f2"))
+    for tag, x_arr, x_sh, s_arr in [
+        ("4D_C11", m18_x4, [1, 8, 4, 8], m18_slope_c.reshape(8, 1, 1)),
+        ("4D_1C11", m18_x4, [1, 8, 4, 8], m18_slope_c.reshape(1, 8, 1, 1)),
+        ("4D_scalar", m18_x4, [1, 8, 4, 8], m18_slope_s),
+        ("3D_C1", m18_x3, [1, 8, 16], m18_slope_c.reshape(8, 1)),
+        ("2D_4x8", m18_x2, [4, 8], m18_slope_c.reshape(1, 8)),
+    ]:
+        run_and_record(
+            f"M18 PRelu {tag} {x_sh} slope={list(s_arr.shape)}",
+            _pb_model(
+                f"m18_prelu_{tag}",
+                [("x", x_sh)],
+                [("y", x_sh)],
+                [_pb_node("PRelu", "pr", ["x", "slope"], ["y"])],
+                initializers=[("slope", s_arr)],
+                opset=20,
+            ),
+            [("x", x_arr)],
+            x_sh,
+            max_ulp_limit=1,
+            max_abs_limit=1e-3,
+            validate_hwx=True,
+        )
+    run_and_record_reject(
+        "M18 PRelu Reject non-standard 'PReLU' casing",
+        _pb_model(
+            "m18_prelu_bad_case",
+            [("x", [1, 8, 4, 8])],
+            [("y", [1, 8, 4, 8])],
+            [_pb_node("PReLU", "pr", ["x", "slope"], ["y"])],
+            initializers=[("slope", m18_slope_c.reshape(8, 1, 1))],
+            opset=20,
+        ),
+        expected_substr="unsupported ONNX op 'PReLU'",
+    )
+
+    # 14g. InstanceNormalization (4D & 3D with affine scale/B and epsilon=1e-5)
+    m18_in_scale = _canon_ne_norm(rng.uniform(0.5, 1.5, (8,)))
+    m18_in_bias = _canon_ne_norm(rng.uniform(-0.5, 0.5, (8,)))
+    for tag, x_arr, x_sh in [("4D", m18_x4, [1, 8, 4, 8]), ("3D", m18_x3, [1, 8, 16])]:
+        run_and_record(
+            f"M18 InstanceNormalization {tag} {x_sh} eps=1e-5",
+            _pb_model(
+                f"m18_inorm_{tag}",
+                [("x", x_sh)],
+                [("y", x_sh)],
+                [
+                    _pb_node(
+                        "InstanceNormalization",
+                        "inorm",
+                        ["x", "scale", "B"],
+                        ["y"],
+                        [_pb_attr_float("epsilon", 1e-5)],
+                    )
+                ],
+                initializers=[("scale", m18_in_scale), ("B", m18_in_bias)],
+                opset=20,
+            ),
+            [("x", x_arr)],
+            x_sh,
+            max_abs_limit=1.5e-2,
+            rmse_limit=3e-3,
+            validate_hwx=True,
+        )
+
+    # 14h. Resize (4D nearest 2x scales + cubic_coeff_a + empty F32 roi, 4D nearest 4x sizes,
+    #              4D linear 2x half_pixel/pytorch_half_pixel/asymmetric, 3D nearest & linear 2x)
+    m18_r4 = _canon_ne_norm(rng.uniform(-2.0, 2.0, (1, 8, 4, 6)))
+    m18_r4_small = _canon_ne_norm(rng.uniform(-2.0, 2.0, (1, 4, 2, 3)))
+    m18_r3 = _canon_ne_norm(rng.uniform(-2.0, 2.0, (1, 8, 10)))
+
+    run_and_record(
+        "M18 Resize 4D nearest 2x scales (+ cubic_coeff_a & empty F32 roi)",
+        _pb_model(
+            "m18_resize_nn_2x_scales",
+            [("x", [1, 8, 4, 6])],
+            [("y", [1, 8, 8, 12])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "roi", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                        _pb_attr_str("nearest_mode", "round_prefer_floor"),
+                        _pb_attr_float("cubic_coeff_a", -0.75),
+                    ],
+                )
+            ],
+            extra_initializers=[
+                _pb_tensor_f32("roi", np.array([], dtype="<f4")),
+                _pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0, 2.0], dtype="<f4")),
+            ],
+            opset=20,
+        ),
+        [("x", m18_r4)],
+        [1, 8, 8, 12],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Resize 4D nearest 4x via INT64 sizes",
+        _pb_model(
+            "m18_resize_nn_4x_sizes",
+            [("x", [1, 4, 2, 3])],
+            [("y", [1, 4, 8, 12])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "", "sizes"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                    ],
+                )
+            ],
+            extra_initializers=[_pb_tensor_i64("sizes", [1, 4, 8, 12])],
+            opset=20,
+        ),
+        [("x", m18_r4_small)],
+        [1, 4, 8, 12],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    # Exact 0-ULP bit preservation across extreme finite magnitudes (|x| > 32768) & subnormals
+    m18_ext_words = np.array(
+        [0x78E2, 0xFA1A, 0x7BFF, 0xFBFF, 0x1419, 0x00A8, 0x80A8, 0x0001, 0x8001, 0x03FF, 0x3C00, 0x0000],
+        dtype=np.uint16,
+    )
+    m18_ext_4d_2x = np.resize(m18_ext_words, (1, 4, 4, 6)).view("<f2").copy()
+    m18_ext_4d_4x = np.resize(m18_ext_words, (1, 4, 2, 3)).view("<f2").copy()
+    m18_ext_3d_2x = np.resize(m18_ext_words, (1, 4, 10)).view("<f2").copy()
+    run_and_record(
+        "M18 Resize Nearest Extreme Magnitudes 4D 2x",
+        _pb_model(
+            "m18_resize_nn_ext_4d_2x",
+            [("x", [1, 4, 4, 6])],
+            [("y", [1, 4, 8, 12])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                        _pb_attr_str("nearest_mode", "round_prefer_floor"),
+                    ],
+                )
+            ],
+            extra_initializers=[
+                _pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0, 2.0], dtype="<f4")),
+            ],
+            opset=20,
+        ),
+        [("x", m18_ext_4d_2x)],
+        [1, 4, 8, 12],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Resize Nearest Extreme Magnitudes 4D 4x",
+        _pb_model(
+            "m18_resize_nn_ext_4d_4x",
+            [("x", [1, 4, 2, 3])],
+            [("y", [1, 4, 8, 12])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "", "sizes"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                    ],
+                )
+            ],
+            extra_initializers=[_pb_tensor_i64("sizes", [1, 4, 8, 12])],
+            opset=20,
+        ),
+        [("x", m18_ext_4d_4x)],
+        [1, 4, 8, 12],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Resize Nearest Extreme Magnitudes 3D 2x",
+        _pb_model(
+            "m18_resize_nn_ext_3d_2x",
+            [("x", [1, 4, 10])],
+            [("y", [1, 4, 20])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "asymmetric"),
+                        _pb_attr_str("nearest_mode", "floor"),
+                    ],
+                )
+            ],
+            extra_initializers=[
+                _pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0], dtype="<f4")),
+            ],
+            opset=20,
+        ),
+        [("x", m18_ext_3d_2x)],
+        [1, 4, 20],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    for cm, extra_attrs in [
+        ("half_pixel", [_pb_attr_float("cubic_coeff_a", -0.75), _pb_attr_str("nearest_mode", "floor")]),
+        ("pytorch_half_pixel", []),
+        ("asymmetric", []),
+    ]:
+        run_and_record(
+            f"M18 Resize 4D bilinear 2x {cm}",
+            _pb_model(
+                f"m18_resize_lin_2x_{cm}",
+                [("x", [1, 8, 4, 6])],
+                [("y", [1, 8, 8, 12])],
+                [
+                    _pb_node(
+                        "Resize",
+                        "rsz",
+                        ["x", "", "scales"],
+                        ["y"],
+                        [
+                            _pb_attr_str("mode", "linear"),
+                            _pb_attr_str("coordinate_transformation_mode", cm),
+                        ]
+                        + extra_attrs,
+                    )
+                ],
+                extra_initializers=[_pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0, 2.0], dtype="<f4"))],
+                opset=20,
+            ),
+            [("x", m18_r4)],
+            [1, 8, 8, 12],
+            max_abs_limit=3e-3,
+            rmse_limit=6e-4,
+            validate_hwx=True,
+        )
+    run_and_record(
+        "M18 Resize 3D nearest 2x [1,8,10]->[1,8,20]",
+        _pb_model(
+            "m18_resize_3d_nn_2x",
+            [("x", [1, 8, 10])],
+            [("y", [1, 8, 20])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "asymmetric"),
+                        _pb_attr_str("nearest_mode", "floor"),
+                    ],
+                )
+            ],
+            extra_initializers=[_pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0], dtype="<f4"))],
+            opset=20,
+        ),
+        [("x", m18_r3)],
+        [1, 8, 20],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Resize 3D linear 2x half_pixel [1,8,10]->[1,8,20]",
+        _pb_model(
+            "m18_resize_3d_lin_2x",
+            [("x", [1, 8, 10])],
+            [("y", [1, 8, 20])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "linear"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                    ],
+                )
+            ],
+            extra_initializers=[_pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0], dtype="<f4"))],
+            opset=20,
+        ),
+        [("x", m18_r3)],
+        [1, 8, 20],
+        max_abs_limit=3e-3,
+        rmse_limit=6e-4,
+        validate_hwx=True,
+    )
+
+    # 14i. ConvTranspose 2D (s=1, s=2 dense/depthwise with bias, SOK-split Cout=96,
+    #                        asymmetric pads, output_padding, output_shape)
+    m18_ct2_cases = [
+        (
+            "s1_3x3_p1",
+            [1, 4, 4, 4],
+            [4, 8, 3, 3],
+            [1, 8, 4, 4],
+            [_pb_attr_ints("strides", [1, 1]), _pb_attr_ints("pads", [1, 1, 1, 1])],
+        ),
+        (
+            "s2_dense_4x4_p1",
+            [1, 4, 4, 4],
+            [4, 8, 4, 4],
+            [1, 8, 8, 8],
+            [_pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [1, 1, 1, 1])],
+        ),
+        (
+            "s2_dw_4x4_p1",
+            [1, 8, 4, 4],
+            [8, 1, 4, 4],
+            [1, 8, 8, 8],
+            [_pb_attr_int("group", 8), _pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [1, 1, 1, 1])],
+        ),
+        (
+            "s2_sok_cout96",
+            [1, 8, 4, 4],
+            [8, 96, 2, 2],
+            [1, 96, 8, 8],
+            [_pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [0, 0, 0, 0])],
+        ),
+        (
+            "s2_asym_pads",
+            [1, 4, 4, 4],
+            [4, 8, 3, 3],
+            [1, 8, 8, 8],
+            [_pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [1, 0, 0, 1])],
+        ),
+        (
+            "s2_output_padding",
+            [1, 4, 4, 4],
+            [4, 8, 3, 3],
+            [1, 8, 8, 8],
+            [
+                _pb_attr_ints("strides", [2, 2]),
+                _pb_attr_ints("pads", [1, 1, 1, 1]),
+                _pb_attr_ints("output_padding", [1, 1]),
+            ],
+        ),
+        (
+            "s2_output_shape",
+            [1, 4, 4, 4],
+            [4, 8, 4, 4],
+            [1, 8, 7, 8],
+            [_pb_attr_ints("strides", [2, 2]), _pb_attr_ints("output_shape", [7, 8])],
+        ),
+    ]
+    for tag, in_sh, w_sh, out_sh, attrs in m18_ct2_cases:
+        ct_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, in_sh))
+        ct_w = _canon_ne_norm(rng.uniform(-0.3, 0.3, w_sh))
+        ct_b = _canon_ne_norm(rng.uniform(-0.2, 0.2, (out_sh[1],)))
+        run_and_record(
+            f"M18 ConvTranspose 2D {tag} {in_sh}->{out_sh}",
+            _pb_model(
+                f"m18_ct2d_{tag}",
+                [("x", in_sh)],
+                [("y", out_sh)],
+                [_pb_node("ConvTranspose", "ct", ["x", "w", "b"], ["y"], attrs)],
+                initializers=[("w", ct_w), ("b", ct_b)],
+                opset=20,
+            ),
+            [("x", ct_x)],
+            out_sh,
+            max_abs_limit=4e-3,
+            rmse_limit=8e-4,
+            validate_hwx=True,
+        )
+
+    # 14j. ConvTranspose 1D (s=1, s=2 kF=4, H-transposed 9<=kF<=16, dense s=4/s=8 non-32-aligned, s=32 direct-reshape)
+    m18_ct1_cases = [
+        ("s1_k3_p1", [1, 4, 8], [4, 8, 3], [1, 8, 8], [_pb_attr_ints("strides", [1]), _pb_attr_ints("pads", [1, 1])]),
+        ("s2_k8_p3_kf4", [1, 4, 8], [4, 8, 8], [1, 8, 16], [_pb_attr_ints("strides", [2]), _pb_attr_ints("pads", [3, 3])]),
+        ("s2_htr_k18_kf9", [1, 4, 8], [4, 8, 18], [1, 8, 16], [_pb_attr_ints("strides", [2]), _pb_attr_ints("pads", [8, 8])]),
+        ("s4_k8_p2_non32", [1, 4, 5], [4, 8, 8], [1, 8, 20], [_pb_attr_ints("strides", [4]), _pb_attr_ints("pads", [2, 2])]),
+        ("s8_k16_p4_non32", [1, 4, 5], [4, 8, 16], [1, 8, 40], [_pb_attr_ints("strides", [8]), _pb_attr_ints("pads", [4, 4])]),
+        ("s32_k32_direct", [1, 4, 4], [4, 8, 32], [1, 8, 128], [_pb_attr_ints("strides", [32]), _pb_attr_ints("pads", [0, 0])]),
+    ]
+    for tag, in_sh, w_sh, out_sh, attrs in m18_ct1_cases:
+        ct_x = _canon_ne_norm(rng.uniform(-1.0, 1.0, in_sh))
+        ct_w = _canon_ne_norm(rng.uniform(-0.25, 0.25, w_sh))
+        ct_b = _canon_ne_norm(rng.uniform(-0.2, 0.2, (out_sh[1],)))
+        run_and_record(
+            f"M18 ConvTranspose 1D {tag} {in_sh}->{out_sh}",
+            _pb_model(
+                f"m18_ct1d_{tag}",
+                [("x", in_sh)],
+                [("y", out_sh)],
+                [_pb_node("ConvTranspose", "ct1d", ["x", "w", "b"], ["y"], attrs)],
+                initializers=[("w", ct_w), ("b", ct_b)],
+                opset=20,
+            ),
+            [("x", ct_x)],
+            out_sh,
+            max_abs_limit=4e-3,
+            rmse_limit=8e-4,
+            validate_hwx=True,
+        )
+
+    # 14k. Multi-op realistic vision/dense chains
+    # Chain 1: Mini UNet encoder-decoder
+    #   Conv(3x3 p=1) -> InstanceNorm -> LeakyRelu(0.2) -> [skip]
+    #   -> MaxPool(2x2 s=2) -> Conv(3x3 p=1) -> Resize(linear 2x)
+    #   -> Concat(skip, up, axis=1) -> Conv(1x1) -> ConvTranspose(2x2 s=2) -> PRelu([8,1,1])
+    u_x = _canon_ne_norm(rng.uniform(-1.5, 1.5, (1, 4, 8, 8)))
+    u_inits = [
+        ("w1", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8, 4, 3, 3)))),
+        ("b1", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+        ("in_s", _canon_ne_norm(rng.uniform(0.6, 1.4, (8,)))),
+        ("in_b", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8,)))),
+        ("w2", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8, 8, 3, 3)))),
+        ("b2", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+        ("w3", _canon_ne_norm(rng.uniform(-0.25, 0.25, (8, 16, 1, 1)))),
+        ("b3", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+        ("w_ct", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8, 8, 2, 2)))),
+        ("b_ct", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+        ("pr_s", _canon_ne_norm(rng.uniform(0.05, 0.35, (8, 1, 1)))),
+    ]
+    u_nodes = [
+        _pb_node("Conv", "c1", ["x", "w1", "b1"], ["h1"], [_pb_attr_ints("pads", [1, 1, 1, 1])]),
+        _pb_node("InstanceNormalization", "in1", ["h1", "in_s", "in_b"], ["h2"], [_pb_attr_float("epsilon", 1e-5)]),
+        _pb_node("LeakyRelu", "lr1", ["h2"], ["skip"], [_pb_attr_float("alpha", 0.2)]),
+        _pb_node("MaxPool", "mp1", ["skip"], ["p1"], [_pb_attr_ints("kernel_shape", [2, 2]), _pb_attr_ints("strides", [2, 2])]),
+        _pb_node("Conv", "c2", ["p1", "w2", "b2"], ["bot"], [_pb_attr_ints("pads", [1, 1, 1, 1])]),
+        _pb_node(
+            "Resize",
+            "rsz1",
+            ["bot", "", "sc2x"],
+            ["up"],
+            [_pb_attr_str("mode", "linear"), _pb_attr_str("coordinate_transformation_mode", "half_pixel"), _pb_attr_float("cubic_coeff_a", -0.75)],
+        ),
+        _pb_node("Concat", "cat1", ["skip", "up"], ["cat"], [_pb_attr_int("axis", 1)]),
+        _pb_node("Conv", "c3", ["cat", "w3", "b3"], ["dec"]),
+        _pb_node("ConvTranspose", "ct1", ["dec", "w_ct", "b_ct"], ["up2"], [_pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [0, 0, 0, 0])]),
+        _pb_node("PRelu", "pr1", ["up2", "pr_s"], ["y"]),
+    ]
+    run_and_record(
+        "M18 Mini UNet Chain (Conv+IN+LeakyRelu -> Pool -> Resize(lin) + skip Concat -> ConvT + PRelu)",
+        _pb_model(
+            "m18_mini_unet_chain",
+            [("x", [1, 4, 8, 8])],
+            [("y", [1, 8, 16, 16])],
+            u_nodes,
+            initializers=u_inits,
+            extra_initializers=[_pb_tensor_f32("sc2x", np.array([1.0, 1.0, 2.0, 2.0], dtype="<f4"))],
+            opset=20,
+        ),
+        [("x", u_x)],
+        [1, 8, 16, 16],
+        max_abs_limit=2.5e-2,
+        rmse_limit=5e-3,
+        validate_hwx=True,
+    )
+
+    # Chain 2: Mini Face/Landmark chain (opset 24)
+    #   Conv(3x3 p=1) -> BatchNorm -> PRelu([8,1,1]) -> [skip]
+    #   -> dw Conv(3x3 s=2 p=1) -> Elu(0.5) -> Resize(nearest 2x) -> Add(skip, up) -> Swish
+    f_x = _canon_ne_norm(rng.uniform(-1.5, 1.5, (1, 4, 8, 8)))
+    f_inits = [
+        ("w1", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8, 4, 3, 3)))),
+        ("b1", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+        ("bn_s", _canon_ne_norm(rng.uniform(0.7, 1.3, (8,)))),
+        ("bn_b", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+        ("bn_m", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8,)))),
+        ("bn_v", _canon_ne_norm(rng.uniform(0.5, 1.5, (8,)))),
+        ("pr_s", _canon_ne_norm(rng.uniform(0.05, 0.35, (8, 1, 1)))),
+        ("w_dw", _canon_ne_norm(rng.uniform(-0.3, 0.3, (8, 1, 3, 3)))),
+        ("b_dw", _canon_ne_norm(rng.uniform(-0.2, 0.2, (8,)))),
+    ]
+    f_nodes = [
+        _pb_node("Conv", "c1", ["x", "w1", "b1"], ["h1"], [_pb_attr_ints("pads", [1, 1, 1, 1])]),
+        _pb_node("BatchNormalization", "bn1", ["h1", "bn_s", "bn_b", "bn_m", "bn_v"], ["h2"], [_pb_attr_float("epsilon", 1e-4)]),
+        _pb_node("PRelu", "pr1", ["h2", "pr_s"], ["skip"]),
+        _pb_node("Conv", "dw1", ["skip", "w_dw", "b_dw"], ["h3"], [_pb_attr_int("group", 8), _pb_attr_ints("strides", [2, 2]), _pb_attr_ints("pads", [1, 1, 1, 1])]),
+        _pb_node("Elu", "elu1", ["h3"], ["h4"], [_pb_attr_float("alpha", 0.5)]),
+        _pb_node(
+            "Resize",
+            "rsz1",
+            ["h4", "", "sc2x"],
+            ["up"],
+            [_pb_attr_str("mode", "nearest"), _pb_attr_str("coordinate_transformation_mode", "half_pixel")],
+        ),
+        _pb_node("Add", "add1", ["skip", "up"], ["h5"]),
+        _pb_node("Swish", "sw1", ["h5"], ["y"]),
+    ]
+    run_and_record(
+        "M18 Mini Face/Landmark Chain (Conv+BN+PRelu -> dwConv -> Elu -> Resize(nn) + skip Add -> Swish)",
+        _pb_model(
+            "m18_mini_face_chain",
+            [("x", [1, 4, 8, 8])],
+            [("y", [1, 8, 8, 8])],
+            f_nodes,
+            initializers=f_inits,
+            extra_initializers=[_pb_tensor_f32("sc2x", np.array([1.0, 1.0, 2.0, 2.0], dtype="<f4"))],
+            opset=24,
+        ),
+        [("x", f_x)],
+        [1, 8, 8, 8],
+        max_abs_limit=3.5e-2,
+        rmse_limit=2.0e-2,
+        validate_hwx=True,
     )
 
     print(f"\nORT differential tests: {len(results)} passed, 0 failed")

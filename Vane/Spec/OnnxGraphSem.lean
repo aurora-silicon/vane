@@ -140,6 +140,15 @@ Supported operators & features:
   power-of-two patchify 2D `Conv` (`kh = kw = sy = sx = 2^m` for `m ∈ {2, 3, 4}` via `m`-stage
   `2×2 s=2` `evalCoreConvVal` composition), and arbitrary-rank pure-view intermediates in
   `Unsqueeze`, `Squeeze`, and `Split`.
+- Dense/spatial unary, binary, normalization, upsampling, and transposed convolution operators
+  (pure zero-`Float`): `LeakyRelu` (opset ≥ 6), `Elu` (opset ≥ 6), `Swish` (opset ≥ 24, `alpha = 1.0`),
+  `Abs` (opset ≥ 6), `Exp` (opset ≥ 6), `PRelu` (opset ≥ 9, unidirectional broadcast),
+  `InstanceNormalization` (opset ≥ 6, 4D/3D), `Resize` (opset ≥ 11, 4D/3D `"nearest"` exact
+  bit-preserving power-of-two spatial replication like `Expand`/`Gather`/`Slice`/`Concat`, and
+  `"linear"` `2×` edge-padded Q15.16 NE `phaseConv` upsampling under `"half_pixel"`,
+  `"pytorch_half_pixel"`, or `"asymmetric"`), and `ConvTranspose` (opset ≥ 1, 2D and 1D polyphase
+  transposed convolution via Q15.16 NE `evalCorePhaseConvVal` / `evalCoreConvVal`, consistent with
+  `Conv`/`MatMul`).
 -/
 
 namespace Vane.Spec
@@ -782,7 +791,7 @@ def parseOnnxF32TensorPayload (t : OnnxTensor) : Except String (List Nat × Arra
   if !t.int32Data.isEmpty || !t.int64Data.isEmpty || !t.doubleData.isEmpty then
     throw s!"ONNX FLOAT32 initializer '{t.name}' has non-FLOAT32 typed data payload"
   let sh ←
-    match parseStaticInitDims t.dims.toList with
+    match parseNonNegInitDims t.dims.toList with
     | .ok s => pure s
     | .error e => throw s!"ONNX FLOAT32 initializer '{t.name}': {e}"
   let nElems := shapeProd sh
@@ -796,6 +805,8 @@ def parseOnnxF32TensorPayload (t : OnnxTensor) : Except String (List Nat × Arra
     if t.floatDataBits.size != nElems then
       throw s!"ONNX FLOAT32 initializer '{t.name}' float_data length {t.floatDataBits.size} != expected {nElems}"
     pure (sh, t.floatDataBits)
+  else if nElems == 0 then
+    pure (sh, #[])
   else
     throw s!"ONNX FLOAT32 initializer '{t.name}' has empty data payload"
 
@@ -6218,10 +6229,1086 @@ def evalOnnxSplitExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
   let env' ← evalOnnxSplitOutputsExtendedAux x ax 0 st.env nd.outputs.toList sizes
   pure { st with env := env' }
 
+-- ============================================================================
+-- 12. Dense Spatial Activations, Normalization, Resize & ConvTranspose (Pure Zero-`Float`)
+-- ============================================================================
+
+/-- Check whether a raw IEEE-754 binary32 bit pattern is finite (`exp ≠ 0xff`). -/
+def isF32BitsFinite (u : UInt32) : Bool :=
+  ((u >>> 23) &&& 0xff) != 0xff
+
+/-- Check whether a raw IEEE-754 binary32 bit pattern is finite and strictly positive. -/
+def isF32BitsFinitePos (u : UInt32) : Bool :=
+  isF32BitsFinite u && (u &&& 0x80000000) == 0 && (u &&& 0x7fffffff) != 0
+
+/-- Decode an exact power-of-two integer `2^k` (`0 ≤ k ≤ 15`) from raw IEEE-754 binary32 bits,
+    returning `some k` iff `u` represents `2^k` exactly. -/
+def f32BitsExactPow2Log? (u : UInt32) : Option Nat :=
+  if (u &&& 0x80000000) != 0 || (u &&& 0x7fffff) != 0 then none
+  else
+    let exp := ((u >>> 23) &&& 0xff).toNat
+    if 127 <= exp && exp <= 142 then some (exp - 127) else none
+
+/-- Decode an exact power-of-two integer `2^k` (`0 ≤ k ≤ 15`) from raw IEEE-754 binary16 bits,
+    returning `some k` iff `h` represents `2^k` exactly. -/
+def f16ExactPow2Log? (h : UInt16) : Option Nat :=
+  if (h &&& 0x8000) != 0 || (h &&& 0x03ff) != 0 then none
+  else
+    let exp := ((h >>> 10) &&& 0x1f).toNat
+    if 15 <= exp && exp <= 30 then some (exp - 15) else none
+
+/-- Decode an exact power-of-two natural number `n = 2^k` (`n ≥ 1`), returning `some k`. -/
+def natExactPow2Log? (n : Nat) : Option Nat :=
+  if n == 0 then none
+  else
+    let k := Nat.log2 n
+    if n == (1 <<< k) then some k else none
+
+/-- Parse one optional FLOAT attribute `attrName` as raw IEEE-754 binary32 bits (`a.fBits`),
+    defaulting to `defaultBits` when omitted and rejecting duplicates, wrong types, or other attrs. -/
+def parseOnnxSingleF32AttrAux (opName attrName : String) (seen : Bool) (valBits : UInt32) :
+    List OnnxAttribute → Except String UInt32
+  | [] => .ok valBits
+  | a :: rest =>
+    if a.name == attrName then
+      if seen then .error s!"{opName}: duplicate '{attrName}' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then
+        .error s!"{opName}: '{attrName}' must have FLOAT type"
+      else parseOnnxSingleF32AttrAux opName attrName true a.fBits rest
+    else
+      .error s!"{opName}: unsupported attribute '{a.name}'"
+
+/-- Evaluate one ONNX `LeakyRelu` node (opset ≥ 6, optional FLOAT `alpha` default `0.01f` =
+    `0x3c23d70a`) via exact ANE NE LUT semantics (`LutSpec.leakyRelu`). -/
+def evalOnnxLeakyRelu (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: LeakyRelu requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: LeakyRelu expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let alphaBits ← parseOnnxSingleF32AttrAux "LeakyRelu" "alpha" false 0x3c23d70a nd.attributes.toList
+  if !isF32BitsFinite alphaBits then
+    throw s!"evalOnnxNode: LeakyRelu alpha bits {alphaBits} must be finite"
+  let alphaH := canonicalZeroF16 (f32BitsToF16 alphaBits)
+  if !Float16.f16IsFinite alphaH then
+    throw s!"evalOnnxNode: LeakyRelu alpha bits {alphaBits} overflows finite FP16"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown LeakyRelu input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "LeakyRelu" (.lut (.leakyRelu (Float16.f16ToFloat alphaH))) x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `Elu` node (opset ≥ 6, optional FLOAT `alpha` default `1.0f` = `0x3f800000`,
+    finite strictly positive) via exact ANE NE LUT semantics (`LutSpec.elu`). -/
+def evalOnnxElu (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: Elu requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Elu expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let alphaBits ← parseOnnxSingleF32AttrAux "Elu" "alpha" false 0x3f800000 nd.attributes.toList
+  if !isF32BitsFinitePos alphaBits then
+    throw s!"evalOnnxNode: Elu alpha bits {alphaBits} must be finite and > 0"
+  let alphaH := canonicalZeroF16 (f32BitsToF16 alphaBits)
+  if !isFinitePosF16 alphaH then
+    throw s!"evalOnnxNode: Elu alpha bits {alphaBits} is not finite strictly positive in FP16"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Elu input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Elu" (.lut (.elu (Float16.f16ToFloat alphaH))) x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `Swish` node (opset ≥ 24, optional FLOAT `alpha` requiring exact `1.0f` =
+    `0x3f800000`) via exact ANE NE LUT semantics (`LutSpec.silu`). -/
+def evalOnnxSwish (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 24 then
+    throw s!"evalOnnxNode: Swish requires opset >= 24, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Swish expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let alphaBits ← parseOnnxSingleF32AttrAux "Swish" "alpha" false 0x3f800000 nd.attributes.toList
+  if alphaBits != 0x3f800000 then
+    throw s!"evalOnnxNode: Swish unsupported alpha bits {alphaBits} (only 1.0f supported)"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Swish input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Swish" (.lut .silu) x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `Abs` node (opset ≥ 6, 0 attributes) via exact ANE PE unary FP16 semantics
+    (`evalCoreUnaryVal .abs`). -/
+def evalOnnxAbs (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: Abs requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Abs expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Abs expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Abs input tensor '{inName}'"
+  let y ← evalOnnxCoreUnaryTensor "Abs" .abs x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `Exp` node (opset ≥ 6, 0 attributes) via exact ANE NE LUT FP16 semantics
+    (`LutSpec.exp`). -/
+def evalOnnxExp (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: Exp requires opset >= 6, got {opset}"
+  if nd.inputs.size != 1 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Exp expects 1 input and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: Exp expects 0 attributes, got {nd.attributes.size}"
+  let inName := nd.inputs[0]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env inName
+    | throw s!"evalOnnxNode: unknown Exp input tensor '{inName}'"
+  let y ← evalOnnxCoreLutTensor "Exp" (.lut .exp) x
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `PRelu` node (opset ≥ 9, 2 inputs `[X, slope]`, 0 attributes, unidirectional
+    NumPy broadcast of `slope` onto `X.shape`) via exact ANE FP16 composition:
+    `Add(Relu(X), Mul(slope, Min(X, +0.0)))`. -/
+def evalOnnxPReLU (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 9 then
+    throw s!"evalOnnxNode: PReLU requires opset >= 9, got {opset}"
+  if nd.inputs.size != 2 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: PReLU expects 2 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  if !nd.attributes.isEmpty then
+    throw s!"evalOnnxNode: PReLU expects 0 attributes, got {nd.attributes.size}"
+  let xName := nd.inputs[0]!
+  let sName := nd.inputs[1]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env xName
+    | throw s!"evalOnnxNode: unknown PReLU input X '{xName}'"
+  let some slope := onnxValEnvLookup st.env sName
+    | throw s!"evalOnnxNode: unknown PReLU input slope '{sName}'"
+  if slope.shape.length > x.shape.length || onnxBroadcastShape? x.shape slope.shape != some x.shape then
+    throw s!"evalOnnxNode: PReLU slope shape {slope.shape} is not unidirectionally broadcastable to {x.shape}"
+  let zeroScalar : TensorVal UInt16 := mkConstFp16TensorVal [] 0x0000
+  let pos ← evalOnnxCoreLutTensor "PReLU" .relu x
+  let negPart ← evalOnnxCoreBinaryTensor "PReLU" .min x zeroScalar
+  let negScaled ← evalOnnxCoreBinaryTensor "PReLU" .mul slope negPart
+  let y ← evalOnnxCoreBinaryTensor "PReLU" .add pos negScaled
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Evaluate one ONNX `InstanceNormalization` node (opset ≥ 6, 3 inputs `[X, scale, B]`,
+    optional FLOAT `epsilon` default `1e-5` = `0x3727c5ac`, finite `> 0`) over 4D `[1, C, H, W]`
+    or 3D `[1, C, W]` inputs with `[C]` `scale`/`B`, matching per-channel spatial reduction
+    (`GroupNormalization` with `num_groups = C`). -/
+def evalOnnxInstanceNorm (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 6 then
+    throw s!"evalOnnxNode: InstanceNormalization requires opset >= 6, got {opset}"
+  if nd.inputs.size != 3 || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: InstanceNormalization expects 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let epsBits32 ← parseOnnxSingleF32AttrAux "InstanceNormalization" "epsilon" false 0x3727c5ac nd.attributes.toList
+  if !isF32BitsFinitePos epsBits32 then
+    throw s!"evalOnnxNode: InstanceNormalization epsilon bits {epsBits32} must be finite and > 0"
+  let epsBits := canonicalZeroF16 (f32BitsToF16 epsBits32)
+  if !Float16.f16IsFinite epsBits then
+    throw s!"evalOnnxNode: InstanceNormalization epsilon bits {epsBits32} overflows finite FP16"
+  let xName := nd.inputs[0]!
+  let scaleName := nd.inputs[1]!
+  let biasName := nd.inputs[2]!
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env xName
+    | throw s!"evalOnnxNode: unknown InstanceNormalization input X '{xName}'"
+  let some scale := onnxValEnvLookup st.env scaleName
+    | throw s!"evalOnnxNode: unknown InstanceNormalization scale tensor '{scaleName}'"
+  let some bias := onnxValEnvLookup st.env biasName
+    | throw s!"evalOnnxNode: unknown InstanceNormalization B tensor '{biasName}'"
+  let (is3D, c, w, x4) ←
+    match x.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: InstanceNormalization 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, w, x)
+    | [1, c, w] =>
+      if c == 0 || w == 0 || c > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: InstanceNormalization 3D input dims out of range [1, {c}, {w}]"
+      match evalReshape #[1, c, 1, w] x with
+      | some x4 => pure (true, c, w, x4)
+      | none => throw s!"evalOnnxNode: InstanceNormalization 3D lift failed for shape {x.shape}"
+    | other =>
+      throw s!"evalOnnxNode: InstanceNormalization expects 4D [1, C, H, W] or 3D [1, C, W] input, got {other}"
+  if scale.shape != [c] then
+    throw s!"evalOnnxNode: InstanceNormalization scale shape {scale.shape} != expected [{c}]"
+  if bias.shape != [c] then
+    throw s!"evalOnnxNode: InstanceNormalization B shape {bias.shape} != expected [{c}]"
+  let mu ← evalOnnxCoreReduceTensor "InstanceNormalization" .mean #[2, 3] 0 x4
+  let diff ← evalOnnxCoreBinaryTensor "InstanceNormalization" .sub x4 mu
+  let sq ← evalOnnxCoreUnaryTensor "InstanceNormalization" .square diff
+  let var ← evalOnnxCoreReduceTensor "InstanceNormalization" .mean #[2, 3] 0 sq
+  let varEps ← evalOnnxCoreUnaryTensor "InstanceNormalization" (.scalarAdd epsBits) var
+  let invStd ← evalOnnxCoreLutTensor "InstanceNormalization" (.lut (.rsqrt 0.0)) varEps
+  let norm4 ← evalOnnxCoreBinaryTensor "InstanceNormalization" .mul diff invStd
+  let norm ←
+    if is3D then
+      match evalReshape #[1, c, w] norm4 with
+      | some n3 => pure n3
+      | none => throw s!"evalOnnxNode: InstanceNormalization unlift failed for {norm4.shape} -> [1, {c}, {w}]"
+    else
+      pure norm4
+  let paramShape : Array Nat := if is3D then #[1, c, 1] else #[1, c, 1, 1]
+  let some scaleConst := evalReshape paramShape scale
+    | throw s!"evalOnnxNode: InstanceNormalization scale reshape failed for {scale.shape} -> {paramShape.toList}"
+  let some biasConst := evalReshape paramShape bias
+    | throw s!"evalOnnxNode: InstanceNormalization B reshape failed for {bias.shape} -> {paramShape.toList}"
+  let scaled ← evalOnnxCoreBinaryTensor "InstanceNormalization" .mul norm scaleConst
+  let y ← evalOnnxCoreBinaryTensor "InstanceNormalization" .add scaled biasConst
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Parsed attributes for an ONNX `Resize` node (opset ≥ 11). -/
+structure OnnxResizeAttrs where
+  mode : String := "nearest"
+  hasMode : Bool := false
+  coordMode : String := "half_pixel"
+  hasCoordMode : Bool := false
+  nearestMode : String := "round_prefer_floor"
+  hasNearestMode : Bool := false
+  hasAntialias : Bool := false
+  hasExcludeOutside : Bool := false
+  hasKeepAspectRatio : Bool := false
+  hasCubicCoeffA : Bool := false
+  hasExtrapolationValue : Bool := false
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate ONNX `Resize` attributes (opset ≥ 11), accepting spec-ignored FLOAT
+    `cubic_coeff_a` (only active for `mode = "cubic"`) and `extrapolation_value` (only active for
+    `coordinate_transformation_mode = "tf_crop_and_resize"`), while rejecting unsupported modes,
+    `axes`, non-zero `antialias`/`exclude_outside`, non-`"stretch"` `keep_aspect_ratio_policy`,
+    duplicates, wrong types, or unknown attributes. -/
+def parseOnnxResizeAttrsAux (acc : OnnxResizeAttrs) :
+    List OnnxAttribute → Except String OnnxResizeAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "mode" =>
+      if acc.hasMode then .error "Resize: duplicate 'mode' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Resize: 'mode' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Resize: 'mode' is not valid UTF-8"
+        | some s =>
+          if s != "nearest" && s != "linear" then
+            .error s!"Resize: unsupported mode '{s}' (only 'nearest' and 'linear' supported)"
+          else
+            parseOnnxResizeAttrsAux { acc with mode := s, hasMode := true } rest
+    | "coordinate_transformation_mode" =>
+      if acc.hasCoordMode then .error "Resize: duplicate 'coordinate_transformation_mode' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then
+        .error "Resize: 'coordinate_transformation_mode' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Resize: 'coordinate_transformation_mode' is not valid UTF-8"
+        | some s =>
+          if s != "half_pixel" && s != "pytorch_half_pixel" && s != "asymmetric" then
+            .error s!"Resize: unsupported coordinate_transformation_mode '{s}'"
+          else
+            parseOnnxResizeAttrsAux { acc with coordMode := s, hasCoordMode := true } rest
+    | "nearest_mode" =>
+      if acc.hasNearestMode then .error "Resize: duplicate 'nearest_mode' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "Resize: 'nearest_mode' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Resize: 'nearest_mode' is not valid UTF-8"
+        | some s =>
+          if s != "round_prefer_floor" && s != "round_prefer_ceil" && s != "floor" && s != "ceil" then
+            .error s!"Resize: unsupported nearest_mode '{s}'"
+          else
+            parseOnnxResizeAttrsAux { acc with nearestMode := s, hasNearestMode := true } rest
+    | "antialias" =>
+      if acc.hasAntialias then .error "Resize: duplicate 'antialias' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Resize: 'antialias' must have INT type"
+      else if a.i != 0 then .error s!"Resize: unsupported antialias={a.i} (only 0 supported)"
+      else parseOnnxResizeAttrsAux { acc with hasAntialias := true } rest
+    | "exclude_outside" =>
+      if acc.hasExcludeOutside then .error "Resize: duplicate 'exclude_outside' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "Resize: 'exclude_outside' must have INT type"
+      else if a.i != 0 then .error s!"Resize: unsupported exclude_outside={a.i} (only 0 supported)"
+      else parseOnnxResizeAttrsAux { acc with hasExcludeOutside := true } rest
+    | "keep_aspect_ratio_policy" =>
+      if acc.hasKeepAspectRatio then .error "Resize: duplicate 'keep_aspect_ratio_policy' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then
+        .error "Resize: 'keep_aspect_ratio_policy' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "Resize: 'keep_aspect_ratio_policy' is not valid UTF-8"
+        | some s =>
+          if s != "stretch" then
+            .error s!"Resize: unsupported keep_aspect_ratio_policy '{s}' (only 'stretch' supported)"
+          else
+            parseOnnxResizeAttrsAux { acc with hasKeepAspectRatio := true } rest
+    | "cubic_coeff_a" =>
+      if acc.hasCubicCoeffA then .error "Resize: duplicate 'cubic_coeff_a' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "Resize: 'cubic_coeff_a' must have FLOAT type"
+      else parseOnnxResizeAttrsAux { acc with hasCubicCoeffA := true } rest
+    | "extrapolation_value" =>
+      if acc.hasExtrapolationValue then .error "Resize: duplicate 'extrapolation_value' attribute"
+      else if a.attrType != 0 && a.attrType != 1 then .error "Resize: 'extrapolation_value' must have FLOAT type"
+      else parseOnnxResizeAttrsAux { acc with hasExtrapolationValue := true } rest
+    | other =>
+      .error s!"Resize: unsupported attribute '{other}'"
+
+/-- Map an exact dyadic sixteenth numerator `n ∈ {0, 1, 3, 4, 8, 9, 12, 16}` (`n / 16`) to its
+    exact IEEE-754 binary16 bit pattern (zero `Float`). -/
+def dyadicSixteenthToF16 : Nat → UInt16
+  | 0  => 0x0000
+  | 1  => 0x2c00
+  | 3  => 0x3200
+  | 4  => 0x3400
+  | 8  => 0x3800
+  | 9  => 0x3880
+  | 12 => 0x3a00
+  | 16 => 0x3c00
+  | _  => 0x0000
+
+/-- 1D quarter-weight numerator (`w / 4 ∈ {0, 1, 2, 3, 4}`) for linear `2×` edge-padded phase-conv
+    resizing along one axis (`scale = 1 → k = 1`, `scale = 2 → k = 3` with `pad = 1`). -/
+def resizeLinear1DQuarterWeight (scale : Nat) (isAsymmetric : Bool) (phase tap : Nat) : Nat :=
+  if scale == 1 then
+    if tap == 0 then 4 else 0
+  else if isAsymmetric then
+    if phase == 0 then
+      if tap == 1 then 4 else 0
+    else
+      if tap == 1 || tap == 2 then 2 else 0
+  else
+    -- half_pixel / pytorch_half_pixel
+    if phase == 0 then
+      if tap == 0 then 1 else if tap == 1 then 3 else 0
+    else
+      if tap == 1 then 3 else if tap == 2 then 1 else 0
+
+/-- Construct the exact `[C * vy * hx, 1, kh, kw]` depthwise dyadic FP16 bilinear/linear phase-conv
+    weight for `Resize(mode="linear")` with `vy, hx ∈ {1, 2}` and `edgePad = true`. -/
+def mkResizeLinearWeight (c hx vy : Nat) (isAsymmetric : Bool) : TensorVal UInt16 :=
+  let kh := if vy == 2 then 3 else 1
+  let kw := if hx == 2 then 3 else 1
+  let taps := kh * kw
+  let phases := vy * hx
+  {
+    shape := [c * vy * hx, 1, kh, kw]
+    data := fun idx =>
+      let tp := idx.val % taps
+      let ky := tp / kw
+      let kx := tp % kw
+      let lane := idx.val / taps
+      let ph := lane % phases
+      let py := ph / hx
+      let px := ph % hx
+      let wy := resizeLinear1DQuarterWeight vy isAsymmetric py ky
+      let wx := resizeLinear1DQuarterWeight hx isAsymmetric px kx
+      dyadicSixteenthToF16 (wy * wx)
+  }
+
+/-- Exact bit-preserving nearest-neighbor spatial replication for 4D `[1, c, h, w]` or
+    3D `[1, c, w]` (`h = 1, sy = 1`) tensors with positive integer scale factors `(sy, sx)`:
+    `y[0, ch, oy, ox] = x[0, ch, oy / sy, ox / sx]` (zero Q15.16 rounding or overflow). -/
+def evalResizeNearestTensor (is3D : Bool) (c h w sy sx : Nat)
+    (x : TensorVal UInt16) : TensorVal UInt16 :=
+  let outH := h * sy
+  let outW := w * sx
+  let outSh : List Nat := if is3D then [1, c, outW] else [1, c, outH, outW]
+  {
+    shape := outSh
+    data := fun idx =>
+      let ox := idx.val % outW
+      let rem := idx.val / outW
+      let oy := if is3D then 0 else rem % outH
+      let ch := if is3D then rem else rem / outH
+      let iy := oy / sy
+      let ix := ox / sx
+      let inIdx := (ch * h + iy) * w + ix
+      if hIn : inIdx < shapeProd x.shape then
+        x.data ⟨inIdx, hIn⟩
+      else
+        0x0000
+  }
+
+/-- Decode power-of-two spatial scale exponents `(ky, kx)` from ONNX `Resize` `scales` (1D static
+    `FLOAT32` or `FP16`) or `sizes` (1D static `INT64`), enforcing unit batch/channel scale. -/
+def resolveOnnxResizeScaleExps (st : OnnxEvalState) (is3D : Bool) (c h w : Nat)
+    (scalesName? sizesName? : Option String) : Except String (Nat × Nat) := do
+  match scalesName?, sizesName? with
+  | some sName, none =>
+    if let some fSpec := onnxF32EnvLookup st.f32Inits sName then
+      if fSpec.shape.length != 1 then
+        throw s!"evalOnnxNode: Resize scales '{sName}' must be 1D, got shape {fSpec.shape}"
+      if is3D then
+        match fSpec.bits.toList with
+        | [sN, sC, sW] =>
+          match f32BitsExactPow2Log? sN, f32BitsExactPow2Log? sC, f32BitsExactPow2Log? sW with
+          | some 0, some 0, some kx => pure (0, kx)
+          | _, _, _ => throw s!"evalOnnxNode: Resize 3D FLOAT32 scales must be [1, 1, 2^k]"
+        | _ => throw s!"evalOnnxNode: Resize 3D scales expected 3 entries, got {fSpec.bits.size}"
+      else
+        match fSpec.bits.toList with
+        | [sN, sC, sH, sW] =>
+          match f32BitsExactPow2Log? sN, f32BitsExactPow2Log? sC,
+                f32BitsExactPow2Log? sH, f32BitsExactPow2Log? sW with
+          | some 0, some 0, some ky, some kx => pure (ky, kx)
+          | _, _, _, _ => throw s!"evalOnnxNode: Resize 4D FLOAT32 scales must be [1, 1, 2^ky, 2^kx]"
+        | _ => throw s!"evalOnnxNode: Resize 4D scales expected 4 entries, got {fSpec.bits.size}"
+    else if let some hTv := onnxValEnvLookup st.env sName then
+      if hTv.shape.length != 1 then
+        throw s!"evalOnnxNode: Resize scales '{sName}' must be 1D, got shape {hTv.shape}"
+      let n := shapeProd hTv.shape
+      let words : Array UInt16 := Array.ofFn (n := n) fun i => hTv.data i
+      if is3D then
+        match words.toList with
+        | [sN, sC, sW] =>
+          match f16ExactPow2Log? sN, f16ExactPow2Log? sC, f16ExactPow2Log? sW with
+          | some 0, some 0, some kx => pure (0, kx)
+          | _, _, _ => throw s!"evalOnnxNode: Resize 3D FP16 scales must be [1, 1, 2^k]"
+        | _ => throw s!"evalOnnxNode: Resize 3D scales expected 3 entries, got {words.size}"
+      else
+        match words.toList with
+        | [sN, sC, sH, sW] =>
+          match f16ExactPow2Log? sN, f16ExactPow2Log? sC,
+                f16ExactPow2Log? sH, f16ExactPow2Log? sW with
+          | some 0, some 0, some ky, some kx => pure (ky, kx)
+          | _, _, _, _ => throw s!"evalOnnxNode: Resize 4D FP16 scales must be [1, 1, 2^ky, 2^kx]"
+        | _ => throw s!"evalOnnxNode: Resize 4D scales expected 4 entries, got {words.size}"
+    else
+      throw s!"evalOnnxNode: Resize scales '{sName}' must be a static FLOAT32 or FP16 tensor"
+  | none, some szName =>
+    let some szSpec := onnxInt64EnvLookup st.int64Inits szName
+      | throw s!"evalOnnxNode: Resize sizes '{szName}' must be a static INT64 tensor"
+    if szSpec.shape.length != 1 then
+      throw s!"evalOnnxNode: Resize sizes '{szName}' must be 1D, got shape {szSpec.shape}"
+    if is3D then
+      match szSpec.values.toList with
+      | [oN, oC, oW] =>
+        if oN != 1 || oC != (c : Int) || oW <= 0 then
+          throw s!"evalOnnxNode: Resize 3D sizes [{oN}, {oC}, {oW}] incompatible with [1, {c}, {w}]"
+        let outW := oW.toNat
+        if outW % w != 0 then
+          throw s!"evalOnnxNode: Resize 3D output width {outW} not a power-of-two multiple of {w}"
+        match natExactPow2Log? (outW / w) with
+        | some kx => pure (0, kx)
+        | none => throw s!"evalOnnxNode: Resize 3D scale {outW / w} is not a power of two"
+      | _ => throw s!"evalOnnxNode: Resize 3D sizes expected 3 entries, got {szSpec.values.size}"
+    else
+      match szSpec.values.toList with
+      | [oN, oC, oH, oW] =>
+        if oN != 1 || oC != (c : Int) || oH <= 0 || oW <= 0 then
+          throw s!"evalOnnxNode: Resize 4D sizes [{oN}, {oC}, {oH}, {oW}] incompatible with [1, {c}, {h}, {w}]"
+        let outH := oH.toNat
+        let outW := oW.toNat
+        if outH % h != 0 || outW % w != 0 then
+          throw s!"evalOnnxNode: Resize 4D output ({outH}, {outW}) not a power-of-two multiple of ({h}, {w})"
+        match natExactPow2Log? (outH / h), natExactPow2Log? (outW / w) with
+        | some ky, some kx => pure (ky, kx)
+        | _, _ => throw s!"evalOnnxNode: Resize 4D scales ({outH / h}, {outW / w}) must be powers of two"
+      | _ => throw s!"evalOnnxNode: Resize 4D sizes expected 4 entries, got {szSpec.values.size}"
+  | _, _ =>
+    throw "evalOnnxNode: Resize requires exactly one of 'scales' or 'sizes'"
+
+/-- Return `true` iff `roiName` denotes an absent ONNX `Resize` `roi` input: either the empty
+    optional input name `""` or a static empty `[0]` `FLOAT32` tensor in `f32Inits` (emitted by
+    opset 11–18 exporters as a `Constant` node or initializer with `shape = [0]`). -/
+def isEmptyResizeRoi (f32Inits : OnnxF32InitMap) (roiName : String) : Bool :=
+  roiName.isEmpty ||
+  match onnxF32EnvLookup f32Inits roiName with
+  | some f => f.shape == [0]
+  | none => false
+
+/-- Evaluate one ONNX `Resize` node (opset ≥ 11, 4D `[1, C, H, W]` or 3D `[1, C, W]` FP16):
+    - `mode = "nearest"`: exact bit-preserving power-of-two spatial replication
+      (`evalResizeNearestTensor`, zero Q15.16 rounding or overflow, like
+      `Expand`/`Gather`/`Slice`/`Concat`);
+    - `mode = "linear"`: `2×` edge-padded dyadic Q15.16 NE `phaseConv` upsampling under
+      `"half_pixel"`, `"pytorch_half_pixel"`, or `"asymmetric"` (consistent with `Conv`/`MatMul`). -/
+def evalOnnxResize (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if opset < 11 then
+    throw s!"evalOnnxNode: Resize requires opset >= 11, got {opset}"
+  if (nd.inputs.size != 3 && nd.inputs.size != 4) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: Resize expects 3 or 4 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxResizeAttrsAux {} nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let roiName := nd.inputs[1]!
+  let scalesName := nd.inputs[2]!
+  let sizesName := if nd.inputs.size == 4 then nd.inputs[3]! else ""
+  let outName := nd.outputs[0]!
+  if !isEmptyResizeRoi st.f32Inits roiName then
+    throw s!"evalOnnxNode: Resize non-empty roi '{roiName}' is unsupported"
+  let scalesName? : Option String := if scalesName.isEmpty then none else some scalesName
+  let sizesName? : Option String := if sizesName.isEmpty then none else some sizesName
+  if scalesName?.isSome == sizesName?.isSome then
+    throw "evalOnnxNode: Resize requires exactly one of 'scales' or 'sizes'"
+  let some x := onnxValEnvLookup st.env xName
+    | throw s!"evalOnnxNode: unknown Resize input tensor '{xName}'"
+  let (is3D, c, h, w) ←
+    match x.shape with
+    | [1, c, h, w] =>
+      if c == 0 || h == 0 || w == 0 || c > 65535 || h > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: Resize 4D input dims out of range [1, {c}, {h}, {w}]"
+      pure (false, c, h, w)
+    | [1, c, w] =>
+      if c == 0 || w == 0 || c > 65535 || w > 65535 then
+        throw s!"evalOnnxNode: Resize 3D input dims out of range [1, {c}, {w}]"
+      pure (true, c, 1, w)
+    | other =>
+      throw s!"evalOnnxNode: Resize expects 4D [1, C, H, W] or 3D [1, C, W] input, got {other}"
+  let (ky, kx) ← resolveOnnxResizeScaleExps st is3D c h w scalesName? sizesName?
+  let sy := 1 <<< ky
+  let sx := 1 <<< kx
+  if h * sy > 65535 || w * sx > 65535 then
+    throw s!"evalOnnxNode: Resize output spatial dims ({h * sy}, {w * sx}) exceed 65535"
+  if ky == 0 && kx == 0 then
+    pure { st with env := (outName, x) :: st.env }
+  else if attrs.mode == "nearest" then
+    let coordNearestOk : Bool :=
+      ((attrs.coordMode == "half_pixel" || attrs.coordMode == "pytorch_half_pixel") &&
+       (attrs.nearestMode == "round_prefer_floor" || attrs.nearestMode == "round_prefer_ceil")) ||
+      (attrs.coordMode == "asymmetric" && attrs.nearestMode == "floor") ||
+      (attrs.coordMode == "asymmetric" && attrs.nearestMode == "round_prefer_floor" && ky <= 1 && kx <= 1)
+    if !coordNearestOk then
+      throw s!"evalOnnxNode: Resize nearest unsupported combination coord='{attrs.coordMode}' nearest='{attrs.nearestMode}' scales=({sy}, {sx})"
+    pure { st with env := (outName, evalResizeNearestTensor is3D c h w sy sx x) :: st.env }
+  else
+    -- mode == "linear"
+    if ky > 1 || kx > 1 then
+      throw s!"evalOnnxNode: Resize linear requires spatial scales in [1, 2], got ({sy}, {sx})"
+    let isAsym := attrs.coordMode == "asymmetric"
+    let kh := if sy == 2 then 3 else 1
+    let pt := if sy == 2 then 1 else 0
+    let kw := if sx == 2 then 3 else 1
+    let pl := if sx == 2 then 1 else 0
+    let wPhase := mkResizeLinearWeight c sx sy isAsym
+    let outSh : List Nat := if is3D then [1, c, w * sx] else [1, c, h * sy, w * sx]
+    let outTy : TensorType := { shape := outSh.toArray, dtype := .fp16 }
+    match evalCorePhaseConvVal kh kw 1 1 #[pt, pl, pt, pl] c sx sy true .none x wPhase none outTy with
+    | some [y] => pure { st with env := (outName, y) :: st.env }
+    | _ =>
+      throw s!"evalOnnxNode: Resize linear evaluation failed for {x.shape} -> {outSh}"
+
+/-- Parsed attributes for an ONNX `ConvTranspose` node (2D or 1D). -/
+structure OnnxConvTransposeAttrs where
+  autoPad : String := "NOTSET"
+  hasAutoPad : Bool := false
+  kernelShape? : Option (Array Int) := none
+  strides? : Option (Array Int) := none
+  pads? : Option (Array Int) := none
+  outputPadding? : Option (Array Int) := none
+  outputShape? : Option (Array Int) := none
+  dilations? : Option (Array Int) := none
+  group? : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
+/-- Parse and validate raw ONNX `ConvTranspose` attributes (2D or 1D), rejecting duplicates,
+    wrong types, non-unit dilations, or unknown attributes. -/
+def parseOnnxConvTransposeAttrsAux (acc : OnnxConvTransposeAttrs) :
+    List OnnxAttribute → Except String OnnxConvTransposeAttrs
+  | [] => .ok acc
+  | a :: rest =>
+    match a.name with
+    | "auto_pad" =>
+      if acc.hasAutoPad then .error "ConvTranspose: duplicate 'auto_pad' attribute"
+      else if a.attrType != 0 && a.attrType != 3 then .error "ConvTranspose: 'auto_pad' must have STRING type"
+      else match String.fromUTF8? a.s with
+        | none => .error "ConvTranspose: 'auto_pad' is not valid UTF-8"
+        | some s =>
+          if s != "NOTSET" && s != "VALID" && s != "SAME_UPPER" && s != "SAME_LOWER" then
+            .error s!"ConvTranspose: unsupported auto_pad '{s}'"
+          else
+            parseOnnxConvTransposeAttrsAux { acc with autoPad := s, hasAutoPad := true } rest
+    | "kernel_shape" =>
+      if acc.kernelShape?.isSome then .error "ConvTranspose: duplicate 'kernel_shape' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "ConvTranspose: 'kernel_shape' must have INTS type"
+      else parseOnnxConvTransposeAttrsAux { acc with kernelShape? := some a.ints } rest
+    | "strides" =>
+      if acc.strides?.isSome then .error "ConvTranspose: duplicate 'strides' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "ConvTranspose: 'strides' must have INTS type"
+      else parseOnnxConvTransposeAttrsAux { acc with strides? := some a.ints } rest
+    | "pads" =>
+      if acc.pads?.isSome then .error "ConvTranspose: duplicate 'pads' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "ConvTranspose: 'pads' must have INTS type"
+      else parseOnnxConvTransposeAttrsAux { acc with pads? := some a.ints } rest
+    | "output_padding" =>
+      if acc.outputPadding?.isSome then .error "ConvTranspose: duplicate 'output_padding' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "ConvTranspose: 'output_padding' must have INTS type"
+      else parseOnnxConvTransposeAttrsAux { acc with outputPadding? := some a.ints } rest
+    | "output_shape" =>
+      if acc.outputShape?.isSome then .error "ConvTranspose: duplicate 'output_shape' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "ConvTranspose: 'output_shape' must have INTS type"
+      else parseOnnxConvTransposeAttrsAux { acc with outputShape? := some a.ints } rest
+    | "dilations" =>
+      if acc.dilations?.isSome then .error "ConvTranspose: duplicate 'dilations' attribute"
+      else if a.attrType != 0 && a.attrType != 7 then .error "ConvTranspose: 'dilations' must have INTS type"
+      else parseOnnxConvTransposeAttrsAux { acc with dilations? := some a.ints } rest
+    | "group" =>
+      if acc.group?.isSome then .error "ConvTranspose: duplicate 'group' attribute"
+      else if a.attrType != 0 && a.attrType != 2 then .error "ConvTranspose: 'group' must have INT type"
+      else if a.i <= 0 then .error s!"ConvTranspose: non-positive group {a.i}"
+      else parseOnnxConvTransposeAttrsAux { acc with group? := some a.i.toNat } rest
+    | other =>
+      .error s!"ConvTranspose: unsupported attribute '{other}'"
+
+/-- Exact integer ceiling division `⌈a / s⌉` for signed `a : Int` and positive `s : Nat`. -/
+def ceilDivIntNat (a : Int) (s : Nat) : Int :=
+  if a >= 0 then ((a.toNat + s - 1) / s : Int)
+  else -(((-a).toNat / s : Nat) : Int)
+
+/-- Resolve one ONNX `ConvTranspose` spatial axis `(outDim, padBegin, padEnd)` from `autoPad`,
+    explicit `pads?`, `outputShape?`, and `outputPadding`. -/
+def resolveOnnxConvTransposeAxisGeom (axisLabel autoPad : String) (inDim k s outPad : Nat)
+    (padPair? : Option (Nat × Nat)) (outShape? : Option Nat) :
+    Except String (Nat × Nat × Nat) := do
+  if inDim == 0 || k == 0 || s == 0 then
+    throw s!"ConvTranspose: non-positive {axisLabel} dims in={inDim} k={k} s={s}"
+  if outPad >= s then
+    throw s!"ConvTranspose: {axisLabel} output_padding={outPad} must be < stride={s}"
+  let fullSpan := s * (inDim - 1) + outPad + k
+  match outShape? with
+  | some oDim =>
+    if padPair?.isSome then
+      throw s!"ConvTranspose: cannot specify both 'output_shape' and 'pads'"
+    if oDim == 0 || oDim > fullSpan then
+      throw s!"ConvTranspose: {axisLabel} output_shape={oDim} invalid for span {fullSpan}"
+    let totalPad := fullSpan - oDim
+    if autoPad == "VALID" && totalPad != 0 then
+      throw s!"ConvTranspose: {axisLabel} auto_pad='VALID' conflicts with output_shape={oDim}"
+    if autoPad == "SAME_UPPER" then
+      let pB := totalPad / 2
+      pure (oDim, pB, totalPad - pB)
+    else
+      let pE := totalPad / 2
+      pure (oDim, totalPad - pE, pE)
+  | none =>
+    if autoPad == "NOTSET" then
+      let (pB, pE) := padPair?.getD (0, 0)
+      if fullSpan <= pB + pE then
+        throw s!"ConvTranspose: {axisLabel} pads ({pB}, {pE}) exceed span {fullSpan}"
+      pure (fullSpan - pB - pE, pB, pE)
+    else if padPair?.isSome then
+      throw s!"ConvTranspose: cannot specify both auto_pad='{autoPad}' and explicit 'pads'"
+    else if autoPad == "VALID" then
+      pure (fullSpan, 0, 0)
+    else
+      -- SAME_UPPER / SAME_LOWER
+      let oDim := inDim * s
+      if oDim > fullSpan then
+        throw s!"ConvTranspose: {axisLabel} auto_pad='{autoPad}' target {oDim} > span {fullSpan}"
+      let totalPad := fullSpan - oDim
+      if autoPad == "SAME_UPPER" then
+        let pB := totalPad / 2
+        pure (oDim, pB, totalPad - pB)
+      else
+        let pE := totalPad / 2
+        pure (oDim, totalPad - pE, pE)
+
+/-- Compute minimal forward polyphase conv axis parameters `(kF, pBeginF, pEndF, qConv)` for one
+    ONNX `ConvTranspose` spatial axis `(inDim, k, s, padBegin, outDim)` within hardware kernel
+    cap `maxK`, guaranteeing `qConv * s ≥ outDim` and H16 `kF = 2, pBeginF = 0` overhang safety. -/
+def resolveConvTransposePolyphaseAxis (axisLabel : String) (inDim k s padBegin outDim maxK : Nat) :
+    Except String (Nat × Nat × Nat × Nat) := do
+  let qOut := (outDim + s - 1) / s
+  let dMin : Int := ceilDivIntNat ((padBegin : Int) - ((k - 1 : Nat) : Int)) s
+  let dMax : Nat := (padBegin + s - 1) / s
+  let pB0 : Nat := if dMin < 0 then (-dMin).toNat else 0
+  let kF0 : Nat := pB0 + dMax + 1
+  let (pB1, kF1) : Nat × Nat :=
+    if kF0 == 2 && pB0 == 0 && (qOut - 1) + 2 > inDim then (1, 3) else (pB0, kF0)
+  let pE1Int : Int := ((qOut + kF1 - 1 : Nat) : Int) - ((inDim + pB1 : Nat) : Int)
+  let pE1 : Nat := if pE1Int < 0 then 0 else pE1Int.toNat
+  let qConv := inDim + pB1 + pE1 - kF1 + 1
+  if kF1 == 0 || kF1 > maxK then
+    throw s!"ConvTranspose: {axisLabel} polyphase kernel size {kF1} outside 1..{maxK}"
+  if pB1 >= kF1 || pE1 >= kF1 || inDim + pB1 + pE1 < kF1 then
+    throw s!"ConvTranspose: {axisLabel} polyphase padding ({pB1}, {pE1}) invalid for kF={kF1}, in={inDim}"
+  if qConv == 0 || qConv * s > 65535 then
+    throw s!"ConvTranspose: {axisLabel} polyphase output dim {qConv * s} out of range 1..65535"
+  pure (kF1, pB1, pE1, qConv)
+
+/-- Build the polyphase forward weight tensor `[Cout * vy * hx, cinW, kFy, kFx]` from ONNX 2D
+    `ConvTranspose` weight `w` of shape `[Cin, Cout / groups, kH, kW]`. -/
+def mkConvTranspose2DPhaseWeight (cout cinW kH kW sy sx pT_orig pL_orig kFy kFx pTF pLF : Nat)
+    (isDw : Bool) (w : TensorVal UInt16) : TensorVal UInt16 :=
+  let coutLocal := if isDw then 1 else cout
+  let tapsF := kFy * kFx
+  let phases := sy * sx
+  let nW := shapeProd w.shape
+  {
+    shape := [cout * sy * sx, cinW, kFy, kFx]
+    data := fun idx =>
+      let tp := idx.val % tapsF
+      let ty := tp / kFx
+      let tx := tp % kFx
+      let rem1 := idx.val / tapsF
+      let ci := rem1 % cinW
+      let lane := rem1 / cinW
+      let co := lane / phases
+      let ph := lane % phases
+      let py := ph / sx
+      let px := ph % sx
+      let dyInt : Int := (ty : Int) - (pTF : Int)
+      let dxInt : Int := (tx : Int) - (pLF : Int)
+      let kyInt : Int := (py : Int) + (pT_orig : Int) - dyInt * (sy : Int)
+      let kxInt : Int := (px : Int) + (pL_orig : Int) - dxInt * (sx : Int)
+      if 0 ≤ kyInt && kyInt < (kH : Int) && 0 ≤ kxInt && kxInt < (kW : Int) then
+        let inCh := if isDw then co else ci
+        let coLoc := if isDw then 0 else co
+        let flatW := ((inCh * coutLocal + coLoc) * kH + kyInt.toNat) * kW + kxInt.toNat
+        if hi : flatW < nW then w.data ⟨flatW, hi⟩ else 0x0000
+      else
+        0x0000
+  }
+
+/-- Build the polyphase forward weight tensor `[Cout * sx, cinW, kFy, kFx]` (either `1 × kF` or
+    `kF × 1` when `transposeH = true`) from ONNX 1D `ConvTranspose` weight `w` of shape
+    `[Cin, Cout / groups, kW]`. -/
+def mkConvTranspose1DPhaseWeight (cout cinW kW sx pL_orig kF pLF : Nat)
+    (isDw transposeH : Bool) (w : TensorVal UInt16) : TensorVal UInt16 :=
+  let coutLocal := if isDw then 1 else cout
+  let sh : List Nat := if transposeH then [cout * sx, cinW, kF, 1] else [cout * sx, cinW, 1, kF]
+  let nW := shapeProd w.shape
+  {
+    shape := sh
+    data := fun idx =>
+      let tx := idx.val % kF
+      let rem1 := idx.val / kF
+      let ci := rem1 % cinW
+      let lane := rem1 / cinW
+      let co := lane / sx
+      let px := lane % sx
+      let dxInt : Int := (tx : Int) - (pLF : Int)
+      let kxInt : Int := (px : Int) + (pL_orig : Int) - dxInt * (sx : Int)
+      if 0 ≤ kxInt && kxInt < (kW : Int) then
+        let inCh := if isDw then co else ci
+        let coLoc := if isDw then 0 else co
+        let flatW := (inCh * coutLocal + coLoc) * kW + kxInt.toNat
+        if hi : flatW < nW then w.data ⟨flatW, hi⟩ else 0x0000
+      else
+        0x0000
+  }
+
+/-- Replicate per-channel bias `[Cout]` across `phases` into `[Cout * phases]`. -/
+def expandConvTransposeBias (cout phases : Nat) (b : TensorVal UInt16) : TensorVal UInt16 :=
+  let nB := shapeProd b.shape
+  {
+    shape := [cout * phases]
+    data := fun idx =>
+      let co := idx.val / phases
+      if hi : co < nB then b.data ⟨co, hi⟩ else 0x0000
+  }
+
+/-- Evaluate one ONNX 2D `ConvTranspose` node (`[1, Cin, Hin, Win]`, weight `[Cin, Cout/g, kH, kW]`,
+    optional bias `[Cout]`, strides `sy, sx ∈ {1, 2}`, `group ∈ {1, Cin}`) via exact polyphase
+    `evalCorePhaseConvVal` (plus optional `evalSlice` when `qConv * s > outDim`). -/
+def evalOnnxConvTranspose2D (attrs : OnnxConvTransposeAttrs) (x w : TensorVal UInt16)
+    (b? : Option (TensorVal UInt16)) : Except String (TensorVal UInt16) := do
+  match x.shape, w.shape with
+  | [1, cin, hin, win], [cinW, coutPerG, kH, kW] =>
+    if cin == 0 || hin == 0 || win == 0 || cinW == 0 || coutPerG == 0 || kH == 0 || kW == 0 then
+      throw s!"evalOnnxNode: ConvTranspose 2D non-positive dims x={x.shape} w={w.shape}"
+    if cin > 65535 || hin > 65535 || win > 65535 then
+      throw s!"evalOnnxNode: ConvTranspose 2D input dims exceed 65535 x={x.shape}"
+    if cinW != cin then
+      throw s!"evalOnnxNode: ConvTranspose 2D weight dim 0 ({cinW}) != input channels ({cin})"
+    if let some ks := attrs.kernelShape? then
+      match ks.toList with
+      | [khA, kwA] =>
+        if khA != (kH : Int) || kwA != (kW : Int) then
+          throw s!"evalOnnxNode: ConvTranspose 2D kernel_shape [{khA}, {kwA}] != [{kH}, {kW}]"
+      | _ => throw s!"evalOnnxNode: ConvTranspose 2D kernel_shape expected 2 ints, got {ks.size}"
+    if let some ds := attrs.dilations? then
+      match ds.toList with
+      | [1, 1] => pure ()
+      | _ => throw s!"evalOnnxNode: ConvTranspose 2D unsupported dilations {ds.toList} (only [1, 1] supported)"
+    let groups := attrs.group?.getD 1
+    let cout := coutPerG * groups
+    if cout == 0 || cout > 65535 then
+      throw s!"evalOnnxNode: ConvTranspose 2D output channels {cout} out of range 1..65535"
+    if !(groups == 1 || (groups == cin && cout == cin)) then
+      throw s!"evalOnnxNode: ConvTranspose 2D unsupported group={groups} for cin={cin} cout={cout}"
+    if let some b := b? then
+      if b.shape != [cout] then
+        throw s!"evalOnnxNode: ConvTranspose 2D bias shape {b.shape} != [{cout}]"
+    let (sy, sx) ←
+      match attrs.strides? with
+      | none => pure (1, 1)
+      | some st =>
+        match st.toList with
+        | [s0, s1] =>
+          if (s0 != 1 && s0 != 2) || (s1 != 1 && s1 != 2) then
+            throw s!"evalOnnxNode: ConvTranspose 2D unsupported strides [{s0}, {s1}] (only 1 or 2 supported)"
+          pure (s0.toNat, s1.toNat)
+        | _ => throw s!"evalOnnxNode: ConvTranspose 2D strides expected 2 ints, got {st.size}"
+    let (opY, opX) ←
+      match attrs.outputPadding? with
+      | none => pure (0, 0)
+      | some op =>
+        match op.toList with
+        | [o0, o1] =>
+          if o0 < 0 || o1 < 0 then
+            throw s!"evalOnnxNode: ConvTranspose 2D negative output_padding [{o0}, {o1}]"
+          pure (o0.toNat, o1.toNat)
+        | _ => throw s!"evalOnnxNode: ConvTranspose 2D output_padding expected 2 ints, got {op.size}"
+    let (padY?, padX?) ←
+      match attrs.pads? with
+      | none => pure (none, none)
+      | some ps =>
+        match ps.toList with
+        | [pt, pl, pb, pr] =>
+          if pt < 0 || pl < 0 || pb < 0 || pr < 0 then
+            throw s!"evalOnnxNode: ConvTranspose 2D negative pads [{pt}, {pl}, {pb}, {pr}]"
+          pure (some (pt.toNat, pb.toNat), some (pl.toNat, pr.toNat))
+        | _ => throw s!"evalOnnxNode: ConvTranspose 2D pads expected 4 ints, got {ps.size}"
+    let (outShapeY?, outShapeX?) ←
+      match attrs.outputShape? with
+      | none => pure (none, none)
+      | some os =>
+        match os.toList with
+        | [oh, ow] =>
+          if oh <= 0 || ow <= 0 then
+            throw s!"evalOnnxNode: ConvTranspose 2D non-positive output_shape [{oh}, {ow}]"
+          pure (some oh.toNat, some ow.toNat)
+        | _ => throw s!"evalOnnxNode: ConvTranspose 2D output_shape expected 2 ints, got {os.size}"
+    let (outH, pT_orig, _) ← resolveOnnxConvTransposeAxisGeom "H" attrs.autoPad hin kH sy opY padY? outShapeY?
+    let (outW, pL_orig, _) ← resolveOnnxConvTransposeAxisGeom "W" attrs.autoPad win kW sx opX padX? outShapeX?
+    if outH > 65535 || outW > 65535 then
+      throw s!"evalOnnxNode: ConvTranspose 2D output dims ({outH}, {outW}) exceed 65535"
+    let (kFy, pTF, pBF, qConvY) ← resolveConvTransposePolyphaseAxis "H" hin kH sy pT_orig outH 16
+    let (kFx0, pLF0, pRF0, qConvX) ← resolveConvTransposePolyphaseAxis "W" win kW sx pL_orig outW 8
+    let isDw := groups == cin && cout == cin && cin > 1
+    let (kFx, pLF, pRF) :=
+      if isDw && kFy == 1 && kFx0 == 1 then (3, 1, 1) else (kFx0, pLF0, pRF0)
+    let cinWPhase := if isDw then 1 else cin
+    let wPhase := mkConvTranspose2DPhaseWeight cout cinWPhase kH kW sy sx pT_orig pL_orig kFy kFx pTF pLF isDw w
+    let bPhase? := b?.map (expandConvTransposeBias cout (sy * sx))
+    let phaseH := qConvY * sy
+    let phaseW := qConvX * sx
+    let outTyPhase : TensorType := { shape := #[1, cout, phaseH, phaseW], dtype := .fp16 }
+    match evalCorePhaseConvVal kFy kFx 1 1 #[pTF, pLF, pBF, pRF] groups sx sy false .none x wPhase bPhase? outTyPhase with
+    | some [yFull] =>
+      if phaseH == outH && phaseW == outW then
+        pure yFull
+      else
+        match evalSlice #[0, 0, 0, 0] #[1, cout, outH, outW] #[1, 1, 1, 1] yFull with
+        | some y => pure y
+        | none => throw s!"evalOnnxNode: ConvTranspose 2D output slice failed {yFull.shape} -> [1, {cout}, {outH}, {outW}]"
+    | _ =>
+      throw s!"evalOnnxNode: ConvTranspose 2D evaluation failed for {x.shape} * {w.shape} -> [1, {cout}, {outH}, {outW}]"
+  | _, _ =>
+    throw s!"evalOnnxNode: ConvTranspose 2D expects 4D input and weight, got x={x.shape} w={w.shape}"
+
+/-- Evaluate one ONNX 1D `ConvTranspose` node (`[1, Cin, Win]`, weight `[Cin, Cout/g, kW]`,
+    optional bias `[Cout]`, stride `sx ∈ {1, 2}` dense/depthwise via `evalCorePhaseConvVal`, or
+    dense `3 ≤ sx ≤ 128` via `evalCoreConvVal` + reshape/transpose/reshape + optional slice). -/
+def evalOnnxConvTranspose1D (attrs : OnnxConvTransposeAttrs) (x w : TensorVal UInt16)
+    (b? : Option (TensorVal UInt16)) : Except String (TensorVal UInt16) := do
+  match x.shape, w.shape with
+  | [1, cin, win], [cinW, coutPerG, kW] =>
+    if cin == 0 || win == 0 || cinW == 0 || coutPerG == 0 || kW == 0 then
+      throw s!"evalOnnxNode: ConvTranspose 1D non-positive dims x={x.shape} w={w.shape}"
+    if cin > 65535 || win > 65535 then
+      throw s!"evalOnnxNode: ConvTranspose 1D input dims exceed 65535 x={x.shape}"
+    if cinW != cin then
+      throw s!"evalOnnxNode: ConvTranspose 1D weight dim 0 ({cinW}) != input channels ({cin})"
+    if let some ks := attrs.kernelShape? then
+      match ks.toList with
+      | [kwA] =>
+        if kwA != (kW : Int) then
+          throw s!"evalOnnxNode: ConvTranspose 1D kernel_shape [{kwA}] != [{kW}]"
+      | _ => throw s!"evalOnnxNode: ConvTranspose 1D kernel_shape expected 1 int, got {ks.size}"
+    if let some ds := attrs.dilations? then
+      match ds.toList with
+      | [1] => pure ()
+      | _ => throw s!"evalOnnxNode: ConvTranspose 1D unsupported dilations {ds.toList} (only [1] supported)"
+    let groups := attrs.group?.getD 1
+    let cout := coutPerG * groups
+    if cout == 0 || cout > 65535 then
+      throw s!"evalOnnxNode: ConvTranspose 1D output channels {cout} out of range 1..65535"
+    if !(groups == 1 || (groups == cin && cout == cin)) then
+      throw s!"evalOnnxNode: ConvTranspose 1D unsupported group={groups} for cin={cin} cout={cout}"
+    if let some b := b? then
+      if b.shape != [cout] then
+        throw s!"evalOnnxNode: ConvTranspose 1D bias shape {b.shape} != [{cout}]"
+    let sx ←
+      match attrs.strides? with
+      | none => pure 1
+      | some st =>
+        match st.toList with
+        | [s0] =>
+          if s0 <= 0 || s0 > 128 then
+            throw s!"evalOnnxNode: ConvTranspose 1D unsupported stride [{s0}] (expected 1..128)"
+          pure s0.toNat
+        | _ => throw s!"evalOnnxNode: ConvTranspose 1D strides expected 1 int, got {st.size}"
+    let opX ←
+      match attrs.outputPadding? with
+      | none => pure 0
+      | some op =>
+        match op.toList with
+        | [o0] =>
+          if o0 < 0 then
+            throw s!"evalOnnxNode: ConvTranspose 1D negative output_padding [{o0}]"
+          pure o0.toNat
+        | _ => throw s!"evalOnnxNode: ConvTranspose 1D output_padding expected 1 int, got {op.size}"
+    let padX? ←
+      match attrs.pads? with
+      | none => pure none
+      | some ps =>
+        match ps.toList with
+        | [pl, pr] =>
+          if pl < 0 || pr < 0 then
+            throw s!"evalOnnxNode: ConvTranspose 1D negative pads [{pl}, {pr}]"
+          pure (some (pl.toNat, pr.toNat))
+        | _ => throw s!"evalOnnxNode: ConvTranspose 1D pads expected 2 ints, got {ps.size}"
+    let outShapeX? ←
+      match attrs.outputShape? with
+      | none => pure none
+      | some os =>
+        match os.toList with
+        | [ow] =>
+          if ow <= 0 then
+            throw s!"evalOnnxNode: ConvTranspose 1D non-positive output_shape [{ow}]"
+          pure (some ow.toNat)
+        | _ => throw s!"evalOnnxNode: ConvTranspose 1D output_shape expected 1 int, got {os.size}"
+    let (outW, pL_orig, _) ← resolveOnnxConvTransposeAxisGeom "W" attrs.autoPad win kW sx opX padX? outShapeX?
+    if outW > 65535 then
+      throw s!"evalOnnxNode: ConvTranspose 1D output width {outW} exceeds 65535"
+    let (kFx0, pLF0, pRF0, qConvX) ← resolveConvTransposePolyphaseAxis "W" win kW sx pL_orig outW 16
+    let isDw := groups == cin && cout == cin && cin > 1
+    if sx == 1 || sx == 2 then
+      let (kFx, pLF, pRF) := if isDw && kFx0 == 1 then (3, 1, 1) else (kFx0, pLF0, pRF0)
+      let cinWPhase := if isDw then 1 else cin
+      let bPhase? := b?.map (expandConvTransposeBias cout sx)
+      let phaseW := qConvX * sx
+      if kFx <= 8 then
+        let wPhase := mkConvTranspose1DPhaseWeight cout cinWPhase kW sx pL_orig kFx pLF isDw false w
+        let outTyPhase : TensorType := { shape := #[1, cout, phaseW], dtype := .fp16 }
+        match evalCorePhaseConvVal 1 kFx 1 1 #[0, pLF, 0, pRF] groups sx 1 false .none x wPhase bPhase? outTyPhase with
+        | some [yFull] =>
+          if phaseW == outW then pure yFull
+          else match evalSlice #[0, 0, 0] #[1, cout, outW] #[1, 1, 1] yFull with
+            | some y => pure y
+            | none => throw s!"evalOnnxNode: ConvTranspose 1D slice failed {yFull.shape} -> [1, {cout}, {outW}]"
+        | _ => throw s!"evalOnnxNode: ConvTranspose 1D evaluation failed for {x.shape} * {w.shape}"
+      else
+        -- 9 ≤ kFx ≤ 16: H-axis transposed [1, Cin, Win, 1] with vy = sx, hx = 1
+        let some x4 := evalReshape #[1, cin, 1, win] x
+          | throw s!"evalOnnxNode: ConvTranspose 1D lift failed for {x.shape}"
+        let some xT := evalTranspose #[0, 1, 3, 2] x4
+          | throw s!"evalOnnxNode: ConvTranspose 1D input transpose failed for {x4.shape}"
+        let wPhase := mkConvTranspose1DPhaseWeight cout cinWPhase kW sx pL_orig kFx pLF isDw true w
+        let outTyT : TensorType := { shape := #[1, cout, phaseW, 1], dtype := .fp16 }
+        match evalCorePhaseConvVal kFx 1 1 1 #[pLF, 0, pRF, 0] groups 1 sx false .none xT wPhase bPhase? outTyT with
+        | some [yTFull] =>
+          let yTSliced ←
+            if phaseW == outW then pure yTFull
+            else match evalSlice #[0, 0, 0, 0] #[1, cout, outW, 1] #[1, 1, 1, 1] yTFull with
+              | some ys => pure ys
+              | none => throw s!"evalOnnxNode: ConvTranspose 1D H-slice failed {yTFull.shape}"
+          let some y4 := evalTranspose #[0, 1, 3, 2] yTSliced
+            | throw s!"evalOnnxNode: ConvTranspose 1D output transpose failed for {yTSliced.shape}"
+          match evalReshape #[1, cout, outW] y4 with
+          | some y => pure y
+          | none => throw s!"evalOnnxNode: ConvTranspose 1D unlift failed for {y4.shape}"
+        | _ => throw s!"evalOnnxNode: ConvTranspose 1D extended evaluation failed for {x.shape} * {w.shape}"
+    else
+      -- General 1D stride 3 ≤ sx ≤ 128 (dense only): [Cout*sx] forward conv + [1, Cout, sx, Q] -> [1, Cout, Q, sx] -> [1, Cout, Q*sx]
+      if groups != 1 then
+        throw s!"evalOnnxNode: ConvTranspose 1D stride={sx} > 2 requires group=1, got {groups}"
+      let coutExp := cout * sx
+      if coutExp > 65535 then
+        throw s!"evalOnnxNode: ConvTranspose 1D expanded channels {coutExp} exceed 65535"
+      let some x4 := evalReshape #[1, cin, 1, win] x
+        | throw s!"evalOnnxNode: ConvTranspose 1D lift failed for {x.shape}"
+      let bExp? := b?.map (expandConvTransposeBias cout sx)
+      let yConv4 ←
+        if kFx0 <= 8 then
+          let wExp := mkConvTranspose1DPhaseWeight cout cin kW sx pL_orig kFx0 pLF0 false false w
+          let outTy4 : TensorType := { shape := #[1, coutExp, 1, qConvX], dtype := .fp16 }
+          match evalCoreConvVal 1 kFx0 1 1 #[0, pLF0, 0, pRF0] 1 .none x4 wExp bExp? outTy4 with
+          | some [yc] => pure yc
+          | _ => throw s!"evalOnnxNode: ConvTranspose 1D stride-{sx} conv failed for {x.shape} * {w.shape}"
+        else
+          let some xT := evalTranspose #[0, 1, 3, 2] x4
+            | throw s!"evalOnnxNode: ConvTranspose 1D input transpose failed for {x4.shape}"
+          let wExp := mkConvTranspose1DPhaseWeight cout cin kW sx pL_orig kFx0 pLF0 false true w
+          let outTyT : TensorType := { shape := #[1, coutExp, qConvX, 1], dtype := .fp16 }
+          match evalCoreConvVal kFx0 1 1 1 #[pLF0, 0, pRF0, 0] 1 .none xT wExp bExp? outTyT with
+          | some [yT] =>
+            match evalTranspose #[0, 1, 3, 2] yT with
+            | some yc => pure yc
+            | none => throw s!"evalOnnxNode: ConvTranspose 1D stride-{sx} conv transpose failed"
+          | _ => throw s!"evalOnnxNode: ConvTranspose 1D stride-{sx} extended conv failed for {x.shape} * {w.shape}"
+      let some y4Ph := evalReshape #[1, cout, sx, qConvX] yConv4
+        | throw s!"evalOnnxNode: ConvTranspose 1D phase reshape failed {yConv4.shape}"
+      let some y4Tr := evalTranspose #[0, 1, 3, 2] y4Ph
+        | throw s!"evalOnnxNode: ConvTranspose 1D phase transpose failed {y4Ph.shape}"
+      let phaseW := qConvX * sx
+      let some y3Full := evalReshape #[1, cout, phaseW] y4Tr
+        | throw s!"evalOnnxNode: ConvTranspose 1D phase unreshape failed {y4Tr.shape}"
+      if phaseW == outW then
+        pure y3Full
+      else
+        match evalSlice #[0, 0, 0] #[1, cout, outW] #[1, 1, 1] y3Full with
+        | some y => pure y
+        | none => throw s!"evalOnnxNode: ConvTranspose 1D final slice failed {y3Full.shape} -> [1, {cout}, {outW}]"
+  | _, _ =>
+    throw s!"evalOnnxNode: ConvTranspose 1D expects 3D input and weight, got x={x.shape} w={w.shape}"
+
+/-- Evaluate one ONNX `ConvTranspose` node (opset ≥ 1, 2D `[1, C, H, W]` or 1D `[1, C, W]` FP16)
+    with static FP16 weight and optional static FP16 bias using Q15.16 NE `phaseConv` / `conv`
+    semantics (consistent with `Conv`/`MatMul`). -/
+def evalOnnxConvTranspose (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState := do
+  if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then
+    throw s!"evalOnnxNode: ConvTranspose expects 2 or 3 inputs and 1 output, got {nd.inputs.size} and {nd.outputs.size}"
+  let attrs ← parseOnnxConvTransposeAttrsAux {} nd.attributes.toList
+  let xName := nd.inputs[0]!
+  let wName := nd.inputs[1]!
+  let bName? : Option String :=
+    if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none
+  let outName := nd.outputs[0]!
+  let some x := onnxValEnvLookup st.env xName
+    | throw s!"evalOnnxNode: unknown ConvTranspose input tensor '{xName}'"
+  let some w := onnxValEnvLookup st.env wName
+    | throw s!"evalOnnxNode: unknown ConvTranspose weight tensor '{wName}'"
+  let b? ← match bName? with
+    | none => pure none
+    | some bn =>
+      match onnxValEnvLookup st.env bn with
+      | some b => pure (some b)
+      | none => throw s!"evalOnnxNode: unknown ConvTranspose bias tensor '{bn}'"
+  let y ←
+    if x.shape.length == 4 then
+      evalOnnxConvTranspose2D attrs x w b?
+    else if x.shape.length == 3 then
+      evalOnnxConvTranspose1D attrs x w b?
+    else
+      throw s!"evalOnnxNode: ConvTranspose expects 4D [1, C, H, W] or 3D [1, C, W] input, got {x.shape}"
+  pure { st with env := (outName, y) :: st.env }
+
+/-- Extended dispatch for the 9 dense/spatial FP16 operators (`LeakyRelu`, `Elu`, `Swish`, `Abs`,
+    `Exp`, `PRelu`, `InstanceNormalization`, `Resize`, `ConvTranspose`). -/
+def evalOnnxNodeExtendedDense (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
+    Except String OnnxEvalState :=
+  match nd.opType with
+  | "LeakyRelu" => evalOnnxLeakyRelu opset st nd
+  | "Elu" => evalOnnxElu opset st nd
+  | "Swish" => evalOnnxSwish opset st nd
+  | "Abs" => evalOnnxAbs opset st nd
+  | "Exp" => evalOnnxExp opset st nd
+  | "PRelu" => evalOnnxPReLU opset st nd
+  | "InstanceNormalization" => evalOnnxInstanceNorm opset st nd
+  | "Resize" => evalOnnxResize opset st nd
+  | "ConvTranspose" => evalOnnxConvTranspose st nd
+  | other => .error s!"evalOnnxNode: unsupported ONNX op '{other}'"
+
 /-- Evaluate one ONNX node under the full extended ONNX specification (`evalOnnxNode` plus
     `Constant`, `Shape`, `Identity`, extended `Cast`, static `INT64` shape-graph ops, `Erf`,
-    `Pow`, `Expand`, activation `Gather`, power-of-two patchify 2D `Conv`, and arbitrary-rank
-    pure-view intermediates in `Unsqueeze`/`Squeeze`/`Split`). -/
+    `Pow`, `Expand`, activation `Gather`, power-of-two patchify 2D `Conv`, arbitrary-rank
+    pure-view intermediates in `Unsqueeze`/`Squeeze`/`Split`, and `LeakyRelu`/`Elu`/`Swish`/
+    `Abs`/`Exp`/`PRelu`/`InstanceNormalization`/`Resize`/`ConvTranspose`). -/
 def evalOnnxNodeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
     Except String OnnxEvalState := do
   if !nd.domain.isEmpty && nd.domain != "ai.onnx" then
@@ -6308,6 +7395,9 @@ def evalOnnxNodeExtended (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
         match evalOnnxConv2DPatchify st.env nd with
         | .ok env' => pure { st with env := env' }
         | .error _ => throw baseErr
+  | "LeakyRelu" | "Elu" | "Swish" | "Abs" | "Exp" | "PRelu"
+  | "InstanceNormalization" | "Resize" | "ConvTranspose" =>
+    evalOnnxNodeExtendedDense opset st nd
   | _ =>
     let (env', int64Inits', deqEnv') ←
       evalOnnxNode opset st.fp16Inits st.quantInits st.int64Inits st.deqEnv st.env nd

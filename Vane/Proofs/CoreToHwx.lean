@@ -990,6 +990,23 @@ private theorem extractCoreDagNode_synOk_and_env
           cases bId? with
           | none => exact synOk_one hd (option_ite_some_none hb2).2 hv
           | some bId => dsimp only at hb2; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb2; cases hb2 | some _ => rw [hlb] at hb2; exact synOk_one hd (option_ite_some_none (option_ite_none_some hb2).2).2 hv
+      | phaseConv kh kw sh sw pads groups hx vy _ hasBias act =>
+        unfold extractCoreDagNode at h
+        refine fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
+        refine match_conv_ins insL hasBias h1 fun xId wId bId? hb => ?_; clear h1
+        cases hlx : lookupLogicalShape env xId with | none => rw [hlx] at hb; cases hb | some px =>
+        rcases px with ⟨_, inDims⟩; rw [hlx] at hb; clear hlx
+        cases hlw : lookupCoreConst cEnv wId with | none => rw [hlw] at hb; cases hb | some pw =>
+        rcases pw with ⟨_, _⟩; rw [hlw] at hb; clear hlw
+        cases ha : extractConvAct? act with | none => rw [ha] at hb; cases hb | some _ =>
+        rw [ha] at hb; have hv := extractConvAct?_valid ha
+        have hb1 := (option_ite_none_some hb).2; clear hb
+        cases hcg : checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy with | none => rw [hcg] at hb1; cases hb1 | some cg =>
+        rcases cg with ⟨_, _, _⟩; rw [hcg] at hb1; clear hcg
+        have hb2 := (option_ite_none_some hb1).2; clear hb1
+        cases bId? with
+        | none => exact synOk_one hd (option_ite_some_none hb2).2 hv
+        | some bId => dsimp only at hb2; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb2; cases hb2 | some _ => rw [hlb] at hb2; exact synOk_one hd (option_ite_some_none (option_ite_none_some hb2).2).2 hv
       | pool kind kh kw sh sw pad excl =>
         unfold extractCoreDagNode at h
         refine fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
@@ -1237,13 +1254,8 @@ private theorem coreNode_normed_step
   cases nd with
   | unary _ _ _ _ => rcases hSatNd with ⟨_, _, _, hy, _, hTy, hPix⟩; exact ⟨_, hNormOk, envValNormed_extend hNormed (envValNormed_of_sat hy hTy fun _ _ _ => by rw [hPix]; exact neNorm_evalDagUnaryOp hSynNd _), trivial⟩
   | binary _ _ _ _ _ _ _ _ => rcases hSatNd with ⟨_, _, _, _, _, _, hy, _, _, _, _, hTy, hPix⟩; exact ⟨_, hNormOk, envValNormed_extend hNormed (envValNormed_of_sat hy hTy fun _ _ _ => by rw [hPix]; exact neNorm_peF16Binary _ _ _), trivial⟩
-  | neConv _ cOut _ _ _ _ _ _ _ _ _ _ _ _ hx' vy' ep' =>
-    have hOutN : EnvValNormed cEnvExt cOut := by
-      cases hx' with | zero => exact False.elim hSatNd | succ n1 => cases n1 with | succ _ => exact False.elim hSatNd | zero =>
-      cases vy' with | zero => exact False.elim hSatNd | succ n2 => cases n2 with | succ _ => exact False.elim hSatNd | zero =>
-      cases ep' with | true => exact False.elim hSatNd | false =>
-      rcases hSatNd with ⟨_, _, _, _, _, hy, _, hTy, hPix⟩; exact envValNormed_of_sat hy hTy fun _ _ _ => by rw [hPix]; exact neNorm_convActDesc hSynNd (neNorm_q15ToFp16 _)
-    exact ⟨_, hNormOk, envValNormed_extend hNormed hOutN, trivial⟩
+  | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+    rcases hSatNd with ⟨_, _, _, _, _, hy, _, hTy, hPix⟩; exact ⟨_, hNormOk, envValNormed_extend hNormed (envValNormed_of_sat hy hTy fun _ _ _ => by rw [hPix]; exact neNorm_convActDesc hSynNd (neNorm_q15ToFp16 _)), trivial⟩
   | neConvQuant _ _ _ _ _ _ _ _ _ _ _ => rcases hSatNd with ⟨_, _, _, hy, _, hTy, hEvQ⟩; exact ⟨_, hNormOk, envValNormed_extend hNormed (envValNormed_of_sat hy hTy fun ch r col => neNorm_evalNeConvQuantTensor hSynNd hEvQ ch r col), trivial⟩
   | pePool _ _ _ _ _ _ _ _ _ _ _ => rcases hSatNd with ⟨_, _, _, hy, _, hTy, hPix⟩; exact ⟨_, hNormOk, envValNormed_extend hNormed (envValNormed_of_sat hy hTy fun _ _ _ => by rw [hPix]; exact neNorm_evalPePoolPixel ..), trivial⟩
   | nePool _ _ _ _ _ _ _ _ _ _ _ => rcases hSatNd with ⟨_, _, _, hy, _, hTy, hPix⟩; exact ⟨_, hNormOk, envValNormed_extend hNormed (envValNormed_of_sat hy hTy fun _ _ _ => by rw [hPix]; exact neNorm_evalNePoolPixel ..), trivial⟩

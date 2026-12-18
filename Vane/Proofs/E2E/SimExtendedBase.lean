@@ -2129,11 +2129,15 @@ private theorem evalOnnxNode_implies_extended
       nd.opType ≠ "Add" ∧ nd.opType ≠ "Sub" ∧ nd.opType ≠ "Mul" ∧ nd.opType ≠ "Div" ∧
       nd.opType ≠ "Concat" ∧ nd.opType ≠ "Reshape" ∧ nd.opType ≠ "Slice" ∧
       nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
-      nd.opType ≠ "Conv" →
+      nd.opType ≠ "Conv" ∧
+      nd.opType ≠ "LeakyRelu" ∧ nd.opType ≠ "Elu" ∧ nd.opType ≠ "Swish" ∧
+      nd.opType ≠ "Abs" ∧ nd.opType ≠ "Exp" ∧ nd.opType ≠ "PRelu" ∧
+      nd.opType ≠ "InstanceNormalization" ∧ nd.opType ≠ "Resize" ∧ nd.opType ≠ "ConvTranspose" →
       evalOnnxNodeExtended opset st nd =
         .ok { st with env := env', int64Inits := i64', deqEnv := deq' } := by
     intro hFr hOps
-    rcases hOps with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20⟩
+    rcases hOps with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20,
+      h21, h22, h23, h24, h25, h26, h27, h28, h29⟩
     unfold evalOnnxNodeExtended
     rw [hDom]; simp only [Bool.false_eq_true, ↓reduceIte]
     rw [hFr]; simp only [bind, Except.bind, pure, Except.pure, st, hOk]

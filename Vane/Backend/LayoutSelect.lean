@@ -411,6 +411,181 @@ private def lowerConv (nd : IRNode CoreOp) (baseName ctx : String)
     (.neConv kh kw sh sw padMode mode cin cout weightData bBytes? act none wgId lbl) #[xAVid] outSh
   registerVal outVid aOut outTy
 
+private def choosePhaseConvSokSlices
+    (target : Target) (fullSh : ConvSpec) (act : ConvActivation) (bias? : Option ByteArray)
+    (ctx : String) : Except String (Array Nat) := do
+  let lutPayload? ← match act with
+    | .lut lspec => some <$> buildLutTable lspec
+    | _ => pure none
+  let extraLutBytes := if lutPayload?.isSome then lutTableBytes else 0
+  let shiftBits? := lutPayload?.bind (·.inputShiftBits)
+  let hasEffBias := bias?.isSome || shiftBits?.isSome
+  let fits (dc : Nat) : Bool :=
+    let sh : ConvSpec := { fullSh with cout := dc }
+    let biasInK := hasEffBias && (dc > 1 || sh.isPhaseConv)
+    (chooseConvTiling target sh extraLutBytes biasInK).isOk
+  if fits fullSh.cout then
+    return #[fullSh.cout]
+  let mut bestDc : Nat := 0
+  let mut lo : Nat := 1
+  let mut hi : Nat := fullSh.cout
+  for _ in [:20] do
+    if lo > hi then break
+    let mid := (lo + hi) / 2
+    if fits mid then
+      bestDc := mid
+      lo := mid + 1
+    else
+      if mid == 0 then break
+      hi := mid - 1
+  if bestDc == 0 then
+    throw s!"{ctx}: phaseConv SOK split failed (even Cout=1 exceeds 64 KiB kernel chunk / L2 cap for Cin={fullSh.cin}, hx={fullSh.hx}, vy={fullSh.vy})"
+  let numSlices := ceilDiv fullSh.cout bestDc
+  let base := fullSh.cout / numSlices
+  let rem := fullSh.cout % numSlices
+  let mut out : Array Nat := Array.mkEmpty numSlices
+  for i in [:numSlices] do
+    out := out.push (base + if i < rem then 1 else 0)
+  pure out
+
+private def lowerPhaseConv (nd : IRNode CoreOp) (baseName ctx : String)
+    (kh kw sh sw : Nat) (pads : Array Nat) (groups hx vy : Nat)
+    (edgePad hasBias : Bool) (act : ConvActivation) :
+    LayoutM Unit := do
+  let expIn := if hasBias then 3 else 2
+  if nd.inputs.size != expIn || nd.outputs.size != 1 then
+    throw s!"{ctx}: phaseConv expects {expIn} inputs and 1 output (got {nd.inputs.size} inputs, {nd.outputs.size} outputs)"
+  if (hx != 1 && hx != 2) || (vy != 1 && vy != 2) then
+    throw s!"{ctx}: phaseConv requires hx, vy in (1, 2), got hx={hx}, vy={vy}"
+  let xId := nd.inputs[0]!; let wId := nd.inputs[1]!
+  let (outVid, outTy) := nd.outputs[0]!
+  let xAVid ← lookupVal xId ctx
+  let xTy ← lookupLogTy xId ctx
+  if xTy.shape.size == 4 && outTy.shape.size == 4 then
+    if xTy.shape[0]! != 1 || outTy.shape[0]! != 1 then
+      throw s!"{ctx}: phaseConv 4D requires batch N=1, got {xTy.shape.toList} -> {outTy.shape.toList}"
+  else if xTy.shape.size == 3 && outTy.shape.size == 3 then
+    if xTy.shape[0]! != 1 || outTy.shape[0]! != 1 then
+      throw s!"{ctx}: phaseConv 3D requires batch N=1, got {xTy.shape.toList} -> {outTy.shape.toList}"
+    if kh != 1 || sh != 1 || vy != 1 || pads.size != 4 || pads[0]! != 0 || pads[2]! != 0 then
+      throw s!"{ctx}: phaseConv 3D requires kh=1, sy=1, vy=1, pt=0, pb=0 (got kh={kh}, sy={sh}, vy={vy}, pads={pads.toList})"
+  else
+    throw s!"{ctx}: phaseConv requires 4D [1,C,H,W] or 3D [1,C,W] input/output, got {xTy.shape.toList} -> {outTy.shape.toList}"
+
+  let xSh4 ← logicalToShape4D xTy.shape ctx
+  let outSh4 ← logicalToShape4D outTy.shape ctx
+  let cin := xSh4.c; let h := xSh4.h; let w := xSh4.w
+  let cout := outSh4.c
+  let phases := hx * vy
+  let totalLanes := cout * phases
+
+  let bBytes? ←
+    if hasBias then
+      let bId := nd.inputs[2]!
+      let some (bTy, bPay) ← lookupConst bId
+        | throw s!"{ctx}: phaseConv bias %{bId} must be a constant"
+      if bTy.shape != #[totalLanes] then
+        throw s!"{ctx}: phaseConv bias shape {bTy.shape.toList} != expected [{totalLanes}]"
+      let bb ← bPay.toFp16Bytes s!"{baseName}_bias"
+      recordWeights 1 bb.size
+      pure (some bb)
+    else pure none
+
+  if (← lookupDeq wId).isSome then
+    throw s!"{ctx}: phaseConv does not support quantized weights"
+  let some (wTy, wPay) ← lookupConst wId
+    | throw s!"{ctx}: phaseConv weight %{wId} must be a constant"
+  let wBytes ← wPay.toFp16Bytes s!"{baseName}_weights"
+  recordWeights 1 wBytes.size
+
+  if wTy.shape.size != 4 then
+    throw s!"{ctx}: phaseConv weight must be 4D [Cout*vy*hx,Cin/G,kH,kW], got {wTy.shape.toList}"
+  if wTy.shape[0]! != totalLanes || wTy.shape[2]! != kh || wTy.shape[3]! != kw then
+    throw s!"{ctx}: phaseConv weight shape {wTy.shape.toList} incompatible with totalLanes={totalLanes}, k={kh}x{kw}"
+  let cinPerG := wTy.shape[1]!
+
+  let (padMode, mode, outSh, lbl) ←
+    if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+      if groups != 1 then throw s!"{ctx}: phaseConv 1x1 requires group=1, got {groups}"
+      if pads != #[0, 0, 0, 0] then throw s!"{ctx}: phaseConv 1x1 requires pads [0,0,0,0], got {pads.toList}"
+      if cinPerG != cin then
+        throw s!"{ctx}: phaseConv 1x1 weight cin={cinPerG} != input cin={cin}"
+      let lbl := s!"phase_conv1x1_{hx}x{vy}"
+      pure (PadMode.same, ConvMode.dense, ({ n := 1, c := cout, h := h * vy, w := w * hx } : Shape4D), lbl)
+    else if 1 ≤ kh && kh ≤ 16 && 1 ≤ kw && kw ≤ 8 then
+      if (sh != 1 && sh != 2) || (sw != 1 && sw != 2) then
+        throw s!"{ctx}: phaseConv {kh}x{kw} requires strides 1 or 2, got [{sh},{sw}]"
+      let mode ←
+        if groups == 1 then
+          if cinPerG != cin then
+            throw s!"{ctx}: dense phaseConv weight cin={cinPerG} != input cin={cin}"
+          pure ConvMode.dense
+        else if groups == cin && cout == cin && cin > 1 then
+          if cinPerG != 1 then
+            throw s!"{ctx}: depthwise phaseConv weight cinPerG={cinPerG} != 1"
+          pure ConvMode.depthwise
+        else
+          throw s!"{ctx}: grouped phaseConv {kh}x{kw} (group={groups}, cin={cin}, cout={cout}) is not supported"
+      let (padMode, ho, wo) ← resolveConvPadMode h w kh kw sh sw pads ctx
+      let lbl := s!"phase_conv{kh}x{kw}_{hx}x{vy}"
+      pure (padMode, mode, ({ n := 1, c := cout, h := ho * vy, w := wo * hx } : Shape4D), lbl)
+    else
+      throw s!"{ctx}: unsupported phaseConv kernel size {kh}x{kw} (supported: 1..16 x 1..8)"
+
+  if outSh != outSh4 then
+    throw s!"{ctx}: phaseConv output shape {outSh4.toArray.toList} != expected {outSh.toArray.toList}"
+  if outSh.h > 65535 || outSh.w > 65535 then
+    throw s!"{ctx}: phaseConv output spatial dims ({outSh.h}x{outSh.w}) exceed 65535"
+
+  let slices ←
+    if mode == .dense then
+      let fullSh : ConvSpec :=
+        if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+          { kernelSize := 1, mode := .dense, h := h, w := w,
+            cin := cin, cout := cout, stride := 1, pad := padMode,
+            hx := hx, vy := vy, edgePad := edgePad }
+        else if kh == 3 && kw == 3 && sh == sw then
+          { kernelSize := 3, mode := .dense, h := h, w := w,
+            cin := cin, cout := cout, stride := sh, pad := padMode,
+            hx := hx, vy := vy, edgePad := edgePad }
+        else
+          { kernelSize := max kh kw, mode := .dense, h := h, w := w,
+            cin := cin, cout := cout, stride := max sh sw, pad := padMode,
+            kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw,
+            hx := hx, vy := vy, edgePad := edgePad }
+      choosePhaseConvSokSlices (← get).target fullSh act bBytes? ctx
+    else
+      pure #[cout]
+
+  if slices.size <= 1 then
+    let wgId ← allocWgId
+    let aOut ← pushAneNode baseName
+      (.neConv kh kw sh sw padMode mode cin cout (.fp16 wBytes) bBytes? act none wgId lbl hx vy edgePad)
+      #[xAVid] outSh
+    registerVal outVid aOut outTy
+  else
+    let taps := kh * kw
+    let isGraphOut := (← get).graphOutputs.contains outVid
+    let mut cOff : Nat := 0
+    let mut sliceVids : Array ValueId := Array.mkEmpty slices.size
+    let mut sliceShapes : Array Shape4D := Array.mkEmpty slices.size
+    for si in [:slices.size] do
+      let dc := slices[si]!
+      let wSlice := wBytes.extract (2 * cOff * phases * cin * taps) (2 * (cOff + dc) * phases * cin * taps)
+      let bSlice? := bBytes?.map fun b => b.extract (2 * cOff * phases) (2 * (cOff + dc) * phases)
+      let slSh : Shape4D := { outSh with c := dc }
+      let slWg ← allocWgId
+      let sv ← pushAneNode (← freshName s!"{baseName}_s{si}")
+        (.neConv kh kw sh sw padMode .dense cin dc (.fp16 wSlice) bSlice? act none slWg lbl hx vy edgePad)
+        #[xAVid] slSh (logicalNm := baseName)
+      sliceVids := sliceVids.push sv
+      sliceShapes := sliceShapes.push slSh
+      cOff := cOff + dc
+    let joinDesc := dmaViewSpecFromConcat sliceShapes 1 outSh (aliasable := !isGraphOut)
+    let aOut ← pushAneNode (← freshName s!"{baseName}_sok_join")
+      (.dmaView joinDesc "concat") sliceVids outSh (logicalNm := baseName)
+    registerVal outVid aOut outTy
+
 private def emitMatmulCore (mmBase : String) (heads m k n : Nat) (trA trB : Bool)
     (scaleBits : UInt16) (effA effB : ValueId) : LayoutM ValueId := do
   let emitScratchTr (suffix label : String) (rows cols : Nat) (vid : ValueId) : LayoutM ValueId := do
@@ -773,14 +948,15 @@ private def lowerTranspose (nd : IRNode CoreOp) (baseName ctx : String) (perm : 
     if perm.size != 4 then throw s!"{ctx}: perm must have length 4, got {perm.toList}"
     if !(← get).allowViewOps then
       throw s!"{ctx}: non-no-op view op Transpose (perm={perm.toList}) requires --allow-view-ops=true"
-    let isGraphOutput := (← get).graphOutputs.contains outVid
     let v ← match planTranspose inSh4 perm with
       | .ok vp =>
         if vp.outShape.n != 1 then
           throw s!"{ctx}: Transpose output batch dimension must be 1, got {vp.outShape.n}"
         emitPlanView baseName inSh4 vp "transpose" xAVid
-      | .error err =>
-        if isGraphOutput then throw err
+      | .error _ =>
+        -- Oversized T-mode transpose (`C > W`): emit into BAR 3 DRAM scratch; if this value
+        -- becomes a graph output, the post-pass below appends `neAct .copy` (matching
+        -- `CoreFp16Sem.resolveCoreOutputs`).
         let (vp, reqScratch) ← planTransposeScratch inSh4 perm
         let desc := { dmaViewSpecFromPlan inSh4 vp with minDramBytes := reqScratch }
         pushAneNode baseName (.dmaView desc "transpose") #[xAVid] vp.outShape (outPlace? := some .dram)
@@ -958,6 +1134,8 @@ def lowerCoreToAneRaw (g : SSAGraph CoreOp) (opts : LayoutSelectOptions := {}) :
           deqMap := st.deqMap.push (vid, fmt, nd.inputs[0]!), logTyMap := st.logTyMap.push (vid, ty) }
       | .conv kh kw sh sw pads groups hasBias act =>
         lowerConv nd baseName ctx kh kw sh sw pads groups hasBias act
+      | .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act =>
+        lowerPhaseConv nd baseName ctx kh kw sh sw pads groups hx vy edgePad hasBias act
       | .matmul trA trB scaleBits =>
         lowerMatmul nd baseName ctx trA trB scaleBits
       | .elemUnary uop => lowerElemUnary nd baseName ctx uop

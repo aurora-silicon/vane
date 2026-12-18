@@ -3,6 +3,10 @@ module
 public import Vane.Proofs.E2E.SimExtendedOps
 import Vane.Proofs.E2E.SimExtendedViews
 import Vane.Proofs.E2E.SimExtendedRuntime
+import Vane.Proofs.E2E.SimDenseAct
+import Vane.Proofs.E2E.SimDenseNorm
+import Vane.Proofs.E2E.SimDenseResize
+import Vane.Proofs.E2E.SimDenseConvT1D
 import Vane.Proofs.E2E.Sim
 import all Vane.Proofs.E2E.SimExtendedBase
 import all Vane.Frontend.Lower
@@ -213,6 +217,16 @@ private theorem evalOnnxNode_implies_extended
       simp only [h3F, hQF, Bool.false_eq_true, ↓reduceIte] at ha4
       obtain ⟨env1, hC2, hP⟩ := except_bind_ok ha4; cases hP
       simp only [hC2]
+  -- Dense/spatial extended ops (rejected by legacy `evalOnnxNode`)
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
+  · cases ha4
   -- Wildcard (all other ops call `evalOnnxNode` directly)
   · rw [hEv]
 
@@ -475,6 +489,29 @@ theorem lowerOnnxNodeExtended_sim
                 refine ⟨?_, hNNOut⟩
                 rw [evalNodes_append, evalNodes_onnx_eq_core_of_no_lut envCore matNds hNoLutM, hEvMat]
                 exact hCoreP
+    · rename_i hLr
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerLeakyRelu_sim hDom hFresh hLr hSub hRel
+    · rename_i hEl
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerElu_sim hDom hFresh hEl hSub hRel
+    · rename_i hSw
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerSwish_sim hDom hFresh hSw hSub hRel
+    · rename_i hAb
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerAbs_sim hDom hFresh hAb hSub hRel
+    · rename_i hExOp
+      obtain ⟨⟨nv1, mp1, nds1⟩, hSub, hP⟩ := except_bind_ok h2; cases hP
+      exact lowerExp_sim hDom hFresh hExOp hSub hRel
+    · rename_i hPr
+      exact lowerPReLU_sim hDom hFresh hPr h2 hRel
+    · rename_i hIn
+      exact lowerInstanceNorm_sim hDom hFresh hIn h2 hRel
+    · rename_i hRz
+      exact lowerResize_sim hDom hFresh hRz h2 hRel
+    · rename_i hCt
+      exact lowerConvTranspose_sim hDom hFresh hCt h2 hRel
     · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
     · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
     · rename_i hOp; exact hDirectLegacy _ hOp (by decide) h2
@@ -502,7 +539,7 @@ theorem lowerOnnxNodeExtended_sim
             rw [← hRelM.deqRel.1]; exact hQF
           exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
             (fun h => by rw [hGm] at h; exact absurd h (by decide)) hMat (Or.inr ⟨rfl, Or.inr ⟨hGm, hNoDeq⟩⟩) hLeg hRel
-    · rename_i _ hEr hPo hEx hGa hRs hTr hUn hSq hSp hSl hCv hDeq hGn hBn hPd hGm
+    · rename_i _ hEr hPo hEx hGa hRs hTr hUn hSq hSp hSl hCv hLr hEl hSw hAb hExOp hPr hIn hRz hCt hDeq hGn hBn hPd hGm
       cases hMat : materializeStaticListToMp st nd.inputs.toList with
       | mk stM matNds =>
         simp only [hMat] at h2

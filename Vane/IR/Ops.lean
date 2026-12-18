@@ -205,16 +205,18 @@ inductive GeluApprox where
   deriving Repr, BEq, DecidableEq, Inhabited
 
 -- ============================================================================
--- Closed 13-Op CoreOp & HighOp Dialect Hierarchy
+-- Closed 14-Op CoreOp & HighOp Dialect Hierarchy
 -- ============================================================================
 
-/-- Closed 13-op L1b core tensor algebra dialect.
+/-- Closed 14-op L1b core tensor algebra dialect.
     Weights and biases are first-class SSA `const` values; quantization is
     explicit via `dequantize`. -/
 inductive CoreOp where
   | const (payload : ConstPayload)
   | dequantize (format : QuantFormat)
   | conv (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat) (hasBias : Bool) (act : ConvActivation)
+  | phaseConv (kh kw sh sw : Nat) (pads : Array Nat) (groups : Nat)
+      (hx vy : Nat) (edgePad : Bool) (hasBias : Bool) (act : ConvActivation)
   | matmul (transposeA transposeB : Bool) (scaleBits : UInt16)
   | elemUnary (op : ElemUnaryOp)
   | elemBinary (op : ElemBinaryOp)
@@ -234,6 +236,8 @@ def pretty : CoreOp → String
   | .dequantize fmt => s!"dequantize({fmt.name})"
   | .conv kh kw sh sw pads groups hasBias act =>
     s!"conv(k={kh}x{kw}, s={sh}x{sw}, pads={pads.toList}, g={groups}, bias={hasBias}, act={act.name})"
+  | .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act =>
+    s!"phase_conv(k={kh}x{kw}, s={sh}x{sw}, pads={pads.toList}, g={groups}, hx={hx}, vy={vy}, edge={edgePad}, bias={hasBias}, act={act.name})"
   | .matmul trA trB sc =>
     s!"matmul(trA={trA}, trB={trB}, scale={f16ToFloat sc})"
   | .elemUnary op => s!"elem_unary({op.name})"
