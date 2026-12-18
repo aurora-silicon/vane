@@ -3,6 +3,7 @@ module
 public import Vane.Proofs.E2E.SimExtendedOps
 import Vane.Proofs.E2E.SimExtendedRuntime
 import Vane.Proofs.E2E.SimViewHelpers
+import Vane.Proofs.E2E.SimCasW1D
 import Vane.Proofs.E2E.SimDeinterleave1D
 import Vane.Proofs.E2E.SimDenseAct
 import Vane.Proofs.E2E.SimDenseResize
@@ -1094,6 +1095,408 @@ private theorem dilatedConvStage_sim
             rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega),
               Env.set_ne _ _ _ v (Nat.ne_of_gt hXTLt), hHiX v (Nat.le_of_lt hXTLt)]
 
+private def dilatedConv1DCasWWB (baseName : String) (xConvInVid cout cinW k nv1 : Nat)
+    (wSpec : OnnxInitSpec) (bSpec? : Option OnnxInitSpec) : Nat × Array Nat × List (IRNode CoreOp) :=
+  let wShape4 := if decide (k <= 8) then #[cout, cinW, 1, k] else #[cout, cinW, k, 1]
+  let wNd : IRNode CoreOp := {
+    name := s!"{baseName}_w"
+    op := .const (.fp16 wSpec.fp16Bytes)
+    inputs := #[]
+    outputs := #[(nv1, { shape := wShape4, dtype := .fp16 })]
+  }
+  match bSpec? with
+  | none => (nv1 + 1, #[xConvInVid, nv1], [wNd])
+  | some bs =>
+    let bNd : IRNode CoreOp := {
+      name := s!"{baseName}_b"
+      op := .const (.fp16 bs.fp16Bytes)
+      inputs := #[]
+      outputs := #[(nv1 + 1, { shape := #[cout], dtype := .fp16 })]
+    }
+    (nv1 + 2, #[xConvInVid, nv1, nv1 + 1], [wNd, bNd])
+
+private def dilatedConv1DCasWStage
+    (baseName : String) (x4Vid cin win cout cinW k q d pLSub pRSub qOut wout groups nextVid : Nat)
+    (wSpec : OnnxInitSpec) (bSpec? : Option OnnxInitSpec) : Nat × ValueId × List (IRNode CoreOp) :=
+  let kLe8 := decide (k <= 8)
+  let (nv1, xConvInVid, deintNds) :=
+    emitDilatedConv1DCasWDeint baseName x4Vid cin win q d kLe8 nextVid
+  let (nvW, cIns, wbNds) := dilatedConv1DCasWWB baseName xConvInVid cout cinW k nv1 wSpec bSpec?
+  let cVid := nvW
+  let cOp : CoreOp :=
+    if kLe8 then .conv 1 k 1 1 #[0, pLSub, 0, pRSub] groups bSpec?.isSome .none
+    else .conv k 1 1 1 #[pLSub, 0, pRSub, 0] groups bSpec?.isSome .none
+  let cOutSh := if kLe8 then #[1, cout, d, qOut] else #[1, cout, qOut, d]
+  let cNd : IRNode CoreOp := {
+    name := s!"{baseName}_conv"
+    op := cOp
+    inputs := cIns
+    outputs := #[(cVid, { shape := cOutSh, dtype := .fp16 })]
+  }
+  let (nv3, outVid, reintNds) :=
+    emitDilatedConv1DCasWReint baseName cVid cout qOut d wout kLe8 (nvW + 1)
+  (nv3, outVid, deintNds ++ wbNds ++ [cNd] ++ reintNds)
+
+private theorem dilatedConv1DCasWStage_sim
+    {baseName : String} {x4Vid cin win cout cinW k q d pLSub pRSub qOut wout groups nextVid nv3 outVid : Nat}
+    {stgNds : List (IRNode CoreOp)}
+    {wSpec : OnnxInitSpec} {bSpec? : Option OnnxInitSpec}
+    {envX4 : Env CoreQuantScalar} {x x4 ySpec : TensorVal UInt16}
+    (hStg : dilatedConv1DCasWStage baseName x4Vid cin win cout cinW k q d pLSub pRSub qOut wout groups nextVid wSpec bSpec? =
+      (nv3, outVid, stgNds))
+    (hc : 0 < cin) (hWin : 0 < win) (hcout : 0 < cout) (hcinW : 0 < cinW)
+    (hkPos : 0 < k) (hkLe : k ≤ 16) (hq : 0 < q) (hd : 0 < d)
+    (hWoutPos : 0 < wout) (hWinLe : win ≤ q * d) (hRLt : q * d - win < d)
+    (hWoutLeQD : wout ≤ qOut * d)
+    (hCinLe : cin ≤ 65535) (hCoutLe : cout ≤ 65535) (hWinPadLe : q * d ≤ 65535) (hWoutPadLe : qOut * d ≤ 65535)
+    (hGrp : groups = 1 ∨ (groups = cin ∧ cout = cin ∧ 1 < cin))
+    (hCinW : cinW = cin / groups)
+    (hPLLt : pLSub < k) (hPRLt : pRSub < k)
+    (hPadGe : q + pLSub + pRSub ≥ k) (hQOut : qOut = q + pLSub + pRSub - k + 1)
+    (hK1Grp : ¬(k = 1 ∧ groups ≠ 1)) (hK2Edge : ¬(k = 2 ∧ pLSub = 0 ∧ (qOut - 1) + 2 > q))
+    (hX4Lt : x4Vid < nextVid)
+    (hXSh : x.shape = [1, cin, win])
+    (hX4Sh : x4.shape = [1, cin, 1, win])
+    (hX4At : ∀ (ci ix : Nat), ci < cin → ix < win →
+      ∀ (h1 : flatIndex [1, cin, 1, win] [0, ci, 0, ix] < shapeProd x4.shape)
+        (h2 : ci * win + ix < shapeProd x.shape),
+        x4.data ⟨flatIndex [1, cin, 1, win] [0, ci, 0, ix], h1⟩ = x.data ⟨ci * win + ix, h2⟩)
+    (hX4Env : envX4 x4Vid = some (liftFp16Tensor x4))
+    (hW3 : wSpec.shape = [cout, cinW, k])
+    (hBiasOk : ∀ bs, bSpec? = some bs → bs.shape = [cout])
+    (hYSpecEq :
+      let wOnnx : TensorVal UInt16 := { shape := wSpec.shape, data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000 }
+      let bOnnx? : Option (TensorVal UInt16) := bSpec?.map fun bs =>
+        { shape := bs.shape, data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000 }
+      let isDw : Bool := groups == cin && cout == cin && cin > 1
+      ySpec = {
+        shape := [1, cout, wout]
+        data := fun idx =>
+          let oc := idx.val / wout; let ox := idx.val % wout
+          let acc0 := Machine.biasToQ15 (match bOnnx? with
+            | none => 0x0000 | some b => if hB : oc < shapeProd b.shape then b.data ⟨oc, hB⟩ else 0x0000)
+          let acc := (List.range cinW).foldl (fun accCi ci =>
+            let inCh := if isDw then oc else ci
+            (List.range k).foldl (fun accKx kx =>
+              let ixSigned : Int := (ox * 1 + kx * d : Nat) - ((pLSub * d : Nat) : Int)
+              let xv : UInt16 :=
+                if 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
+                  let flat := inCh * win + ixSigned.toNat
+                  if hFlat : flat < shapeProd x.shape then x.data ⟨flat, hFlat⟩ else 0x0000
+                else 0x0000
+              let wFlat := (oc * cinW + ci) * k + kx
+              let wv : UInt16 := if hW : wFlat < shapeProd wOnnx.shape then wOnnx.data ⟨wFlat, hW⟩ else 0x0000
+              Machine.macAdd accKx (Machine.macProd xv wv)) accCi) acc0
+          Machine.q15ToFp16 acc
+      }) :
+    ∃ envOut : Env CoreQuantScalar,
+      nv3 = outVid + 1 ∧
+      nextVid ≤ outVid ∧
+      (∀ nd0 ∈ stgNds, ∀ a, nd0.op ≠ .lut a) ∧
+      evalNodes onnxCoreQuantSem envX4 stgNds = some envOut ∧
+      envOut outVid = some (liftFp16Tensor ySpec) ∧
+      (∀ idx, isF16NaN (ySpec.data idx) = false) ∧
+      (∀ v, v < nextVid → envOut v = envX4 v) ∧
+      (∀ v, nv3 ≤ v → envOut v = envX4 v) := by
+  have hQOutPos : 0 < qOut := by omega
+  have hqdPos : 0 < q * d := Nat.mul_pos hq hd
+  have hFWPos : 0 < qOut * d := Nat.mul_pos hQOutPos hd
+  let xPad := padDilatedInput3D cin win q d x
+  let wOnnx : TensorVal UInt16 := { shape := wSpec.shape, data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000 }
+  let bOnnx? : Option (TensorVal UInt16) := bSpec?.map fun bs =>
+    { shape := bs.shape, data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000 }
+  let isDw : Bool := groups == cin && cout == cin && cin > 1
+  let ySpecPad : TensorVal UInt16 := {
+    shape := [1, cout, qOut * d]
+    data := fun idx =>
+      let oc := idx.val / (qOut * d); let ox := idx.val % (qOut * d)
+      let acc0 := Machine.biasToQ15 (match bOnnx? with
+        | none => 0x0000 | some b => if hB : oc < shapeProd b.shape then b.data ⟨oc, hB⟩ else 0x0000)
+      let acc := (List.range cinW).foldl (fun accCi ci =>
+        let inCh := if isDw then oc else ci
+        (List.range k).foldl (fun accKx kx =>
+          let ixSigned : Int := (ox * 1 + kx * d : Nat) - ((pLSub * d : Nat) : Int)
+          let xv : UInt16 :=
+            if 0 ≤ ixSigned ∧ ixSigned < ((q * d : Nat) : Int) then
+              let flat := inCh * (q * d) + ixSigned.toNat
+              if hFlat : flat < shapeProd xPad.shape then xPad.data ⟨flat, hFlat⟩ else 0x0000
+            else 0x0000
+          let wFlat := (oc * cinW + ci) * k + kx
+          let wv : UInt16 := if hW : wFlat < shapeProd wOnnx.shape then wOnnx.data ⟨wFlat, hW⟩ else 0x0000
+          Machine.macAdd accKx (Machine.macProd xv wv)) accCi) acc0
+      Machine.q15ToFp16 acc
+  }
+  have hYSpecSh : ySpec.shape = [1, cout, wout] := by rw [hYSpecEq]
+  have hTrimEq : ∀ (oc ox : Nat), oc < cout → ox < wout →
+      ∀ (h1 : flatIndex [1, cout, wout] [0, oc, ox] < shapeProd ySpec.shape)
+        (h2 : flatIndex [1, cout, qOut * d] [0, oc, ox] < shapeProd ySpecPad.shape),
+        ySpec.data ⟨flatIndex [1, cout, wout] [0, oc, ox], h1⟩ =
+          ySpecPad.data ⟨flatIndex [1, cout, qOut * d] [0, oc, ox], h2⟩ := by
+    intro oc ox hOc hOx h1 h2
+    have hOxFW : ox < qOut * d := Nat.lt_of_lt_of_le hOx hWoutLeQD
+    have hF1 : flatIndex [1, cout, wout] [0, oc, ox] = oc * wout + ox := by
+      simp only [flatIndex, shapeProd, Nat.zero_mul, Nat.zero_add, Nat.mul_one, Nat.add_zero]
+    have hF2 : flatIndex [1, cout, qOut * d] [0, oc, ox] = oc * (qOut * d) + ox := by
+      simp only [flatIndex, shapeProd, Nat.zero_mul, Nat.zero_add, Nat.mul_one, Nat.add_zero]
+    have hDiv1 : (oc * wout + ox) / wout = oc := by
+      rw [Nat.mul_comm, Nat.mul_add_div hWoutPos, Nat.div_eq_of_lt hOx, Nat.add_zero]
+    have hMod1 : (oc * wout + ox) % wout = ox := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hOx]
+    have hDiv2 : (oc * (qOut * d) + ox) / (qOut * d) = oc := by
+      rw [Nat.mul_comm, Nat.mul_add_div hFWPos, Nat.div_eq_of_lt hOxFW, Nat.add_zero]
+    have hMod2 : (oc * (qOut * d) + ox) % (qOut * d) = ox := by
+      rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hOxFW]
+    subst hYSpecEq
+    dsimp only [ySpecPad]
+    simp only [hF1, hF2, hDiv1, hMod1, hDiv2, hMod2]
+    congr 1
+    apply foldl_congr_mem
+    intro ci hCiMem accCi
+    have hCiLt : ci < cinW := List.mem_range.mp hCiMem
+    have hInChLt : (if isDw then oc else ci) < cin := by
+      rcases hGrp with hG1 | ⟨hGC, hCC, hC1⟩
+      · have hDwF : isDw = false := by
+          dsimp only [isDw]; rw [hG1]
+          cases h1 : (1 == cin) <;> simp_all [beq_iff_eq]
+        rw [hDwF]; simp only [Bool.false_eq_true, ↓reduceIte]; rw [hCinW, hG1, Nat.div_one] at hCiLt; exact hCiLt
+      · have hDwT : isDw = true := by dsimp only [isDw]; simp [hGC, hCC, hC1]
+        rw [hDwT]; simp only [↓reduceIte]; omega
+    apply foldl_congr_mem
+    intro kx _ accKx
+    have hRd := padDilatedInput3D_read_eq hXSh hqdPos hWinLe (if isDw then oc else ci) hInChLt
+      ((ox * 1 + kx * d : Nat) - ((pLSub * d : Nat) : Int))
+    rw [hRd]
+  -- De-interleave via C-as-W
+  unfold dilatedConv1DCasWStage at hStg; dsimp only at hStg
+  have hDeintSim := emitDilatedConv1DCasWDeint_sim (baseName := baseName) (kLe8 := decide (k <= 8))
+    hc hWin hq hd hWinLe hRLt hX4Lt hXSh hX4Sh hX4At hX4Env
+  cases hDeint : emitDilatedConv1DCasWDeint baseName x4Vid cin win q d (decide (k <= 8)) nextVid with
+  | mk nv1 pair1 =>
+    cases pair1 with
+    | mk xConvInVid deintNds =>
+      rw [hDeint] at hDeintSim hStg; dsimp only at hStg
+      obtain ⟨xConvIn, env1, hNv1Eq, hLe1, hNoLut1, hEv1, hConvInEnv, hConvInSpec, hPres1, hHi1⟩ := hDeintSim
+      dsimp only at hNv1Eq hLe1 hNoLut1 hEv1 hConvInEnv hConvInSpec hPres1 hHi1
+      have hXConvInLt : xConvInVid < nv1 := hNv1Eq ▸ Nat.lt_succ_self _
+      -- Construct logical xDeint : [1, cin, d, q] to invoke `evalCoreConvVal_dilated_eq_spec`
+      have hDeintExists : ∃ xDeint : TensorVal UInt16,
+          xDeint.shape = [1, cin, d, q] ∧
+          (∀ (ci ph ji : Nat), ci < cin → ph < d → ji < q →
+            ∀ (h1 : flatIndex [1, cin, d, q] [0, ci, ph, ji] < shapeProd xDeint.shape)
+              (h2 : flatIndex [1, cin, q * d] [0, ci, ji * d + ph] < shapeProd xPad.shape),
+              xDeint.data ⟨flatIndex [1, cin, d, q] [0, ci, ph, ji], h1⟩ =
+                xPad.data ⟨flatIndex [1, cin, q * d] [0, ci, ji * d + ph], h2⟩) ∧
+          (if k ≤ 8 then xConvIn = xDeint
+           else evalTranspose #[0, 1, 3, 2] xDeint = some xConvIn) := by
+        by_cases hK8 : k ≤ 8
+        · simp only [decide_eq_true_eq.mpr hK8, ↓reduceIte] at hConvInSpec
+          exact ⟨xConvIn, hConvInSpec.1, hConvInSpec.2, by simp [hK8]⟩
+        · simp only [decide_eq_false hK8, Bool.false_eq_true, ↓reduceIte] at hConvInSpec
+          obtain ⟨xD, hTrBack, hXDSh, hXDAt⟩ := evalTranspose_0132_4d_ext hc hq hd xConvIn hConvInSpec.1
+          obtain ⟨xTCheck, hTrFwd, hXTCheckSh, hXTCheckAt⟩ := evalTranspose_0132_4d_ext hc hd hq xD hXDSh
+          have hXTEq : xTCheck = xConvIn := by
+            apply tensorVal_eq_of_4d_ext hXTCheckSh hConvInSpec.1
+            intro ci ji ph hCi hJi hPh h1 h2
+            have hIdxD : flatIndex [1, cin, d, q] [0, ci, ph, ji] < shapeProd xD.shape := by
+              rw [hXDSh]; exact flatIndex_4d_lt hCi hPh hJi
+            rw [hXTCheckAt ci ji ph hCi hJi hPh h1 hIdxD, hXDAt ci ph ji hCi hPh hJi hIdxD h2]
+          rw [hXTEq] at hTrFwd
+          refine ⟨xD, hXDSh, ?_, by simp [hK8, hTrFwd]⟩
+          intro ci ph ji hCi hPh hJi h1 h2
+          have hIdxCI : flatIndex [1, cin, q, d] [0, ci, ji, ph] < shapeProd xConvIn.shape := by
+            rw [hConvInSpec.1]; exact flatIndex_4d_lt hCi hJi hPh
+          rw [hXDAt ci ph ji hCi hPh hJi h1 hIdxCI, hConvInSpec.2 ci ji ph hCi hJi hPh hIdxCI h2]
+      obtain ⟨xDeint, hDeintSh, hDeintAt, hConvInRel⟩ := hDeintExists
+      obtain ⟨y4Tr, hY4TrSh, hY4TrNN, hY4RshSpec, hConvCase⟩ :=
+        evalCoreConvVal_dilated_eq_spec
+          hc hcout hq hd hkPos hkLe hCinLe hCoutLe hWinPadLe hWoutPadLe hGrp hCinW
+          hPLLt hPRLt hPadGe hQOut hK1Grp hK2Edge
+          (padDilatedInput3D_shape cin win q d x) hDeintSh hDeintAt hW3 hBiasOk
+      have hYSpecNN : ∀ idx, isF16NaN (ySpec.data idx) = false := by
+        have hProd3 : shapeProd [1, cout, qOut * d] = shapeProd y4Tr.shape := by
+          rw [hY4TrSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
+        have hYPadEq : ySpecPad = { shape := [1, cout, qOut * d], data := fun idx => y4Tr.data ⟨idx.val, hProd3 ▸ idx.isLt⟩ } :=
+          Option.some.inj (hY4RshSpec.symm.trans (evalReshape_exact (by simp [hcout, hFWPos]) hProd3))
+        intro ⟨i, hi⟩
+        have hi' : i < cout * wout := by rw [hYSpecSh] at hi; simpa [shapeProd] using hi
+        have hOc : i / wout < cout := Nat.div_lt_of_lt_mul (by rwa [Nat.mul_comm])
+        have hOx : i % wout < wout := Nat.mod_lt i hWoutPos
+        have hFlat1 : flatIndex [1, cout, wout] [0, i / wout, i % wout] = i := by
+          simp only [flatIndex, shapeProd, Nat.zero_mul, Nat.zero_add, Nat.mul_one, Nat.add_zero]
+          have hDM := Nat.div_add_mod i wout; rw [Nat.mul_comm] at hDM; exact hDM
+        have h1' : flatIndex [1, cout, wout] [0, i / wout, i % wout] < shapeProd ySpec.shape := by
+          rw [hFlat1]; exact hi
+        have h2' : flatIndex [1, cout, qOut * d] [0, i / wout, i % wout] < shapeProd ySpecPad.shape := by
+          dsimp only [ySpecPad]
+          have hOxFW : i % wout < qOut * d := Nat.lt_of_lt_of_le hOx hWoutLeQD
+          simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+          have hMul : (i / wout + 1) * (qOut * d) ≤ cout * (qOut * d) := Nat.mul_le_mul_right _ (by omega)
+          rw [Nat.add_mul, Nat.one_mul] at hMul; omega
+        have hEq1 : ySpec.data ⟨i, hi⟩ = ySpecPad.data ⟨flatIndex [1, cout, qOut * d] [0, i / wout, i % wout], h2'⟩ := by
+          have hFin : (⟨i, hi⟩ : Fin (shapeProd ySpec.shape)) =
+              ⟨flatIndex [1, cout, wout] [0, i / wout, i % wout], h1'⟩ := Fin.ext hFlat1.symm
+          rw [hFin]; exact hTrimEq (i / wout) (i % wout) hOc hOx h1' h2'
+        have hNNPad : ∀ j, isF16NaN (ySpecPad.data j) = false := by
+          rw [hYPadEq]; intro j; exact hY4TrNN _
+        rw [hEq1]; exact hNNPad _
+      -- Evaluate wNd, optional bNd, cNd
+      let kLe8 := decide (k <= 8)
+      let pW := dilatedConv1DCasWWB baseName xConvInVid cout cinW k nv1 wSpec bSpec?
+      let cOp : CoreOp :=
+        if kLe8 then .conv 1 k 1 1 #[0, pLSub, 0, pRSub] groups bSpec?.isSome .none
+        else .conv k 1 1 1 #[pLSub, 0, pRSub, 0] groups bSpec?.isSome .none
+      let cOutSh := if kLe8 then #[1, cout, d, qOut] else #[1, cout, qOut, d]
+      let cNd : IRNode CoreOp := {
+        name := s!"{baseName}_conv", op := cOp, inputs := pW.2.1,
+        outputs := #[(pW.1, { shape := cOutSh, dtype := .fp16 })]
+      }
+      have hConvExec : ∃ (cVal : TensorVal UInt16) (envC : Env CoreQuantScalar),
+          nv1 < pW.1 ∧
+          (∀ nd0 ∈ pW.2.2 ++ [cNd], ∀ a, nd0.op ≠ .lut a) ∧
+          evalNodes onnxCoreQuantSem env1 (pW.2.2 ++ [cNd]) = some envC ∧
+          envC pW.1 = some (liftFp16Tensor cVal) ∧
+          (if kLe8 then cVal.shape = [1, cout, d, qOut] ∧ evalTranspose #[0, 1, 3, 2] cVal = some y4Tr
+           else cVal = y4Tr) ∧
+          (∀ v, v < nv1 → envC v = env1 v) ∧
+          (∀ v, pW.1 + 1 ≤ v → envC v = env1 v) := by
+        by_cases hK8 : k ≤ 8
+        · have hK8T : decide (k ≤ 8) = true := decide_eq_true_eq.mpr hK8
+          simp only [hK8, ↓reduceIte] at hConvCase hConvInRel
+          subst hConvInRel
+          obtain ⟨yc, hEvC, hYCSh, hEvTrY⟩ := hConvCase
+          have hWPos : ([cout, cinW, 1, k] : List Nat).all (· > 0) = true := by simp [hcout, hcinW, hkPos]
+          have hWProd : shapeProd [cout, cinW, 1, k] = shapeProd wSpec.shape := by rw [hW3]; simp [shapeProd]
+          have hWNd := evalNode_const_fp16_init (nodeName := s!"{baseName}_w") (outVid := nv1) (envCur := env1) wSpec hWPos hWProd
+          let w4 : TensorVal UInt16 := { shape := [cout, cinW, 1, k], data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000 }
+          let envW := Env.set env1 nv1 (liftFp16Tensor w4)
+          have hXInW : envW xConvInVid = some (liftFp16Tensor xConvIn) :=
+            (Env.set_ne _ _ _ xConvInVid (Nat.ne_of_lt hXConvInLt)).trans hConvInEnv
+          cases hBS : bSpec? with
+          | none =>
+            dsimp only [pW, dilatedConv1DCasWWB, cNd, cOp, cOutSh, kLe8]
+            simp only [hK8T, hBS, ↓reduceIte, Option.isSome_none, Option.map_none] at hEvC ⊢
+            have hCNd := evalNode_conv_step (nodeName := s!"{baseName}_conv") (xVid := xConvInVid) (wVid := nv1) (outVid := nv1 + 1)
+              (b? := none) (bVid? := none) (fun _ h => by cases h) (fun _ => rfl) hXInW (Env.set_eq env1 nv1 _) hEvC hYCSh
+            refine ⟨yc, Env.set envW (nv1 + 1) (liftFp16Tensor yc), by omega, ?_, ?_, Env.set_eq _ _ _, ⟨hYCSh, hEvTrY⟩, ?_, ?_⟩
+            · intro nd0 hnd0 a; simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hnd0
+              rcases hnd0 with rfl | rfl <;> (intro h; cases h)
+            · simp only [List.cons_append, List.nil_append, evalNodes]; rw [hWNd]; dsimp only
+              dsimp only [envW, Option.isSome] at hCNd; rw [hCNd]
+            · intro v hv; dsimp only [envW]; rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hv)]
+            · intro v hv; dsimp only [envW]; rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega)]
+          | some bs =>
+            dsimp only [pW, dilatedConv1DCasWWB, cNd, cOp, cOutSh, kLe8]
+            simp only [hK8T, hBS, ↓reduceIte, Option.isSome_some, Option.map_some] at hEvC ⊢
+            have hBSh : bs.shape = [cout] := hBiasOk bs hBS
+            rw [hBSh] at hEvC
+            have hBPos : ([cout] : List Nat).all (· > 0) = true := by simp [hcout]
+            have hBProd : shapeProd [cout] = shapeProd bs.shape := by rw [hBSh]
+            have hBNd := evalNode_const_fp16_init (nodeName := s!"{baseName}_b") (outVid := nv1 + 1) (envCur := envW) bs hBPos hBProd
+            let b1 : TensorVal UInt16 := { shape := [cout], data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000 }
+            let envB := Env.set envW (nv1 + 1) (liftFp16Tensor b1)
+            have hXInB : envB xConvInVid = some (liftFp16Tensor xConvIn) :=
+              (Env.set_ne _ _ _ xConvInVid (by omega)).trans hXInW
+            have hWInB : envB nv1 = some (liftFp16Tensor w4) :=
+              (Env.set_ne _ _ _ nv1 (by omega)).trans (Env.set_eq env1 nv1 _)
+            have hCNd := evalNode_conv_step (nodeName := s!"{baseName}_conv") (xVid := xConvInVid) (wVid := nv1) (outVid := nv1 + 2)
+              (b? := some b1) (bVid? := some (nv1 + 1)) (fun _ hb => by cases hb; exact ⟨nv1 + 1, rfl, Env.set_eq envW (nv1 + 1) _⟩) (fun h => by cases h)
+              hXInB hWInB hEvC hYCSh
+            refine ⟨yc, Env.set envB (nv1 + 2) (liftFp16Tensor yc), by omega, ?_, ?_, Env.set_eq _ _ _, ⟨hYCSh, hEvTrY⟩, ?_, ?_⟩
+            · intro nd0 hnd0 a; simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hnd0
+              rcases hnd0 with rfl | rfl | rfl <;> (intro h; cases h)
+            · simp only [List.cons_append, List.nil_append, evalNodes]; rw [hWNd]; dsimp only; rw [hBNd]; dsimp only
+              dsimp only [envB, Option.isSome] at hCNd; rw [hCNd]
+            · intro v hv; dsimp only [envB, envW]
+              rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hv)]
+            · intro v hv; dsimp only [envB, envW]
+              rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega)]
+        · have hK8F : decide (k ≤ 8) = false := decide_eq_false hK8
+          simp only [hK8, ↓reduceIte] at hConvCase hConvInRel
+          obtain ⟨xT, hEvTrX, _, hEvC⟩ := hConvCase
+          have hXTEq : xT = xConvIn := Option.some.inj (hEvTrX.symm.trans hConvInRel)
+          rw [hXTEq] at hEvC
+          have hWPos : ([cout, cinW, k, 1] : List Nat).all (· > 0) = true := by simp [hcout, hcinW, hkPos]
+          have hWProd : shapeProd [cout, cinW, k, 1] = shapeProd wSpec.shape := by rw [hW3]; simp [shapeProd]
+          have hWNd := evalNode_const_fp16_init (nodeName := s!"{baseName}_w") (outVid := nv1) (envCur := env1) wSpec hWPos hWProd
+          let w4 : TensorVal UInt16 := { shape := [cout, cinW, k, 1], data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000 }
+          let envW := Env.set env1 nv1 (liftFp16Tensor w4)
+          have hXInW : envW xConvInVid = some (liftFp16Tensor xConvIn) :=
+            (Env.set_ne _ _ _ xConvInVid (Nat.ne_of_lt hXConvInLt)).trans hConvInEnv
+          cases hBS : bSpec? with
+          | none =>
+            dsimp only [pW, dilatedConv1DCasWWB, cNd, cOp, cOutSh, kLe8]
+            simp only [hK8F, Bool.false_eq_true, hBS, ↓reduceIte, Option.isSome_none, Option.map_none] at hEvC ⊢
+            have hCNd := evalNode_conv_step (nodeName := s!"{baseName}_conv") (xVid := xConvInVid) (wVid := nv1) (outVid := nv1 + 1)
+              (b? := none) (bVid? := none) (fun _ h => by cases h) (fun _ => rfl) hXInW (Env.set_eq env1 nv1 _) hEvC hY4TrSh
+            refine ⟨y4Tr, Env.set envW (nv1 + 1) (liftFp16Tensor y4Tr), by omega, ?_, ?_, Env.set_eq _ _ _, rfl, ?_, ?_⟩
+            · intro nd0 hnd0 a; simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hnd0
+              rcases hnd0 with rfl | rfl <;> (intro h; cases h)
+            · simp only [List.cons_append, List.nil_append, evalNodes]; rw [hWNd]; dsimp only
+              dsimp only [envW, Option.isSome] at hCNd; rw [hCNd]
+            · intro v hv; dsimp only [envW]; rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hv)]
+            · intro v hv; dsimp only [envW]; rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega)]
+          | some bs =>
+            dsimp only [pW, dilatedConv1DCasWWB, cNd, cOp, cOutSh, kLe8]
+            simp only [hK8F, Bool.false_eq_true, hBS, ↓reduceIte, Option.isSome_some, Option.map_some] at hEvC ⊢
+            have hBSh : bs.shape = [cout] := hBiasOk bs hBS
+            rw [hBSh] at hEvC
+            have hBPos : ([cout] : List Nat).all (· > 0) = true := by simp [hcout]
+            have hBProd : shapeProd [cout] = shapeProd bs.shape := by rw [hBSh]
+            have hBNd := evalNode_const_fp16_init (nodeName := s!"{baseName}_b") (outVid := nv1 + 1) (envCur := envW) bs hBPos hBProd
+            let b1 : TensorVal UInt16 := { shape := [cout], data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000 }
+            let envB := Env.set envW (nv1 + 1) (liftFp16Tensor b1)
+            have hXInB : envB xConvInVid = some (liftFp16Tensor xConvIn) :=
+              (Env.set_ne _ _ _ xConvInVid (by omega)).trans hXInW
+            have hWInB : envB nv1 = some (liftFp16Tensor w4) :=
+              (Env.set_ne _ _ _ nv1 (by omega)).trans (Env.set_eq env1 nv1 _)
+            have hCNd := evalNode_conv_step (nodeName := s!"{baseName}_conv") (xVid := xConvInVid) (wVid := nv1) (outVid := nv1 + 2)
+              (b? := some b1) (bVid? := some (nv1 + 1)) (fun _ hb => by cases hb; exact ⟨nv1 + 1, rfl, Env.set_eq envW (nv1 + 1) _⟩) (fun h => by cases h)
+              hXInB hWInB hEvC hY4TrSh
+            refine ⟨y4Tr, Env.set envB (nv1 + 2) (liftFp16Tensor y4Tr), by omega, ?_, ?_, Env.set_eq _ _ _, rfl, ?_, ?_⟩
+            · intro nd0 hnd0 a; simp only [List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at hnd0
+              rcases hnd0 with rfl | rfl | rfl <;> (intro h; cases h)
+            · simp only [List.cons_append, List.nil_append, evalNodes]; rw [hWNd]; dsimp only; rw [hBNd]; dsimp only
+              dsimp only [envB, Option.isSome] at hCNd; rw [hCNd]
+            · intro v hv; dsimp only [envB, envW]
+              rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hv)]
+            · intro v hv; dsimp only [envB, envW]
+              rw [Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega), Env.set_ne _ _ _ v (by omega)]
+      -- Combine conv + C-as-W re-interleave
+      obtain ⟨cVal, envC, hNv1LtW, hNoLutC, hEvC, hCValEnv, hCValSpec, hPresC, hHiC⟩ := hConvExec
+      have hReintSim := emitDilatedConv1DCasWReint_sim (baseName := baseName) (kLe8 := kLe8)
+        hcout hQOutPos hd hWoutPos hWoutLeQD (Nat.lt_succ_self pW.1) hCValEnv hY4TrSh hY4RshSpec hCValSpec
+        hYSpecSh hTrimEq
+      cases hReint : emitDilatedConv1DCasWReint baseName pW.1 cout qOut d wout kLe8 (pW.1 + 1) with
+      | mk nv3' pair3 =>
+        cases pair3 with
+        | mk outVid' reintNds =>
+          rw [hReint] at hReintSim
+          obtain ⟨envOut, hNv3Eq, hLe3, hNoLut3, hEv3, hOutEnv, hPres3, hHi3⟩ := hReintSim
+          dsimp only at hNv3Eq hLe3 hNoLut3 hEv3 hOutEnv hPres3 hHi3
+          have hStg' : (nv3', outVid', deintNds ++ pW.2.2 ++ [cNd] ++ reintNds) = (nv3, outVid, stgNds) := by
+            have hR : emitDilatedConv1DCasWReint baseName pW.1 cout qOut d wout (decide (k ≤ 8)) (pW.1 + 1) = (nv3', outVid', reintNds) := hReint
+            dsimp only [pW] at hR
+            rw [hR] at hStg
+            exact hStg
+          simp only [Prod.mk.injEq] at hStg'
+          rcases hStg' with ⟨rfl, rfl, rfl⟩
+          refine ⟨envOut, hNv3Eq, by omega, ?_, ?_, hOutEnv, hYSpecNN, ?_, ?_⟩
+          · intro nd0 hnd0 a
+            simp only [List.mem_append] at hnd0
+            rcases hnd0 with ((h1' | h2') | h3') | h4'
+            · exact hNoLut1 nd0 h1' a
+            · exact hNoLutC nd0 (List.mem_append_left _ h2') a
+            · exact hNoLutC nd0 (List.mem_append_right _ h3') a
+            · exact hNoLut3 nd0 h4' a
+          · rw [List.append_assoc deintNds pW.2.2, evalNodes_append, evalNodes_append, hEv1]
+            simp only [Option.bind_some]; rw [hEvC]; simp only [Option.bind_some]; exact hEv3
+          · intro v hv
+            have hvN : (v : Nat) < nextVid := hv
+            rw [hPres3 v (by omega), hPresC v (by omega)]; exact hPres1 v hvN
+          · intro v hv
+            have hvN : nv3' ≤ (v : Nat) := hv
+            rw [hHi3 v hvN, hHiC v (by omega)]; exact hHi1 v (by omega)
+
 private theorem except_jp_ite {α : Type} {P : Prop} [Decidable P] {msg : String} {jp : Unit → Except String α}
     {r : α} (h : (if P then (do let __r ← throw msg; jp __r) else jp ()) = .ok r) :
     ¬P ∧ jp () = .ok r := by
@@ -1101,9 +1504,162 @@ private theorem except_jp_ite {α : Type} {P : Prop} [Decidable P] {msg : String
   · simp only [hP, ↓reduceIte] at h; cases h
   · simp only [hP, ↓reduceIte] at h; exact ⟨hP, h⟩
 
+private theorem evalOnnxConv1DDilated_of_lower
+    {fp16Inits : List OnnxInitSpec} {env : OnnxValEnv} {nd : OnnxNode}
+    {attrs : OnnxConv1DAttrs} {xTv ySpec : TensorVal UInt16}
+    {wSpec : OnnxInitSpec} {bSpec? : Option OnnxInitSpec}
+    {cin win cout cinW k pl pr : Nat}
+    (hIO : ((nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1) = false)
+    (hOutNotEmpty : nd.outputs[0]!.isEmpty = false)
+    (hOutFreshEval : (onnxValEnvLookup env nd.outputs[0]!).isSome = false)
+    (hXOnnx : onnxValEnvLookup env nd.inputs[0]! = some xTv)
+    (hWSpecEval : onnxFp16InitLookup fp16Inits nd.inputs[1]! = some wSpec)
+    (hWOnnx : onnxValEnvLookup env nd.inputs[1]! = some {
+        shape := wSpec.shape
+        data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000
+      })
+    (hAttrs : parseOnnxConv1DDilatedAttrs nd.attributes.toList = .ok attrs)
+    (hDGe2N : ¬(attrs.dilation?.getD 1 < 2))
+    (hXSh3 : xTv.shape = [1, cin, win])
+    (hW3 : wSpec.shape = [cout, cinW, k])
+    (hPosB : (cin == 0 || win == 0 || cout == 0 || cinW == 0 || k == 0 || decide (k > 16)) = false)
+    (hLimB : (decide (cin > 65535) || decide (win > 65535) || decide (cout > 65535)) = false)
+    (hKA : ∀ kA, attrs.kernelShape? = some kA → kA = k)
+    (hGrpB : ((!(attrs.group?.getD 1 == 1 || (attrs.group?.getD 1 == cin && cout == cin && decide (cin > 1)))) ||
+        cin % attrs.group?.getD 1 != 0 || cout % attrs.group?.getD 1 != 0 ||
+        cinW != cin / attrs.group?.getD 1) = false)
+    (hBiasOk : ∀ bs, bSpec? = some bs → bs.shape = [cout])
+    (hBSpecNone : (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = none →
+        bSpec? = none)
+    (hBSpecEval : ∀ bn, (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) = some bn →
+        ∃ bs, bSpec? = some bs ∧ onnxFp16InitLookup fp16Inits bn = some bs ∧
+          onnxValEnvLookup env bn = some {
+            shape := bs.shape
+            data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000
+          })
+    (hS1 : attrs.stride?.getD 1 = 1)
+    (hPads : computeDilatedConv1DPads attrs win ((k - 1) * attrs.dilation?.getD 1 + 1) = .ok (pl, pr))
+    (hEffGeN : ¬(win + pl + pr < (k - 1) * attrs.dilation?.getD 1 + 1))
+    (hWoutLimB : ((win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / attrs.stride?.getD 1 + 1 == 0 ||
+        decide ((win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / attrs.stride?.getD 1 + 1 > 65535)) = false)
+    (hPlEq : pl = pl / attrs.dilation?.getD 1 * attrs.dilation?.getD 1)
+    (hYSpecEq :
+      let d := attrs.dilation?.getD 1
+      let groups := attrs.group?.getD 1
+      let effK := (k - 1) * d + 1
+      let wout := (win + pl + pr - effK) / 1 + 1
+      let pLSub := pl / d
+      let wOnnx : TensorVal UInt16 := { shape := wSpec.shape, data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000 }
+      let bOnnx? : Option (TensorVal UInt16) := bSpec?.map fun bs =>
+        { shape := bs.shape, data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000 }
+      let isDw : Bool := groups == cin && cout == cin && cin > 1
+      ySpec = {
+        shape := [1, cout, wout]
+        data := fun idx =>
+          let oc := idx.val / wout; let ox := idx.val % wout
+          let acc0 := Machine.biasToQ15 (match bOnnx? with
+            | none => 0x0000 | some b => if hB : oc < shapeProd b.shape then b.data ⟨oc, hB⟩ else 0x0000)
+          let acc := (List.range cinW).foldl (fun accCi ci =>
+            let inCh := if isDw then oc else ci
+            (List.range k).foldl (fun accKx kx =>
+              let ixSigned : Int := (ox * 1 + kx * d : Nat) - ((pLSub * d : Nat) : Int)
+              let xv : UInt16 :=
+                if 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
+                  let flat := inCh * win + ixSigned.toNat
+                  if hFlat : flat < shapeProd xTv.shape then xTv.data ⟨flat, hFlat⟩ else 0x0000
+                else 0x0000
+              let wFlat := (oc * cinW + ci) * k + kx
+              let wv : UInt16 := if hW : wFlat < shapeProd wOnnx.shape then wOnnx.data ⟨wFlat, hW⟩ else 0x0000
+              Machine.macAdd accKx (Machine.macProd xv wv)) accCi) acc0
+          Machine.q15ToFp16 acc
+      }) :
+    evalOnnxConv1DDilated fp16Inits env nd = .ok ((nd.outputs[0]!, ySpec) :: env) := by
+  have hS1' : (attrs.stride?.getD 1 == 0) = false := by rw [hS1]; rfl
+  have hWoutLimB' : ((win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / 1 + 1 == 0 ||
+      decide ((win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / 1 + 1 > 65535)) = false := by
+    simpa only [hS1] using hWoutLimB
+  let ow0 := (win + attrs.stride?.getD 1 - 1) / attrs.stride?.getD 1
+  let needed0 := (ow0 - 1) * attrs.stride?.getD 1 + ((k - 1) * attrs.dilation?.getD 1 + 1)
+  let padW0 := if needed0 > win then needed0 - win else 0
+  have hAP :
+      ((attrs.autoPad == "NOTSET") = true ∧ (attrs.pads?.getD (0, 0)).1 = pl ∧ (attrs.pads?.getD (0, 0)).2 = pr) ∨
+      ((attrs.autoPad == "NOTSET") = false ∧ attrs.pads?.isSome = false ∧ (attrs.autoPad == "VALID") = true ∧ pl = 0 ∧ pr = 0) ∨
+      ((attrs.autoPad == "NOTSET") = false ∧ attrs.pads?.isSome = false ∧ (attrs.autoPad == "VALID") = false ∧
+        (attrs.autoPad == "SAME_UPPER") = true ∧ padW0 / 2 = pl ∧ padW0 - padW0 / 2 = pr) ∨
+      ((attrs.autoPad == "NOTSET") = false ∧ attrs.pads?.isSome = false ∧ (attrs.autoPad == "VALID") = false ∧
+        (attrs.autoPad == "SAME_UPPER") = false ∧ padW0 - padW0 / 2 = pl ∧ padW0 / 2 = pr) := by
+    unfold computeDilatedConv1DPads at hPads
+    by_cases h1' : (attrs.autoPad == "NOTSET") = true
+    · simp only [h1', ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hPads
+      exact Or.inl ⟨h1', by rw [hPads], by rw [hPads]⟩
+    · have h1F := Bool.eq_false_iff.mpr h1'; simp only [h1F, Bool.false_eq_true, ↓reduceIte] at hPads
+      by_cases h2' : attrs.pads?.isSome = true
+      · simp [h2'] at hPads
+      · have h2F := Bool.eq_false_iff.mpr h2'; simp only [h2F, Bool.false_eq_true, ↓reduceIte] at hPads
+        by_cases h3' : (attrs.autoPad == "VALID") = true
+        · simp only [h3', ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPads
+          exact Or.inr (Or.inl ⟨h1F, h2F, h3', hPads.1.symm, hPads.2.symm⟩)
+        · have h3F := Bool.eq_false_iff.mpr h3'; simp only [h3F, Bool.false_eq_true, ↓reduceIte] at hPads
+          by_cases h4' : (attrs.autoPad == "SAME_UPPER") = true
+          · simp only [h4', ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPads
+            exact Or.inr (Or.inr (Or.inl ⟨h1F, h2F, h3F, h4', hPads.1, hPads.2⟩))
+          · have h4F := Bool.eq_false_iff.mpr h4'
+            simp only [h4F, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPads
+            exact Or.inr (Or.inr (Or.inr ⟨h1F, h2F, h3F, h4F, hPads.1, hPads.2⟩))
+  subst hYSpecEq
+  cases hBn : (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) with
+  | none =>
+    have hBS := hBSpecNone hBn
+    cases hKOpt : attrs.kernelShape? <;>
+    · unfold evalOnnxConv1DDilated
+      simp only [hIO, hOutNotEmpty, hOutFreshEval, hXOnnx, hWSpecEval, Option.isNone_some, hWOnnx, hBn,
+        hAttrs, hDGe2N, hXSh3, hW3, hPosB, hLimB, hKOpt, hGrpB, hS1',
+        bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
+      try (rename_i kA; simp only [hKA kA hKOpt, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
+      rcases hAP with ⟨hA1, hP1, hP2⟩ | ⟨hA1, hA2, hA3, hV1, hV2⟩ | ⟨hA1, hA2, hA3, hA4, hU1, hU2⟩ | ⟨hA1, hA2, hA3, hA4, hL1, hL2⟩
+      · simp only [hA1, ↓reduceIte, hP1, hP2, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hP1, hP2, hS1])
+        intro i _ _; dsimp only; simp only [hBS, Option.map_none, ← hPlEq]
+      · simp only [hV1, hV2] at hEffGeN hWoutLimB' hPlEq
+        simp only [hA1, hA2, hA3, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hS1, hV1, hV2])
+        intro i _ _; dsimp only; simp only [hV1, hV2, hBS, Option.map_none, ← hPlEq]
+      · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hU1 hU2
+        simp only [hU2]; simp only [hU1]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hU2]; simp only [hU1]; simp only [hS1])
+        intro i _ _; dsimp only; simp only [hBS, Option.map_none, ← hPlEq]
+      · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hL1 hL2
+        simp only [hL1]; simp only [hL2]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hL1]; simp only [hL2]; simp only [hS1])
+        intro i _ _; dsimp only; simp only [hBS, Option.map_none, ← hPlEq]
+  | some bn =>
+    obtain ⟨bs, hBS, hBLuE, hBEnvE⟩ := hBSpecEval bn hBn
+    cases hKOpt : attrs.kernelShape? <;>
+    · unfold evalOnnxConv1DDilated
+      simp only [hIO, hOutNotEmpty, hOutFreshEval, hXOnnx, hWSpecEval, Option.isNone_some, hWOnnx, hBn,
+        hBLuE, hBEnvE, hAttrs, hDGe2N, hXSh3, hW3, hPosB, hLimB, hKOpt, hGrpB, hBiasOk bs hBS,
+        bne_self_eq_false, hS1', bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
+      try (rename_i kA; simp only [hKA kA hKOpt, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
+      rcases hAP with ⟨hA1, hP1, hP2⟩ | ⟨hA1, hA2, hA3, hV1, hV2⟩ | ⟨hA1, hA2, hA3, hA4, hU1, hU2⟩ | ⟨hA1, hA2, hA3, hA4, hL1, hL2⟩
+      · simp only [hA1, ↓reduceIte, hP1, hP2, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hP1, hP2, hS1])
+        intro i _ _; dsimp only; simp only [hBS, Option.map_some, ← hPlEq, hBiasOk bs hBS]
+      · simp only [hV1, hV2] at hEffGeN hWoutLimB' hPlEq
+        simp only [hA1, hA2, hA3, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hS1, hV1, hV2])
+        intro i _ _; dsimp only; simp only [hV1, hV2, hBS, Option.map_some, ← hPlEq, hBiasOk bs hBS]
+      · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hU1 hU2
+        simp only [hU2]; simp only [hU1]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hU2]; simp only [hU1]; simp only [hS1])
+        intro i _ _; dsimp only; simp only [hBS, Option.map_some, ← hPlEq, hBiasOk bs hBS]
+      · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hL1 hL2
+        simp only [hL1]; simp only [hL2]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
+        congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hL1]; simp only [hL2]; simp only [hS1])
+        intro i _ _; dsimp only; simp only [hBS, Option.map_some, ← hPlEq, hBiasOk bs hBS]
+
 /-- Complete 0-ULP single-node simulation of `lowerConv1DDilated` against `evalOnnxNodeExtended`
     (for 3D FP16 dilated 1D `Conv` with `d ≥ 2`, `s = 1`, `1 ≤ K ≤ 16`, `group ∈ {1, Cin}`,
-    `win % d == 0`, `pL % d == 0`, `pR % d == 0`). -/
+    `pL % d == 0`, `pR % d == 0`, including native `win % d ≠ 0` on the C-as-W fast path). -/
 theorem lowerConv1DDilated_sim
     {opset : Int} {st st' : LowerState} {nds : List (IRNode CoreOp)} {nd : OnnxNode}
     {evalSt : OnnxEvalState} {envCore : Env CoreQuantScalar}
@@ -1191,12 +1747,14 @@ theorem lowerConv1DDilated_sim
     obtain ⟨⟨pl, pr⟩, hPads, h12⟩ := except_bind_ok h11
     obtain ⟨hEffGeN, h13⟩ := except_jp_ite h12
     obtain ⟨hWoutLimN, h14⟩ := except_jp_ite h13
-    obtain ⟨hDivN, h15⟩ := except_jp_ite h14
+    obtain ⟨hPadDivN, h14b⟩ := except_jp_ite h14
+    obtain ⟨hWinDivN, h15⟩ := except_jp_ite h14b
     obtain ⟨hSubPadN, h16⟩ := except_jp_ite h15
     obtain ⟨hK1N, h17⟩ := except_jp_ite h16
     obtain ⟨hK2N, h18⟩ := except_jp_ite h17
     have hWoutLimB := Bool.eq_false_iff.mpr hWoutLimN
-    have hDivB := Bool.eq_false_iff.mpr hDivN
+    have hPadDivB := Bool.eq_false_iff.mpr hPadDivN
+    have hWinDivB := Bool.eq_false_iff.mpr hWinDivN
     have hSubPadB := Bool.eq_false_iff.mpr hSubPadN
     have hK1B := Bool.eq_false_iff.mpr hK1N
     have hK2B := Bool.eq_false_iff.mpr hK2N
@@ -1204,38 +1762,61 @@ theorem lowerConv1DDilated_sim
     let groups := attrs.group?.getD 1
     let effK := (k - 1) * d + 1
     let wout := (win + pl + pr - effK) / 1 + 1
-    let q := win / d; let pLSub := pl / d; let pRSub := pr / d
+    let r := (d - win % d) % d
+    let winPad := win + r
+    let q := winPad / d; let pLSub := pl / d; let pRSub := pr / d
     let qOut := q + pLSub + pRSub - k + 1
-    have hDiv : win % d = 0 ∧ pl % d = 0 ∧ pr % d = 0 := by
-      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hDivB; exact ⟨hDivB.1.1, hDivB.1.2, hDivB.2⟩
-    have hWinEq : win = q * d := by
-      dsimp only [q]; have := Nat.div_add_mod win d; rw [hDiv.1, Nat.add_zero, Nat.mul_comm] at this; exact this.symm
+    let useCasW : Bool := cin % 32 == 0 && cout % 32 == 0 && cin <= 512 && cout <= 512 &&
+      q * d <= 32000 && qOut * d <= 32000
+    have hPadDiv : pl % d = 0 ∧ pr % d = 0 := by
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hPadDivB; exact hPadDivB
+    have hRLt : r < d := Nat.mod_lt _ hDPos
+    have hWinPadMod : winPad % d = 0 := by
+      dsimp only [winPad, r]
+      have hModLt : win % d < d := Nat.mod_lt win hDPos
+      by_cases hM0 : win % d = 0
+      · simp [hM0]
+      · have hSub : (d - win % d) % d = d - win % d := Nat.mod_eq_of_lt (by omega)
+        rw [hSub]
+        have hEq : win + (d - win % d) = (win / d + 1) * d := by
+          have := Nat.div_add_mod win d
+          rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (win / d) d]; omega
+        rw [hEq, Nat.mul_mod_left]
+    have hWinPadEq : win + r = q * d := by
+      dsimp only [q, winPad]
+      have := Nat.div_add_mod (win + r) d
+      rw [hWinPadMod, Nat.add_zero, Nat.mul_comm] at this; exact this.symm
+    have hWinLeQD : win ≤ q * d := by omega
+    have hREqSub : q * d - win = r := by omega
     have hPlEq : pl = pLSub * d := by
-      dsimp only [pLSub]; have := Nat.div_add_mod pl d; rw [hDiv.2.1, Nat.add_zero, Nat.mul_comm] at this; exact this.symm
+      dsimp only [pLSub]; have := Nat.div_add_mod pl d; rw [hPadDiv.1, Nat.add_zero, Nat.mul_comm] at this; exact this.symm
     have hPrEq : pr = pRSub * d := by
-      dsimp only [pRSub]; have := Nat.div_add_mod pr d; rw [hDiv.2.2, Nat.add_zero, Nat.mul_comm] at this; exact this.symm
+      dsimp only [pRSub]; have := Nat.div_add_mod pr d; rw [hPadDiv.2, Nat.add_zero, Nat.mul_comm] at this; exact this.symm
     have hQPos : 0 < q := by
-      have : 0 < q * d := hWinEq ▸ hDimsPos.2.1
+      have : 0 < q * d := by omega
       exact Nat.pos_of_ne_zero fun hZ => by rw [hZ, Nat.zero_mul] at this; omega
     have hPadGe : q + pLSub + pRSub ≥ k := by
       have h1' : (q + pLSub + pRSub) * d ≥ (k - 1) * d + 1 := by
-        rw [Nat.add_mul, Nat.add_mul, ← hWinEq, ← hPlEq, ← hPrEq]; dsimp only [d]; omega
+        rw [Nat.add_mul, Nat.add_mul, ← hWinPadEq, ← hPlEq, ← hPrEq]; dsimp only [d]; omega
       by_cases hLt : q + pLSub + pRSub < k
       · have := Nat.mul_le_mul_right d (show q + pLSub + pRSub ≤ k - 1 by omega); omega
       · omega
-    have hWoutEq : wout = qOut * d := by
+    have hQOutMul : qOut * d = wout + r := by
       dsimp only [wout, qOut, effK]
-      have h1' : win + pl + pr = (q + pLSub + pRSub) * d := by
-        rw [Nat.add_mul, Nat.add_mul, ← hWinEq, ← hPlEq, ← hPrEq]
+      have h1' : win + r + pl + pr = (q + pLSub + pRSub) * d := by
+        rw [Nat.add_mul, Nat.add_mul, ← hWinPadEq, ← hPlEq, ← hPrEq]
+      have hSub : (k - 1) * d + 1 ≤ (q + pLSub + pRSub) * d := by
+        have := Nat.mul_le_mul_right d (show k - 1 + 1 ≤ q + pLSub + pRSub from by omega)
+        rw [Nat.add_mul, Nat.one_mul] at this; omega
       have h2' : (q + pLSub + pRSub) * d - ((k - 1) * d + 1) + 1 = (q + pLSub + pRSub - (k - 1)) * d := by
-        have hSub : (k - 1) * d + 1 ≤ (q + pLSub + pRSub) * d := by
-          have := Nat.mul_le_mul_right d (show k - 1 + 1 ≤ q + pLSub + pRSub from by omega)
-          rw [Nat.add_mul, Nat.one_mul] at this; omega
         rw [Nat.sub_mul (q + pLSub + pRSub) (k - 1) d]; omega
-      rw [h1', Nat.div_one, h2', show q + pLSub + pRSub - (k - 1) = q + pLSub + pRSub - k + 1 by omega]
-    have hWoutLim : 0 < qOut * d ∧ qOut * d ≤ 65535 := by
+      have h3' : win + pl + pr ≥ (k - 1) * d + 1 := by dsimp only [d]; omega
+      rw [show q + pLSub + pRSub - k + 1 = q + pLSub + pRSub - (k - 1) by omega, ← h2', Nat.div_one]
+      omega
+    have hWoutLeQD : wout ≤ qOut * d := by omega
+    have hWoutLim : 0 < wout ∧ wout ≤ 65535 := by
       simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not, hS1] at hWoutLimB
-      rw [← hWoutEq]; dsimp only [wout, effK, d]; omega
+      dsimp only [wout, effK, d]; omega
     have hSubPad : pLSub < k ∧ pRSub < k := by
       simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hSubPadB
       dsimp only [pLSub, pRSub, d]; omega
@@ -1245,12 +1826,12 @@ theorem lowerConv1DDilated_sim
     have hK2Edge : ¬(k = 2 ∧ pLSub = 0 ∧ (qOut - 1) + 2 > q) := by
       simp only [Bool.and_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not] at hK2B
       intro ⟨h1', h2', h3'⟩
-      dsimp only [qOut, q, pLSub, pRSub, d] at h2' h3'
+      dsimp only [qOut, q, winPad, r, pLSub, pRSub, d] at h2' h3'
       rcases hK2B with (hA | hB) | hC
       · exact hA h1'
       · exact hB h2'
       · exact hC h3'
-    have hXSh3 : xTv.shape = [1, cin, q * d] := by rw [hXTvSh, hX3, hWinEq]
+    have hXSh3 : xTv.shape = [1, cin, win] := by rw [hXTvSh, hX3]
     have hLiftX : liftOnnxToCoreTensorVal xTv = xTv :=
       liftOnnxToCoreTensorVal_eq_self xTv (by rw [hXTvSh, hX3]; rfl)
     simp only [Bool.false_eq_true, ↓reduceIte, hLiftX] at hXEnv
@@ -1265,34 +1846,14 @@ theorem lowerConv1DDilated_sim
     }
     have hX4Nd := evalNode_reshape_step (nodeName := s!"{baseName}_x4")
       (inVid := xVid) (outVid := st.nextVid) hXEnv hEvX4 rfl
-    have hX4ShQD : x4.shape = [1, cin, 1, q * d] := by dsimp only [x4]; rw [hWinEq]
-    have hDeintSim := emitDeinterleave1D_sim (baseName := s!"{baseName}_deint")
-      hDimsPos.1 hQPos hDPos (Nat.lt_succ_self _) hX4ShQD (Env.set_eq envCore st.nextVid _)
-    rcases hDeint : emitDeinterleave1D s!"{baseName}_deint" st.nextVid cin q d (st.nextVid + 1) with ⟨nv1, xDeintVid, deintNds⟩
-    rw [hDeint] at hDeintSim h18
-    obtain ⟨xDeint, env1, hNv1Eq, hLe1, hNoLut1, hEv1, hDeintEnv, hDeintSh, hDeintAt, hPres1, hHi1⟩ := hDeintSim
-    have hDeintAtX : ∀ (ci r ji : Nat), ci < cin → r < d → ji < q →
-        ∀ (h1 : flatIndex [1, cin, d, q] [0, ci, r, ji] < shapeProd xDeint.shape)
-          (h2 : flatIndex [1, cin, q * d] [0, ci, ji * d + r] < shapeProd xTv.shape),
-          xDeint.data ⟨flatIndex [1, cin, d, q] [0, ci, r, ji], h1⟩ =
-            xTv.data ⟨flatIndex [1, cin, q * d] [0, ci, ji * d + r], h2⟩ := by
-      intro ci r ji hCi hR hJi h1 h2
-      have hWLt : ji * d + r < q * d := by
-        have h1' : (ji + 1) * d ≤ q * d := Nat.mul_le_mul_right d (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at h1'; omega
-      have hX4Lt : flatIndex [1, cin, 1, q * d] [0, ci, 0, ji * d + r] < shapeProd x4.shape := by
-        rw [hX4ShQD]; exact flatIndex_4d_lt hCi (by decide) hWLt
-      rw [hDeintAt ci r ji hCi hR hJi h1 hX4Lt]; dsimp only [x4]; congr 1; apply Fin.ext
-      simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add]; rfl
-    have hWinLeQD : q * d ≤ 65535 := hWinEq ▸ hDimsLim.2.1
     let wOnnx : TensorVal UInt16 := { shape := wSpec.shape, data := fun idx => (f16BytesToWords wSpec.fp16Bytes).getD idx.val 0x0000 }
     let bOnnx? : Option (TensorVal UInt16) := bSpec?.map fun bs =>
       { shape := bs.shape, data := fun idx => (f16BytesToWords bs.fp16Bytes).getD idx.val 0x0000 }
     let isDw : Bool := groups == cin && cout == cin && cin > 1
     let ySpec : TensorVal UInt16 := {
-      shape := [1, cout, qOut * d]
+      shape := [1, cout, wout]
       data := fun idx =>
-        let oc := idx.val / (qOut * d); let ox := idx.val % (qOut * d)
+        let oc := idx.val / wout; let ox := idx.val % wout
         let acc0 := Machine.biasToQ15 (match bOnnx? with
           | none => 0x0000 | some b => if hB : oc < shapeProd b.shape then b.data ⟨oc, hB⟩ else 0x0000)
         let acc := (List.range cinW).foldl (fun accCi ci =>
@@ -1300,8 +1861,8 @@ theorem lowerConv1DDilated_sim
           (List.range k).foldl (fun accKx kx =>
             let ixSigned : Int := (ox * 1 + kx * d : Nat) - ((pLSub * d : Nat) : Int)
             let xv : UInt16 :=
-              if 0 ≤ ixSigned ∧ ixSigned < ((q * d : Nat) : Int) then
-                let flat := inCh * (q * d) + ixSigned.toNat
+              if 0 ≤ ixSigned ∧ ixSigned < (win : Int) then
+                let flat := inCh * win + ixSigned.toNat
                 if hFlat : flat < shapeProd xTv.shape then xTv.data ⟨flat, hFlat⟩ else 0x0000
               else 0x0000
             let wFlat := (oc * cinW + ci) * k + kx
@@ -1309,43 +1870,189 @@ theorem lowerConv1DDilated_sim
             Machine.macAdd accKx (Machine.macProd xv wv)) accCi) acc0
         Machine.q15ToFp16 acc
     }
-    obtain ⟨y4Tr, hY4TrSh, hY4TrNN, hY4RshSpec, hConvCase⟩ :=
-      evalCoreConvVal_dilated_eq_spec
-        hDimsPos.1 hDimsPos.2.2.1 hQPos hDPos hDimsPos.2.2.2.2.1 hDimsPos.2.2.2.2.2
-        hDimsLim.1 hDimsLim.2.2 hWinLeQD hWoutLim.2 hGrp hCinW
-        hSubPad.1 hSubPad.2 hPadGe rfl hK1Grp hK2Edge
-        hXSh3 hDeintSh hDeintAtX hW3 hBiasOk
-    have hConvSim := dilatedConvStage_sim (baseName := baseName)
-      hDimsPos.1 hDimsPos.2.2.1 hDimsPos.2.2.2.1 hDimsPos.2.2.2.2.1
-      hQPos hDPos (by omega : 0 < qOut) (show xDeintVid < nv1 from hNv1Eq ▸ Nat.lt_succ_self xDeintVid)
-      hDeintEnv hDeintSh hY4TrSh hW3 hBiasOk hConvCase
-    rcases hCS : dilatedConvStage baseName xDeintVid cin cout cinW k q d pLSub pRSub qOut groups nv1 wSpec bSpec? with ⟨nv2, y4TrVid, convStageNds⟩
-    rw [hCS] at hConvSim
-    obtain ⟨env2, hNv2Eq, hLe2, hNoLut2, hEv2, hY4Env, hPres2, hHi2⟩ := hConvSim
-    dsimp only at hNv2Eq hLe2 hNoLut2 hEv2 hY4Env hPres2 hHi2
-    have h18' : (let (nv3, outVid, flatNds) :=
-          emitFlattenHWScalable baseName y4TrVid cout qOut d [1, cout, qOut * d] nv2
-        (Except.ok ({ st with nextVid := nv3, mp := (nd.outputs[0]!, outVid, [1, cout, wout], false) :: st.mp },
-          x4Nd :: deintNds ++ convStageNds ++ flatNds) : Except String (LowerState × List (IRNode CoreOp)))) = .ok (st', nds) := by
-      have hCS' := hCS; unfold dilatedConvStage at hCS'
-      dsimp only [d, groups, q, pLSub, pRSub, qOut, wout, effK, baseName, x4Nd] at hCS' ⊢
-      by_cases hK8 : k ≤ 8 <;> cases hBS : bSpec? <;>
-        (simp only [hK8, hBS, ↓reduceIte, Option.isSome_none, Option.isSome_some, Prod.mk.injEq] at hCS' h18
-         rcases hCS' with ⟨hC1, hC2, hC3⟩
-         rw [← hC1, ← hC2, ← hC3]
-         simpa only [pure, Except.pure, hS1] using h18)
-    rcases hFlat : emitFlattenHWScalable baseName y4TrVid cout qOut d [1, cout, qOut * d] nv2 with ⟨nv3, outVid, flatNds⟩
-    rw [hFlat] at h18'
-    simp only [Except.ok.injEq, Prod.mk.injEq] at h18'
-    rcases h18' with ⟨rfl, rfl⟩
-    clear hStep h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18
-    obtain ⟨envMid3, hNv3Eq, hLe3, hNoLut3, hEv3, hPres3, hHi3⟩ :=
-      emitFlattenHWScalable_sim hFlat hDimsPos.2.2.1 (by omega : 0 < qOut) hDPos
-        (Or.inl rfl) (show y4TrVid < nv2 from hNv2Eq ▸ Nat.lt_succ_self y4TrVid) hY4Env hY4TrSh hY4RshSpec
-    let envOut := Env.set envMid3 outVid (liftFp16Tensor ySpec)
+    -- Execute either C-as-W path or fallback path, producing unified `(nv3, outVid, envOut)`
+    have hExecBranch : ∃ (nv3 outVid : Nat) (envOut : Env CoreQuantScalar),
+        st' = { st with nextVid := nv3, mp := (nd.outputs[0]!, outVid, [1, cout, wout], false) :: st.mp } ∧
+        nv3 = outVid + 1 ∧
+        st.nextVid < outVid ∧
+        (∀ nd0 ∈ nds, ∀ a, nd0.op ≠ .lut a) ∧
+        evalNodes onnxCoreQuantSem envCore nds = some envOut ∧
+        envOut outVid = some (liftFp16Tensor ySpec) ∧
+        (∀ idx, isF16NaN (ySpec.data idx) = false) ∧
+        (∀ v, v < st.nextVid → envOut v = envCore v) ∧
+        (∀ v, nv3 ≤ v → envOut v = envCore v) := by
+      by_cases hCW : useCasW = true
+      · have hCWLim : q * d ≤ 32000 ∧ qOut * d ≤ 32000 := by
+          dsimp only [useCasW] at hCW
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hCW
+          exact ⟨hCW.1.2, hCW.2⟩
+        have hX4At : ∀ (ci ix : Nat), ci < cin → ix < win →
+            ∀ (h1 : flatIndex [1, cin, 1, win] [0, ci, 0, ix] < shapeProd x4.shape)
+              (h2 : ci * win + ix < shapeProd xTv.shape),
+              x4.data ⟨flatIndex [1, cin, 1, win] [0, ci, 0, ix], h1⟩ = xTv.data ⟨ci * win + ix, h2⟩ := by
+          intro ci ix _ _ h1 h2
+          dsimp only [x4]; congr 1; apply Fin.ext
+          simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+        have hRLtSub : q * d - win < d := by rw [hREqSub]; exact hRLt
+        have hWinPadLe65 : q * d ≤ 65535 := Nat.le_trans hCWLim.1 (by omega)
+        have hWoutPadLe65 : qOut * d ≤ 65535 := Nat.le_trans hCWLim.2 (by omega)
+        rcases hStg : dilatedConv1DCasWStage baseName st.nextVid cin win cout cinW k q d pLSub pRSub qOut wout groups (st.nextVid + 1) wSpec bSpec? with ⟨nv3, outVid, stgNds⟩
+        obtain ⟨envOut, hNv3Eq, hLe3, hNoLut3, hEv3, hOutEnv, hYNN, hPres3, hHi3⟩ :=
+          dilatedConv1DCasWStage_sim (baseName := baseName) hStg
+            hDimsPos.1 hDimsPos.2.1 hDimsPos.2.2.1 hDimsPos.2.2.2.1
+            hDimsPos.2.2.2.2.1 hDimsPos.2.2.2.2.2 hQPos hDPos hWoutLim.1 hWinLeQD hRLtSub hWoutLeQD
+            hDimsLim.1 hDimsLim.2.2 hWinPadLe65 hWoutPadLe65 hGrp hCinW
+            hSubPad.1 hSubPad.2 hPadGe rfl hK1Grp hK2Edge
+            (Nat.lt_succ_self st.nextVid) hXSh3 rfl hX4At (Env.set_eq envCore st.nextVid _) hW3 hBiasOk rfl
+        have h18Eq : st' = { st with nextVid := nv3, mp := (nd.outputs[0]!, outVid, [1, cout, wout], false) :: st.mp } ∧
+            nds = x4Nd :: stgNds := by
+          have hStg' := hStg; unfold dilatedConv1DCasWStage dilatedConv1DCasWWB at hStg'
+          have hCW' : (cin % 32 == 0 && cout % 32 == 0 && decide (cin ≤ 512) && decide (cout ≤ 512) &&
+              decide ((win + (attrs.dilation?.getD 1 - win % attrs.dilation?.getD 1) % attrs.dilation?.getD 1) /
+                attrs.dilation?.getD 1 * attrs.dilation?.getD 1 ≤ 32000) &&
+              decide (((win + (attrs.dilation?.getD 1 - win % attrs.dilation?.getD 1) % attrs.dilation?.getD 1) /
+                attrs.dilation?.getD 1 + pl / attrs.dilation?.getD 1 + pr / attrs.dilation?.getD 1 - k + 1) *
+                attrs.dilation?.getD 1 ≤ 32000)) = true := hCW
+          simp only [hCW', ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq, hS1, List.cons_append] at h18
+          cases hBS : bSpec? <;>
+            (simp only [hBS, Option.isSome_none, Option.isSome_some, Prod.mk.injEq] at hStg' h18
+             rcases hStg' with ⟨rfl, rfl, rfl⟩
+             exact ⟨h18.1.symm, h18.2.symm⟩)
+        refine ⟨nv3, outVid, envOut, h18Eq.1, hNv3Eq, by omega, ?_, ?_, hOutEnv, hYNN, ?_, ?_⟩
+        · rw [h18Eq.2]; intro nd0 hnd0 a
+          rcases List.mem_cons.mp hnd0 with rfl | hMem
+          · intro h; cases h
+          · exact hNoLut3 nd0 hMem a
+        · rw [h18Eq.2]; dsimp only [evalNodes]; rw [hX4Nd]; dsimp only; exact hEv3
+        · intro v hv; rw [hPres3 v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hv)]
+        · intro v hv; rw [hHi3 v hv, Env.set_ne _ _ _ v (by omega)]
+      · have hCWF : useCasW = false := Bool.eq_false_iff.mpr hCW
+        have hWinMod0 : win % d = 0 := by
+          simp only [Bool.and_eq_false_iff, bne_eq_false_iff_eq, Bool.not_eq_false'] at hWinDivB
+          rcases hWinDivB with hM | hT
+          · exact hM
+          · exact absurd hT hCW
+        have hR0 : r = 0 := by dsimp only [r]; simp [hWinMod0]
+        have hWinEq : win = q * d := by omega
+        have hWoutEq : wout = qOut * d := by omega
+        have hXShQD : xTv.shape = [1, cin, q * d] := by rw [hXSh3, hWinEq]
+        have hX4ShQD : x4.shape = [1, cin, 1, q * d] := by dsimp only [x4]; rw [hWinEq]
+        have hDeintSim := emitDeinterleave1D_sim (baseName := s!"{baseName}_deint")
+          hDimsPos.1 hQPos hDPos (Nat.lt_succ_self _) hX4ShQD (Env.set_eq envCore st.nextVid _)
+        rcases hDeint : emitDeinterleave1D s!"{baseName}_deint" st.nextVid cin q d (st.nextVid + 1) with ⟨nv1, xDeintVid, deintNds⟩
+        rw [hDeint] at hDeintSim
+        obtain ⟨xDeint, env1, hNv1Eq, hLe1, hNoLut1, hEv1, hDeintEnv, hDeintSh, hDeintAt, hPres1, hHi1⟩ := hDeintSim
+        have hDeintAtX : ∀ (ci ph ji : Nat), ci < cin → ph < d → ji < q →
+            ∀ (h1 : flatIndex [1, cin, d, q] [0, ci, ph, ji] < shapeProd xDeint.shape)
+              (h2 : flatIndex [1, cin, q * d] [0, ci, ji * d + ph] < shapeProd xTv.shape),
+              xDeint.data ⟨flatIndex [1, cin, d, q] [0, ci, ph, ji], h1⟩ =
+                xTv.data ⟨flatIndex [1, cin, q * d] [0, ci, ji * d + ph], h2⟩ := by
+          intro ci ph ji hCi hPh hJi h1 h2
+          have hWLt : ji * d + ph < q * d := by
+            have h1' : (ji + 1) * d ≤ q * d := Nat.mul_le_mul_right d (by omega)
+            rw [Nat.add_mul, Nat.one_mul] at h1'; omega
+          have hX4Lt : flatIndex [1, cin, 1, q * d] [0, ci, 0, ji * d + ph] < shapeProd x4.shape := by
+            rw [hX4ShQD]; exact flatIndex_4d_lt hCi (by decide) hWLt
+          rw [hDeintAt ci ph ji hCi hPh hJi h1 hX4Lt]; dsimp only [x4]; congr 1; apply Fin.ext
+          simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add]; rfl
+        have hWinLeQDLim : q * d ≤ 65535 := hWinEq ▸ hDimsLim.2.1
+        have hWoutLimQD : qOut * d ≤ 65535 := hWoutEq ▸ hWoutLim.2
+        obtain ⟨y4Tr, hY4TrSh, hY4TrNN, hY4RshSpec0, hConvCase⟩ :=
+          evalCoreConvVal_dilated_eq_spec
+            hDimsPos.1 hDimsPos.2.2.1 hQPos hDPos hDimsPos.2.2.2.2.1 hDimsPos.2.2.2.2.2
+            hDimsLim.1 hDimsLim.2.2 hWinLeQDLim hWoutLimQD hGrp hCinW
+            hSubPad.1 hSubPad.2 hPadGe rfl hK1Grp hK2Edge
+            hXShQD hDeintSh hDeintAtX hW3 hBiasOk
+        have hY4RshSpec : evalReshape #[1, cout, qOut * d] y4Tr = some ySpec := by
+          have hSpecEq : ({
+            shape := [1, cout, qOut * d]
+            data := fun idx =>
+              let oc := idx.val / (qOut * d); let ox := idx.val % (qOut * d)
+              let acc0 := Machine.biasToQ15 (match bOnnx? with
+                | none => 0x0000 | some b => if hB : oc < shapeProd b.shape then b.data ⟨oc, hB⟩ else 0x0000)
+              let acc := (List.range cinW).foldl (fun accCi ci =>
+                let inCh := if isDw then oc else ci
+                (List.range k).foldl (fun accKx kx =>
+                  let ixSigned : Int := (ox * 1 + kx * d : Nat) - ((pLSub * d : Nat) : Int)
+                  let xv : UInt16 :=
+                    if 0 ≤ ixSigned ∧ ixSigned < ((q * d : Nat) : Int) then
+                      let flat := inCh * (q * d) + ixSigned.toNat
+                      if hFlat : flat < shapeProd xTv.shape then xTv.data ⟨flat, hFlat⟩ else 0x0000
+                    else 0x0000
+                  let wFlat := (oc * cinW + ci) * k + kx
+                  let wv : UInt16 := if hW : wFlat < shapeProd wOnnx.shape then wOnnx.data ⟨wFlat, hW⟩ else 0x0000
+                  Machine.macAdd accKx (Machine.macProd xv wv)) accCi) acc0
+              Machine.q15ToFp16 acc
+          } : TensorVal UInt16) = ySpec := by
+            dsimp only [ySpec]
+            apply tensorVal_ext_u16 (by rw [hWoutEq])
+            intro i _ _; simp only [hWoutEq, hWinEq]
+          rw [← hSpecEq]; exact hY4RshSpec0
+        have hConvSim := dilatedConvStage_sim (baseName := baseName)
+          hDimsPos.1 hDimsPos.2.2.1 hDimsPos.2.2.2.1 hDimsPos.2.2.2.2.1
+          hQPos hDPos (by omega : 0 < qOut) (show xDeintVid < nv1 from hNv1Eq ▸ Nat.lt_succ_self xDeintVid)
+          hDeintEnv hDeintSh hY4TrSh hW3 hBiasOk hConvCase
+        rcases hCS : dilatedConvStage baseName xDeintVid cin cout cinW k q d pLSub pRSub qOut groups nv1 wSpec bSpec? with ⟨nv2, y4TrVid, convStageNds⟩
+        rw [hCS] at hConvSim
+        obtain ⟨env2, hNv2Eq, hLe2, hNoLut2, hEv2, hY4Env, hPres2, hHi2⟩ := hConvSim
+        dsimp only at hNv2Eq hLe2 hNoLut2 hEv2 hY4Env hPres2 hHi2
+        have h18' : (let (nv3, outVid, flatNds) :=
+              emitFlattenHWScalable baseName y4TrVid cout qOut d [1, cout, qOut * d] nv2
+            (Except.ok ({ st with nextVid := nv3, mp := (nd.outputs[0]!, outVid, [1, cout, wout], false) :: st.mp },
+              x4Nd :: deintNds ++ convStageNds ++ flatNds) : Except String (LowerState × List (IRNode CoreOp)))) = .ok (st', nds) := by
+          have hCS' := hCS; unfold dilatedConvStage at hCS'
+          dsimp only [useCasW, d, groups, q, winPad, r, pLSub, pRSub, qOut, wout, effK, baseName, x4Nd] at hCWF hCS' hDeint ⊢
+          have hCWF' : (cin % 32 == 0 && cout % 32 == 0 && decide (cin ≤ 512) && decide (cout ≤ 512) &&
+              decide ((win + (attrs.dilation?.getD 1 - win % attrs.dilation?.getD 1) % attrs.dilation?.getD 1) /
+                attrs.dilation?.getD 1 * attrs.dilation?.getD 1 ≤ 32000) &&
+              decide (((win + (attrs.dilation?.getD 1 - win % attrs.dilation?.getD 1) % attrs.dilation?.getD 1) /
+                attrs.dilation?.getD 1 + pl / attrs.dilation?.getD 1 + pr / attrs.dilation?.getD 1 - k + 1) *
+                attrs.dilation?.getD 1 ≤ 32000)) = false := hCWF
+          simp only [hCWF', Bool.false_eq_true, ↓reduceIte, hDeint] at h18
+          by_cases hK8 : k ≤ 8 <;> cases hBS : bSpec? <;>
+            (simp only [hK8, hBS, ↓reduceIte, Option.isSome_none, Option.isSome_some, Prod.mk.injEq] at hCS' h18
+             rcases hCS' with ⟨hC1, hC2, hC3⟩
+             rw [← hC1, ← hC2, ← hC3]
+             simpa only [pure, Except.pure, hS1] using h18)
+        rcases hFlat : emitFlattenHWScalable baseName y4TrVid cout qOut d [1, cout, qOut * d] nv2 with ⟨nv3, outVid, flatNds⟩
+        rw [hFlat] at h18'
+        simp only [Except.ok.injEq, Prod.mk.injEq] at h18'
+        rcases h18' with ⟨hStEq, hNdsEq⟩
+        obtain ⟨envMid3, hNv3Eq, hLe3, hNoLut3, hEv3, hPres3, hHi3⟩ :=
+          emitFlattenHWScalable_sim hFlat hDimsPos.2.2.1 (by omega : 0 < qOut) hDPos
+            (Or.inl rfl) (show y4TrVid < nv2 from hNv2Eq ▸ Nat.lt_succ_self y4TrVid) hY4Env hY4TrSh hY4RshSpec
+        let envOut := Env.set envMid3 outVid (liftFp16Tensor ySpec)
+        have hYNN : ∀ idx, isF16NaN (ySpec.data idx) = false := by
+          have hPos3 : ([1, cout, qOut * d] : List Nat).all (· > 0) = true := by simp [hDimsPos.2.2.1, hWoutEq ▸ hWoutLim.1]
+          have hProd3 : shapeProd [1, cout, qOut * d] = shapeProd y4Tr.shape := by rw [hY4TrSh]; simp [shapeProd]; rfl
+          have hEq : ySpec = { shape := [1, cout, qOut * d], data := fun idx => y4Tr.data ⟨idx.val, hProd3 ▸ idx.isLt⟩ } :=
+            Option.some.inj (hY4RshSpec.symm.trans (evalReshape_exact hPos3 hProd3))
+          rw [hEq]; intro idx; exact hY4TrNN _
+        refine ⟨nv3, outVid, envOut, hStEq.symm, hNv3Eq, by omega, ?_, ?_, Env.set_eq _ _ _, hYNN, ?_, ?_⟩
+        · rw [← hNdsEq]; intro nd0 hnd0 a
+          simp only [List.mem_append, List.mem_cons] at hnd0
+          rcases hnd0 with ((rfl | h1') | h2') | h3'
+          · intro h; cases h
+          · exact hNoLut1 nd0 h1' a
+          · exact hNoLut2 nd0 h2' a
+          · exact hNoLut3 nd0 h3' a
+        · rw [← hNdsEq, evalNodes_append, evalNodes_append]; dsimp only [evalNodes]; rw [hX4Nd]
+          dsimp only; rw [hEv1]; simp only [Option.bind_some, hEv2]; exact hEv3
+        · intro v hv; have hvN : (v : Nat) < st.nextVid := hv
+          dsimp only [envOut]
+          rw [Env.set_ne _ _ _ v (by omega), hPres3 v (by omega),
+            hPres2 v (by omega), hPres1 v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hvN)]
+        · intro v hv; have hvN : nv3 ≤ (v : Nat) := hv
+          dsimp only [envOut]
+          have hOutLt : outVid < v := Nat.lt_of_lt_of_le (hNv3Eq ▸ Nat.lt_succ_self _) hvN
+          rw [Env.set_ne _ _ _ v (Nat.ne_of_gt hOutLt), hHi3 v (Nat.le_of_lt hOutLt),
+            hHi2 v (by omega), hHi1 v (by omega), Env.set_ne _ _ _ v (by omega)]
+    obtain ⟨nv3, outVid, envOut, hSt'Eq, hNv3Eq, hOutGtNext, hNoLutAll, hEvNds, hOutEnv, hYNN, hPresAll, hHiAll⟩ := hExecBranch
+    clear hStep h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h14b h15 h16 h17 h18
+    subst hSt'Eq
     obtain ⟨hFreshEval, hOutProps⟩ := hRel.checkOutputsFresh_eq [] nd.outputs.toList hFresh
     have hOutMem : nd.outputs[0]! ∈ nd.outputs.toList := by
-      have h0 : 0 < nd.outputs.size := by omega
+      have h0 : 0 < nd.outputs.size := by rw [hIO'.2]; decide
       simp [getElem!_pos nd.outputs 0 h0]
     have hOutNotEmpty : nd.outputs[0]!.isEmpty = false := (hOutProps _ hOutMem).1
     have hOutFreshEnv : onnxValEnvLookup evalSt.env nd.outputs[0]! = none :=
@@ -1356,141 +2063,35 @@ theorem lowerConv1DDilated_sim
       rw [← hRel.deqRel.1]; exact hNotQ
     obtain ⟨_, hLegErr⟩ := evalOnnxNode_conv_error_of_dilated
       (opset := opset) (fp16Inits := evalSt.fp16Inits) (qInits := evalSt.quantInits) (i64Inits := evalSt.int64Inits)
-      hOp (by omega) hXOnnx (by simp [hXSh3]) hNotQE hAttrs hDGe2
+      hOp (by rcases hIO'.1 with h | h <;> simp [h]) hXOnnx (by simp [hXSh3]) hNotQE hAttrs hDGe2
     have hEvDil : evalOnnxConv1DDilated evalSt.fp16Inits evalSt.env nd =
-        .ok ((nd.outputs[0]!, ySpec) :: evalSt.env) := by
-      have hS1' : (attrs.stride?.getD 1 == 0) = false := by rw [hS1]; rfl
-      have hWoutEq' : (win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / 1 + 1 = qOut * attrs.dilation?.getD 1 := hWoutEq
-      have hWoutLimB' : ((win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / 1 + 1 == 0 ||
-          decide ((win + pl + pr - ((k - 1) * attrs.dilation?.getD 1 + 1)) / 1 + 1 > 65535)) = false := by
-        simpa only [hS1] using hWoutLimB
-      let ow0 := (win + attrs.stride?.getD 1 - 1) / attrs.stride?.getD 1
-      let needed0 := (ow0 - 1) * attrs.stride?.getD 1 + ((k - 1) * attrs.dilation?.getD 1 + 1)
-      let padW0 := if needed0 > win then needed0 - win else 0
-      have hAP :
-          ((attrs.autoPad == "NOTSET") = true ∧ (attrs.pads?.getD (0, 0)).1 = pl ∧ (attrs.pads?.getD (0, 0)).2 = pr) ∨
-          ((attrs.autoPad == "NOTSET") = false ∧ attrs.pads?.isSome = false ∧ (attrs.autoPad == "VALID") = true ∧ pl = 0 ∧ pr = 0) ∨
-          ((attrs.autoPad == "NOTSET") = false ∧ attrs.pads?.isSome = false ∧ (attrs.autoPad == "VALID") = false ∧
-            (attrs.autoPad == "SAME_UPPER") = true ∧ padW0 / 2 = pl ∧ padW0 - padW0 / 2 = pr) ∨
-          ((attrs.autoPad == "NOTSET") = false ∧ attrs.pads?.isSome = false ∧ (attrs.autoPad == "VALID") = false ∧
-            (attrs.autoPad == "SAME_UPPER") = false ∧ padW0 - padW0 / 2 = pl ∧ padW0 / 2 = pr) := by
-        unfold computeDilatedConv1DPads at hPads
-        by_cases h1' : (attrs.autoPad == "NOTSET") = true
-        · simp only [h1', ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hPads
-          exact Or.inl ⟨h1', by rw [hPads], by rw [hPads]⟩
-        · have h1F := Bool.eq_false_iff.mpr h1'; simp only [h1F, Bool.false_eq_true, ↓reduceIte] at hPads
-          by_cases h2' : attrs.pads?.isSome = true
-          · simp [h2'] at hPads
-          · have h2F := Bool.eq_false_iff.mpr h2'; simp only [h2F, Bool.false_eq_true, ↓reduceIte] at hPads
-            by_cases h3' : (attrs.autoPad == "VALID") = true
-            · simp only [h3', ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPads
-              exact Or.inr (Or.inl ⟨h1F, h2F, h3', hPads.1.symm, hPads.2.symm⟩)
-            · have h3F := Bool.eq_false_iff.mpr h3'; simp only [h3F, Bool.false_eq_true, ↓reduceIte] at hPads
-              by_cases h4' : (attrs.autoPad == "SAME_UPPER") = true
-              · simp only [h4', ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPads
-                exact Or.inr (Or.inr (Or.inl ⟨h1F, h2F, h3F, h4', hPads.1, hPads.2⟩))
-              · have h4F := Bool.eq_false_iff.mpr h4'
-                simp only [h4F, Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hPads
-                exact Or.inr (Or.inr (Or.inr ⟨h1F, h2F, h3F, h4F, hPads.1, hPads.2⟩))
-      cases hBn : (if nd.inputs.size == 3 && !nd.inputs[2]!.isEmpty then some nd.inputs[2]! else none) with
-      | none =>
-        have hBS := hBSpecNone hBn
-        cases hKOpt : attrs.kernelShape? <;>
-        · unfold evalOnnxConv1DDilated
-          simp only [hIO, hOutNotEmpty, hOutFreshEval, hXOnnx, hWSpecEval, Option.isNone_some, hWOnnx, hBn,
-            hAttrs, hDGe2N, hX3, hXTvSh, hW3, hPosB, hLimB, hKOpt, hGrpB, hS1',
-            bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
-          try (rename_i kA; simp only [hKA kA hKOpt, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
-          rcases hAP with ⟨hA1, hP1, hP2⟩ | ⟨hA1, hA2, hA3, hV1, hV2⟩ | ⟨hA1, hA2, hA3, hA4, hU1, hU2⟩ | ⟨hA1, hA2, hA3, hA4, hL1, hL2⟩
-          · simp only [hA1, ↓reduceIte, hP1, hP2, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hP1, hP2, hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_none, hWinEq, hPlEq, hX3, hXTvSh, hW3]; rfl
-          · simp only [hV1, hV2] at hEffGeN hWoutLimB' hWoutEq' hPlEq
-            simp only [hA1, hA2, hA3, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_none, hWinEq, hPlEq, hX3, hXTvSh, hW3]; rfl
-          · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hU1 hU2
-            simp only [hU2]; simp only [hU1]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hU2]; simp only [hU1]; simp only [hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_none, hWinEq, hPlEq, hX3, hXTvSh, hW3]; rfl
-          · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hL1 hL2
-            simp only [hL1]; simp only [hL2]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hL1]; simp only [hL2]; simp only [hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_none, hWinEq, hPlEq, hX3, hXTvSh, hW3]; rfl
-      | some bn =>
-        obtain ⟨bs, hBS, hBLuE, hBEnvE⟩ := hBSpecEval bn hBn
-        cases hKOpt : attrs.kernelShape? <;>
-        · unfold evalOnnxConv1DDilated
-          simp only [hIO, hOutNotEmpty, hOutFreshEval, hXOnnx, hWSpecEval, Option.isNone_some, hWOnnx, hBn,
-            hBLuE, hBEnvE, hAttrs, hDGe2N, hX3, hXTvSh, hW3, hPosB, hLimB, hKOpt, hGrpB, hBiasOk bs hBS,
-            bne_self_eq_false, hS1', bind, Except.bind, pure, Except.pure, Bool.false_eq_true, ↓reduceIte]
-          try (rename_i kA; simp only [hKA kA hKOpt, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
-          rcases hAP with ⟨hA1, hP1, hP2⟩ | ⟨hA1, hA2, hA3, hV1, hV2⟩ | ⟨hA1, hA2, hA3, hA4, hU1, hU2⟩ | ⟨hA1, hA2, hA3, hA4, hL1, hL2⟩
-          · simp only [hA1, ↓reduceIte, hP1, hP2, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hP1, hP2, hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_some, hWinEq, hPlEq, hX3, hXTvSh, hW3, hBiasOk bs hBS]; rfl
-          · simp only [hV1, hV2] at hEffGeN hWoutLimB' hWoutEq' hPlEq
-            simp only [hA1, hA2, hA3, hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_some, hWinEq, hPlEq, hX3, hXTvSh, hW3, hBiasOk bs hBS]; rfl
-          · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hU1 hU2
-            simp only [hU2]; simp only [hU1]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hU2]; simp only [hU1]; simp only [hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_some, hWinEq, hPlEq, hX3, hXTvSh, hW3, hBiasOk bs hBS]; rfl
-          · simp only [hA1, hA2, hA3, hA4, Bool.false_eq_true, ↓reduceIte]; dsimp only [padW0, needed0, ow0] at hL1 hL2
-            simp only [hL1]; simp only [hL2]; simp only [hS1, hEffGeN, hWoutLimB', Bool.false_eq_true, ↓reduceIte]
-            congr 2; congr 1; apply tensorVal_ext_u16 (by simp only [hL1]; simp only [hL2]; simp only [hS1]; dsimp only [ySpec]; rw [hWoutEq'])
-            intro i _ _; dsimp only [ySpec, bOnnx?, wOnnx, isDw, groups]; simp only [hWoutEq']; simp only [hBS, Option.map_some, hWinEq, hPlEq, hX3, hXTvSh, hW3, hBiasOk bs hBS]; rfl
+        .ok ((nd.outputs[0]!, ySpec) :: evalSt.env) :=
+      evalOnnxConv1DDilated_of_lower hIO hOutNotEmpty hOutFreshEval hXOnnx hWSpecEval hWOnnx
+        hAttrs hDGe2N hXSh3 hW3 hPosB hLimB hKA hGrpB hBiasOk hBSpecNone hBSpecEval hS1 hPads
+        hEffGeN hWoutLimB hPlEq rfl
     have hEvExt : evalOnnxNodeExtended opset evalSt nd =
         .ok { evalSt with env := (nd.outputs[0]!, ySpec) :: evalSt.env } := by
-      have hGe1 : nd.inputs.size ≥ 1 := by omega
+      have hGe1 : nd.inputs.size ≥ 1 := by rcases hIO'.1 with h | h <;> simp [h]
       unfold evalOnnxNodeExtended
       rw [hDom, hOp]
       simp only [Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, hFreshEval,
         hGe1, hXOnnx, hXSh3, List.length_cons, List.length_nil, beq_self_eq_true,
         hNotQE, Bool.true_or, Bool.not_false, Bool.and_self, hLegErr, hEvDil]
-    have hNoLutAll : ∀ nd0 ∈ x4Nd :: deintNds ++ convStageNds ++ flatNds, ∀ a, nd0.op ≠ .lut a := by
-      intro nd0 hnd0 a
-      simp only [List.mem_append, List.mem_cons] at hnd0
-      rcases hnd0 with ((rfl | h1') | h2') | h3'
-      · intro h; cases h
-      · exact hNoLut1 nd0 h1' a
-      · exact hNoLut2 nd0 h2' a
-      · exact hNoLut3 nd0 h3' a
-    have hEvNds : evalNodes onnxCoreQuantSem envCore
-        (x4Nd :: deintNds ++ convStageNds ++ flatNds) = some envOut := by
-      rw [evalNodes_append, evalNodes_append]; dsimp only [evalNodes]; rw [hX4Nd]
-      dsimp only; rw [hEv1]; simp only [Option.bind_some, hEv2]; exact hEv3
-    have hPresAll : ∀ v, v < st.nextVid → envOut v = envCore v := by
-      intro v hv; have hvN : (v : Nat) < st.nextVid := hv
-      dsimp only [envOut]
-      rw [Env.set_ne _ _ _ v (by omega), hPres3 v (by omega),
-        hPres2 v (by omega), hPres1 v (by omega), Env.set_ne _ _ _ v (Nat.ne_of_lt hvN)]
-    have hHiAll : ∀ v, nv3 ≤ v → envOut v = envCore v := by
-      intro v hv; have hvN : nv3 ≤ (v : Nat) := hv
-      dsimp only [envOut]
-      have hOutLt : outVid < v := Nat.lt_of_lt_of_le (hNv3Eq ▸ Nat.lt_succ_self _) hvN
-      rw [Env.set_ne _ _ _ v (Nat.ne_of_gt hOutLt), hHi3 v (Nat.le_of_lt hOutLt),
-        hHi2 v (by omega), hHi1 v (by omega), Env.set_ne _ _ _ v (by omega)]
     have hOutDims : (onnxShapeToDims? [1, cout, wout]).isSome = true := by
-      rw [hWoutEq]; unfold onnxShapeToDims? logicalToDims?
+      unfold onnxShapeToDims? logicalToDims?
       simp [hDimsPos.2.2.1, hWoutLim.1]
-    have hYSh : ySpec.shape = [1, cout, wout] := by simp [ySpec, hWoutEq]
+    have hYSh : ySpec.shape = [1, cout, wout] := rfl
     have hLiftY : liftOnnxToCoreTensorVal ySpec = ySpec :=
       liftOnnxToCoreTensorVal_eq_self ySpec (by simp [ySpec]; rfl)
-    have hYNN : ∀ idx, isF16NaN (ySpec.data idx) = false := by
-      have hPos3 : ([1, cout, qOut * d] : List Nat).all (· > 0) = true := by simp [hDimsPos.2.2.1, hWoutLim.1]
-      have hProd3 : shapeProd [1, cout, qOut * d] = shapeProd y4Tr.shape := by rw [hY4TrSh]; simp [shapeProd]; rfl
-      have hEq : ySpec = { shape := [1, cout, qOut * d], data := fun idx => y4Tr.data ⟨idx.val, hProd3 ▸ idx.isLt⟩ } :=
-        Option.some.inj (hY4RshSpec.symm.trans (evalReshape_exact hPos3 hProd3))
-      rw [hEq]; intro idx; exact hY4TrNN _
+    have hNextLeNv3 : st.nextVid ≤ nv3 :=
+      Nat.le_of_lt (Nat.lt_trans hOutGtNext (hNv3Eq ▸ Nat.lt_succ_self outVid))
     have hRel' : LowerStateRel
         { st with nextVid := nv3, mp := (nd.outputs[0]!, outVid, [1, cout, wout], false) :: st.mp }
         { evalSt with env := (nd.outputs[0]!, ySpec) :: evalSt.env } envOut :=
-      lowerStateRel_add_mp_act hRel hOutFreshEnv (by omega)
+      lowerStateRel_add_mp_act hRel hOutFreshEnv hNextLeNv3
         (show outVid < nv3 from hNv3Eq ▸ Nat.lt_succ_self outVid) hYSh hOutDims
-        (by rw [hLiftY]; exact Env.set_eq envMid3 outVid _) hPresAll
-        (fun v hv => by have hvN : nv3 ≤ (v : Nat) := hv; rw [hHiAll v hv]; exact hRel.freshCore v (by omega))
+        (by rw [hLiftY]; exact hOutEnv) hPresAll
+        (fun v hv => by rw [hHiAll v hv]; exact hRel.freshCore v (Nat.le_trans hNextLeNv3 hv))
     refine ⟨_, envOut, hEvExt, hEvNds, hRel', fun hNN => ⟨?_, ?_⟩⟩
     · rw [evalNodes_onnx_eq_core_of_no_lut envCore _ hNoLutAll]; exact hEvNds
     · exact allNonNaNExt_add_mp_act hRel hOutFreshEnv hNN hYNN

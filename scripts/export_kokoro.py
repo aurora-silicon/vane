@@ -38,10 +38,8 @@ Static bucket geometry:
     divisible by `48` so `T_dur = T_aln // 2`, `T_u0 = 10 * T_aln`, and
     `T_u1 = 60 * T_aln` are multiples of `32 * 3 * 5 = 480`)
   - Stage 1 operates on `T_har = 60 * T_aln + 1` frames after `reflection_pad(1, 0)`;
-    each Stage 1 dilated 1D `Conv` (`d in {3, 5}`) is wrapped in an algebraically
-    identical right-zero-pad to a `32 * d` multiple and `Slice(:T_har)` so every
-    dilated convolution hits Vane's O(1) blocked-32 fast path while computing the
-    exact same output at all `0 .. T_har - 1` frames.
+    Stage 1 dilated 1D `Conv` ops (`d in {3, 5}`) are emitted directly on `T_har`
+    since Vane's C-as-W dilated 1D lowering handles `win % d != 0` natively.
 
 Example:
   python3 scripts/export_kokoro.py \\
@@ -244,7 +242,6 @@ def _add_adain_resblock_specs(
     channels: int,
     width: int,
     *,
-    dilpad_width: Optional[int],
     split_step0: bool,
 ) -> None:
     """Register clean sub-layer chain specs for one Kokoro `AdaINResBlock1`."""
@@ -258,45 +255,38 @@ def _add_adain_resblock_specs(
             "inputs": [(in_tensor, sh), s_in],
             "outputs": [(f"{p}/convs1.0/Conv_output_0", sh)],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         }
         out[f"{short_prefix}_p0b"] = {
             "inputs": [(f"{p}/convs1.0/Conv_output_0", sh), (in_tensor, sh), s_in],
             "outputs": [(f"{p}/Add_2_output_0", sh), (f"{p}/Add_3_output_0", sh)],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         }
     else:
         out[f"{short_prefix}_p0"] = {
             "inputs": [(in_tensor, sh), s_in],
             "outputs": [(f"{p}/Add_2_output_0", sh), (f"{p}/Add_3_output_0", sh)],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         }
 
     out[f"{short_prefix}_d3"] = {
         "inputs": [(f"{p}/Add_3_output_0", sh)],
         "outputs": [(f"{p}/convs1.1/Conv_output_0", sh)],
         "fold_albert_sqrt": False,
-        "dilpad_width": dilpad_width,
     }
     out[f"{short_prefix}_p1"] = {
         "inputs": [(f"{p}/convs1.1/Conv_output_0", sh), (f"{p}/Add_2_output_0", sh), s_in],
         "outputs": [(f"{p}/Add_5_output_0", sh), (f"{p}/Add_6_output_0", sh)],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
     out[f"{short_prefix}_d5"] = {
         "inputs": [(f"{p}/Add_6_output_0", sh)],
         "outputs": [(f"{p}/convs1.2/Conv_output_0", sh)],
         "fold_albert_sqrt": False,
-        "dilpad_width": dilpad_width,
     }
     out[f"{short_prefix}_p2"] = {
         "inputs": [(f"{p}/convs1.2/Conv_output_0", sh), (f"{p}/Add_5_output_0", sh), s_in],
         "outputs": [(f"{p}/Add_8_output_0", sh)],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
 
 
@@ -324,7 +314,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/encoder/bert_encoder/Add_output_0", [1, t_tok, 512]),
             ],
             "fold_albert_sqrt": True,
-            "dilpad_width": None,
         },
         "text_encoder_cnn": {
             "inputs": [
@@ -334,7 +323,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/encoder/text_encoder/cnn.2/cnn.0.2/LeakyRelu_output_0", [1, 512, t_tok]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         "f0_blk0": {
             "inputs": [
@@ -345,7 +333,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/encoder/F0.0/Div_2_output_0", [1, 512, t_dur]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         "f0_tail": {
             "inputs": [
@@ -356,7 +343,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/encoder/Reshape_output_0", [1, t_aln]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         "n_blk0": {
             "inputs": [
@@ -367,7 +353,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/encoder/N.0/Div_2_output_0", [1, 512, t_dur]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         "n_tail": {
             "inputs": [
@@ -378,7 +363,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/encoder/Reshape_1_output_0", [1, t_aln]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         "decoder_core": {
             "inputs": [
@@ -391,7 +375,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/decoder/decoder/decode.3/Div_4_output_0", [1, 512, t_aln]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         # ---- Stage 0 ISTFTNet vocoder (T_u0 = 10 * T_aln) ----
         "gen_up0_ups": {
@@ -402,7 +385,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/decoder/decoder/generator/ups.0/ConvTranspose_output_0", [1, 256, t_u0]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
         "gen_up0_nconv": {
             "inputs": [
@@ -412,7 +394,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
                 ("/decoder/decoder/generator/noise_convs.0/Conv_output_0", [1, 256, t_u0]),
             ],
             "fold_albert_sqrt": False,
-            "dilpad_width": None,
         },
     }
 
@@ -423,7 +404,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
         "/decoder/decoder/generator/noise_convs.0/Conv_output_0",
         256,
         t_u0,
-        dilpad_width=None,
         split_step0=False,
     )
     specs["gen_up0_add"] = {
@@ -435,7 +415,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             ("/decoder/decoder/generator/Add_2_output_0", [1, 256, t_u0]),
         ],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
     for rb_i in (0, 1, 2):
         _add_adain_resblock_specs(
@@ -445,7 +424,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             "/decoder/decoder/generator/Add_2_output_0",
             256,
             t_u0,
-            dilpad_width=None,
             split_step0=False,
         )
     specs["gen_up0_avg"] = {
@@ -458,7 +436,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             ("/decoder/decoder/generator/Div_2_output_0", [1, 256, t_u0]),
         ],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
 
     # ---- Stage 1 ISTFTNet vocoder (T_har = 60 * T_aln + 1) ----
@@ -470,7 +447,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             ("/decoder/decoder/generator/reflection_pad/Pad_output_0", [1, 128, t_har]),
         ],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
     specs["gen_up1_nconv"] = {
         "inputs": [
@@ -480,7 +456,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             ("/decoder/decoder/generator/noise_convs.1/Conv_output_0", [1, 128, t_har]),
         ],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
     _add_adain_resblock_specs(
         specs,
@@ -489,7 +464,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
         "/decoder/decoder/generator/noise_convs.1/Conv_output_0",
         128,
         t_har,
-        dilpad_width=t_har,
         split_step0=split_k11_s1,
     )
     specs["gen_up1_add"] = {
@@ -501,7 +475,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             ("/decoder/decoder/generator/Add_5_output_0", [1, 128, t_har]),
         ],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
     for rb_i in (3, 4, 5):
         _add_adain_resblock_specs(
@@ -511,7 +484,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             "/decoder/decoder/generator/Add_5_output_0",
             128,
             t_har,
-            dilpad_width=t_har,
             split_step0=(split_k11_s1 and rb_i == 5),
         )
     specs["gen_post"] = {
@@ -524,7 +496,6 @@ def chain_specs(t_tok: int, t_aln: int) -> Dict[str, dict]:
             ("/decoder/decoder/generator/conv_post/Conv_output_0", [1, 22, t_har]),
         ],
         "fold_albert_sqrt": False,
-        "dilpad_width": None,
     }
     return specs
 
@@ -653,9 +624,7 @@ def extract_chain_fp16(
                     nt.CopyFrom(numpy_helper.from_array(arr16, name=nt.name))
                 new_inits.append(nt)
 
-    dilpad_width: Optional[int] = spec.get("dilpad_width")
     new_nodes: List[onnx.NodeProto] = []
-    pad_idx = 0
 
     for n in ordered_nodes:
         nn = onnx.NodeProto()
@@ -671,63 +640,6 @@ def extract_chain_fp16(
             for a in nn.attribute:
                 if a.name == "to" and a.i == TensorProto.FLOAT:
                     a.i = TensorProto.FLOAT16
-
-        # Algebraic identity for Stage 1 dilated Conv1D at width W = 60*T_aln + 1:
-        # right-zero-pad to a multiple of 32*d so dilated Conv1D hits Vane's O(1)
-        # blocked-32 fast path, then Slice back to [0, W) (bit-exact at every sample).
-        if dilpad_width is not None and nn.op_type == "Conv":
-            dils = None
-            for a in nn.attribute:
-                if a.name == "dilations":
-                    dils = list(a.ints)
-            if dils and len(dils) == 1 and dils[0] > 1:
-                d = int(dils[0])
-                align = 32 * d
-                r = (align - (dilpad_width % align)) % align
-                if r > 0:
-                    pad_idx += 1
-                    p = f"__dilpad_{pad_idx}"
-                    orig_in, orig_out = nn.input[0], nn.output[0]
-                    ax2 = f"{p}_ax2"
-                    pads_h = f"{p}_pads"
-                    sl_st = f"{p}_st"
-                    sl_en = f"{p}_en"
-                    sl_ax = f"{p}_ax"
-                    new_inits.append(numpy_helper.from_array(np.array([2], dtype=np.int64), name=ax2))
-                    new_inits.append(
-                        numpy_helper.from_array(np.array([0, 0, 0, 0, 0, 0, r, 0], dtype=np.int64), name=pads_h)
-                    )
-                    new_inits.append(numpy_helper.from_array(np.array([0], dtype=np.int64), name=sl_st))
-                    new_inits.append(
-                        numpy_helper.from_array(np.array([dilpad_width], dtype=np.int64), name=sl_en)
-                    )
-                    new_inits.append(numpy_helper.from_array(np.array([2], dtype=np.int64), name=sl_ax))
-                    v_u, v_t1, v_p, v_t2, v_sq, v_conv = (
-                        f"{p}_u",
-                        f"{p}_t1",
-                        f"{p}_p",
-                        f"{p}_t2",
-                        f"{p}_sq",
-                        f"{p}_conv",
-                    )
-                    new_nodes.append(helper.make_node("Unsqueeze", [orig_in, ax2], [v_u], name=f"{p}_unsq"))
-                    new_nodes.append(
-                        helper.make_node("Transpose", [v_u], [v_t1], name=f"{p}_tr1", perm=[0, 1, 3, 2])
-                    )
-                    new_nodes.append(
-                        helper.make_node("Pad", [v_t1, pads_h], [v_p], name=f"{p}_pad", mode="constant")
-                    )
-                    new_nodes.append(
-                        helper.make_node("Transpose", [v_p], [v_t2], name=f"{p}_tr2", perm=[0, 1, 3, 2])
-                    )
-                    new_nodes.append(helper.make_node("Squeeze", [v_t2, ax2], [v_sq], name=f"{p}_sqz"))
-                    nn.input[0] = v_sq
-                    nn.output[0] = v_conv
-                    new_nodes.append(nn)
-                    new_nodes.append(
-                        helper.make_node("Slice", [v_conv, sl_st, sl_en, sl_ax], [orig_out], name=f"{p}_sl")
-                    )
-                    continue
 
         new_nodes.append(nn)
 
