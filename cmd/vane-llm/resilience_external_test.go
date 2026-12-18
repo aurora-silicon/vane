@@ -140,26 +140,35 @@ func writeDedicatedXMultiLayerChunkChain(
 	return chainPath
 }
 
+type fenceEvent struct {
+	op string // "wait" or "close"
+	fd int32
+}
+
 // extTrackingMockTransport wraps *ane.ExternalMockTransport to dispatch compute by
 // HWX bytes, inject capacity/IO faults, and track every FD, mmap, external surface,
 // and sync_file fence for strict zero-leak verification.
 type extTrackingMockTransport struct {
 	*ane.ExternalMockTransport
-	hwxCompute        func(hwx []byte, inputs [][]byte) []byte
-	loadHook          func(fd int, hwx []byte, external bool) error
-	surfaceCreateHook func(fd int, size uint64) error
-	execSyncHook      func(fd int, hwx []byte, inFence int32, outFence bool) error
-	maxLoadedPrograms int
-	loadCapacityErr   error // defaults to syscall.ENOSPC when nil
-	openFDs           map[int]bool
-	loadedFDs         map[int]bool
-	fdToHWX           map[int][]byte
-	openCount         int
-	closeCount        int
-	mmapCount         int
-	munmapCount       int
-	activeMmaps       map[uintptr]int
-	closedBeforeUnmap int
+	hwxCompute         func(hwx []byte, inputs [][]byte) []byte
+	loadHook           func(fd int, hwx []byte, external bool) error
+	surfaceCreateHook  func(fd int, size uint64) error
+	execSyncHook       func(fd int, hwx []byte, inFence int32, outFence bool) error
+	execSyncReturnHook func(fd int, hwx []byte, inFence int32, outFence bool) (handled bool, outFD int32, err error)
+	waitFenceHook      func(fenceFD int32) error
+	maxLoadedPrograms  int
+	loadCapacityErr    error // defaults to syscall.ENOSPC when nil
+	openFDs            map[int]bool
+	openFenceFDs       map[int]bool
+	fenceEvents        []fenceEvent
+	loadedFDs          map[int]bool
+	fdToHWX            map[int][]byte
+	openCount          int
+	closeCount         int
+	mmapCount          int
+	munmapCount        int
+	activeMmaps        map[uintptr]int
+	closedBeforeUnmap  int
 }
 
 func newExtTrackingMockTransport(capFlags uint64) *extTrackingMockTransport {
@@ -172,6 +181,7 @@ func newExtTrackingMockTransport(capFlags uint64) *extTrackingMockTransport {
 	return &extTrackingMockTransport{
 		ExternalMockTransport: ane.NewExternalMockTransport(base, capFlags),
 		openFDs:               map[int]bool{},
+		openFenceFDs:          map[int]bool{},
 		loadedFDs:             map[int]bool{},
 		fdToHWX:               map[int][]byte{},
 		activeMmaps:           map[uintptr]int{},
@@ -192,6 +202,10 @@ func (m *extTrackingMockTransport) Close(fd int) error {
 		if mappedFD == fd {
 			m.closedBeforeUnmap++
 		}
+	}
+	if m.openFenceFDs[fd] {
+		m.fenceEvents = append(m.fenceEvents, fenceEvent{op: "close", fd: int32(fd)})
+		delete(m.openFenceFDs, fd)
 	}
 	m.closeCount++
 	delete(m.openFDs, fd)
@@ -290,6 +304,19 @@ func (m *extTrackingMockTransport) H16Exec(fd int, bufs [][]byte, surfaceCount i
 
 func (m *extTrackingMockTransport) H16ExecSync(fd int, surfaceCount int, inFenceFD int32, outFence bool) (int32, error) {
 	hwx := m.fdToHWX[fd]
+	if m.execSyncReturnHook != nil {
+		if handled, outFD, err := m.execSyncReturnHook(fd, hwx, inFenceFD, outFence); handled {
+			if err == nil && outFD >= 0 {
+				m.openCount++
+				m.openFDs[int(outFD)] = true
+				if m.openFenceFDs == nil {
+					m.openFenceFDs = map[int]bool{}
+				}
+				m.openFenceFDs[int(outFD)] = true
+			}
+			return outFD, err
+		}
+	}
 	if m.execSyncHook != nil {
 		if err := m.execSyncHook(fd, hwx, inFenceFD, outFence); err != nil {
 			return -1, err
@@ -302,8 +329,30 @@ func (m *extTrackingMockTransport) H16ExecSync(fd int, surfaceCount int, inFence
 	if err == nil && outFD >= 0 {
 		m.openCount++
 		m.openFDs[int(outFD)] = true
+		if m.openFenceFDs == nil {
+			m.openFenceFDs = map[int]bool{}
+		}
+		m.openFenceFDs[int(outFD)] = true
 	}
 	return outFD, err
+}
+
+func (m *extTrackingMockTransport) WaitFence(fenceFD int32) error {
+	m.fenceEvents = append(m.fenceEvents, fenceEvent{op: "wait", fd: fenceFD})
+	if m.waitFenceHook != nil {
+		return m.waitFenceHook(fenceFD)
+	}
+	return m.ExternalMockTransport.WaitFence(fenceFD)
+}
+
+func (m *extTrackingMockTransport) fenceEventsFor(fd int32) []fenceEvent {
+	var out []fenceEvent
+	for _, ev := range m.fenceEvents {
+		if ev.fd == fd {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func (m *extTrackingMockTransport) assertZeroLeaks(t *testing.T) {
@@ -3252,4 +3301,552 @@ func TestIncrementalKVValidationReloadAfterStandardDecodeFallback(t *testing.T) 
 
 	runCase(t, "k_new_nan_across_fallback_reload", false, 0x7e00, "FP16 NaN")
 	runCase(t, "v_new_negzero_across_fallback_reload", true, fp16.NegZero, "-0.0")
+}
+
+// TestLoadErrTagExtTransportWaitFenceForwarding verifies that loadErrTagExtTransport.WaitFence
+// forwards fenceFD to the underlying ExternalSurfaceTransport and returns errors raw/unwrapped
+// (never wrapped as loadCapacityError, even for ENOSPC/ENOMEM).
+func TestLoadErrTagExtTransportWaitFenceForwarding(t *testing.T) {
+	extTr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+	wrapped := wrapTransportForLoadErrors(extTr)
+	extIface, ok := wrapped.(ane.ExternalSurfaceTransport)
+	if !ok {
+		t.Fatalf("wrapTransportForLoadErrors dropped ane.ExternalSurfaceTransport")
+	}
+
+	var gotFD int32
+	extTr.waitFenceHook = func(fenceFD int32) error {
+		gotFD = fenceFD
+		return nil
+	}
+	if err := extIface.WaitFence(77); err != nil {
+		t.Fatalf("WaitFence(77) nil hook: unexpected error %v", err)
+	}
+	if gotFD != 77 {
+		t.Fatalf("WaitFence forwarded fd=%d, want 77", gotFD)
+	}
+
+	for _, wantErr := range []error{syscall.EBADF, syscall.EIO, syscall.ENOMEM, syscall.ENOSPC, syscall.ETIMEDOUT} {
+		extTr.waitFenceHook = func(fenceFD int32) error {
+			gotFD = fenceFD
+			return wantErr
+		}
+		err := extIface.WaitFence(88)
+		if gotFD != 88 {
+			t.Fatalf("WaitFence(%v) forwarded fd=%d, want 88", wantErr, gotFD)
+		}
+		if err != wantErr {
+			t.Fatalf("WaitFence(%v) returned %v, want exact unwrapped error %v", wantErr, err, wantErr)
+		}
+		if isLoadCapacityErr(err) {
+			t.Fatalf("WaitFence(%v) was wrongly tagged as loadCapacityError", wantErr)
+		}
+	}
+}
+
+// TestExecDecodeLayersSyncDrainsFenceOnError verifies that execDecodeLayersSync waits on
+// any live prior fence via WaitFence strictly before Close on every error path (mid-chain
+// ExecSync failure, missing out_fence_fd, and FP16 validation failure), joins WaitFence
+// errors via errors.Join, closes stray fences on blocking stages, and leaks zero FDs.
+func TestExecDecodeLayersSyncDrainsFenceOnError(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 3
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D] = fp16.FromFloat32(float32(id))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	// Give dec0 (1 layer) and dec1 (2 layers) distinct HWX binaries so hooks can match each chunk unambiguously.
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), 1, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec1"), 2, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, SurfSpan(vocabSize, 1, 1))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 1,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+		"tokenizer_path": "tokenizer.json",
+		"decode_chunks": []any{
+			map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+			map[string]any{"chain": "dec1/chain.json", "layer_start": 1, "layer_count": 2},
+		},
+		"lm_head_chunks": []any{
+			map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": vocabSize},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hwxDec0, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+	hwxDec1, _ := os.ReadFile(filepath.Join(modelDir, "dec1", "stage0.hwx"))
+	if bytes.Equal(hwxDec0, hwxDec1) {
+		t.Fatalf("expected distinct HWX binaries for dec0 and dec1")
+	}
+	dec0OutTotal := AlignUp(xBytes, 64) + 2*AlignUp(kvNewBytes, 64)
+	dec1OutTotal := AlignUp(xBytes, 64) + 4*AlignUp(kvNewBytes, 64)
+
+	openEngine := func(t *testing.T) (*Engine, *extTrackingMockTransport) {
+		t.Helper()
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec0):
+				return make([]byte, dec0OutTotal)
+			case bytes.Equal(hwx, hwxDec1):
+				return make([]byte, dec1OutTotal)
+			default:
+				return make([]byte, SurfSpan(vocabSize, 1, 1))
+			}
+		}
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if !eng.extDecodeActive || !eng.decodeChunks[1].extXChainedIn {
+			t.Fatalf("expected external decode chaining between dec0 and dec1")
+		}
+		return eng, tr
+	}
+
+	assertDrainedBeforeClose := func(t *testing.T, tr *extTrackingMockTransport, fd int32) {
+		t.Helper()
+		got := tr.fenceEventsFor(fd)
+		want := []fenceEvent{{op: "wait", fd: fd}, {op: "close", fd: fd}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("fence %d events = %+v, want %+v", fd, got, want)
+		}
+	}
+
+	t.Run("mid_chain_exec_sync_error_and_wait_error_joined", func(t *testing.T) {
+		for _, injectWaitErr := range []bool{false, true} {
+			eng, tr := openEngine(t)
+			var dec0Fence int32 = -1
+			tr.execSyncHook = func(_ int, hwx []byte, inFence int32, _ bool) error {
+				if bytes.Equal(hwx, hwxDec1) {
+					dec0Fence = inFence
+					return syscall.EIO
+				}
+				return nil
+			}
+			if injectWaitErr {
+				tr.waitFenceHook = func(fenceFD int32) error {
+					if fenceFD != dec0Fence {
+						t.Errorf("WaitFence got fd=%d, want %d", fenceFD, dec0Fence)
+					}
+					return syscall.ETIMEDOUT
+				}
+			}
+
+			outFence, err := eng.execDecodeLayersSync(1, false)
+			if outFence != -1 {
+				t.Fatalf("expected outFence=-1 on error, got %d", outFence)
+			}
+			if !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO, got %v", err)
+			}
+			if injectWaitErr && !errors.Is(err, syscall.ETIMEDOUT) {
+				t.Fatalf("expected joined WaitFence ETIMEDOUT error, got %v", err)
+			}
+			if dec0Fence < 0 {
+				t.Fatalf("expected live fence from dec0 on dec1 call")
+			}
+			assertDrainedBeforeClose(t, tr, dec0Fence)
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+	})
+
+	t.Run("missing_out_fence_drains_prior_fence", func(t *testing.T) {
+		for _, injectWaitErr := range []bool{false, true} {
+			eng, tr := openEngine(t)
+			var dec0Fence int32 = -1
+			tr.execSyncReturnHook = func(_ int, hwx []byte, inFence int32, outFence bool) (bool, int32, error) {
+				if bytes.Equal(hwx, hwxDec1) {
+					if !outFence {
+						t.Errorf("expected wantOutFence=true on dec1 when chainToNext=true")
+					}
+					dec0Fence = inFence
+					return true, -1, nil
+				}
+				return false, -1, nil
+			}
+			if injectWaitErr {
+				tr.waitFenceHook = func(int32) error { return syscall.ETIMEDOUT }
+			}
+
+			outFence, err := eng.execDecodeLayersSync(1, true)
+			if outFence != -1 {
+				t.Fatalf("expected outFence=-1 on missing out_fence_fd, got %d", outFence)
+			}
+			if err == nil || !strings.Contains(err.Error(), "invalid out_fence_fd") {
+				t.Fatalf("expected invalid out_fence_fd error, got %v", err)
+			}
+			if injectWaitErr && !errors.Is(err, syscall.ETIMEDOUT) {
+				t.Fatalf("expected joined WaitFence ETIMEDOUT error, got %v", err)
+			}
+			if dec0Fence < 0 {
+				t.Fatalf("expected live dec0 fence")
+			}
+			assertDrainedBeforeClose(t, tr, dec0Fence)
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+	})
+
+	t.Run("validation_error_with_live_fence_drains_prior_fence", func(t *testing.T) {
+		eng, tr := openEngine(t)
+		var dec0Fence int32 = -1
+		tr.execSyncReturnHook = func(fd int, hwx []byte, inFence int32, outFence bool) (bool, int32, error) {
+			if bytes.Equal(hwx, hwxDec0) {
+				tr.MockTransport.ComputeFn = func(inputs [][]byte, _ int) []byte {
+					return tr.hwxCompute(hwx, inputs)
+				}
+				outFD, err := tr.ExternalMockTransport.H16ExecSync(fd, 4, inFence, outFence)
+				dec0Fence = outFD
+				return true, outFD, err
+			}
+			return false, -1, nil
+		}
+		tr.waitFenceHook = func(int32) error { return syscall.ETIMEDOUT }
+
+		// Trigger validateDecodeChunkFP16Inputs error on dec1 while dec0's fence is live.
+		poisonErr := errors.New("poisoned kv on dec1")
+		eng.decodeChunks[1].reqNonNaN = true
+		eng.kvInvalidErr[1] = poisonErr
+
+		outFence, err := eng.execDecodeLayersSync(1, false)
+		if outFence != -1 {
+			t.Fatalf("expected outFence=-1 on validation error, got %d", outFence)
+		}
+		if !errors.Is(err, poisonErr) || !errors.Is(err, syscall.ETIMEDOUT) {
+			t.Fatalf("expected joined poisonErr + ETIMEDOUT, got %v", err)
+		}
+		if dec0Fence < 0 {
+			t.Fatalf("expected dec0 to emit a live fence")
+		}
+		assertDrainedBeforeClose(t, tr, dec0Fence)
+		if tr.OpenFencesCount() != 0 {
+			t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	t.Run("blocking_stage_closes_stray_out_fence", func(t *testing.T) {
+		eng, tr := openEngine(t)
+		var strayFence int32 = -1
+		tr.execSyncReturnHook = func(fd int, hwx []byte, inFence int32, outFence bool) (bool, int32, error) {
+			if bytes.Equal(hwx, hwxDec1) && !outFence {
+				tr.MockTransport.ComputeFn = func(inputs [][]byte, _ int) []byte {
+					return tr.hwxCompute(hwx, inputs)
+				}
+				// Simulate buggy kernel returning a stray out_fence_fd on a blocking call.
+				outFD, err := tr.ExternalMockTransport.H16ExecSync(fd, 4, inFence, true)
+				strayFence = outFD
+				return true, outFD, err
+			}
+			return false, -1, nil
+		}
+
+		outFence, err := eng.execDecodeLayersSync(1, false)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if outFence != -1 {
+			t.Fatalf("expected outFence=-1 on blocking decode, got %d", outFence)
+		}
+		if strayFence < 0 {
+			t.Fatalf("expected mock to return a stray fence")
+		}
+		if got := tr.fenceEventsFor(strayFence); !reflect.DeepEqual(got, []fenceEvent{{op: "close", fd: strayFence}}) {
+			t.Fatalf("stray fence %d events = %+v, want close only", strayFence, got)
+		}
+		if tr.OpenFencesCount() != 0 {
+			t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+}
+
+// TestExecLogitsWithFenceDrainsIncomingFenceOnError verifies that execLogitsWithFence
+// drains any incoming sync_file fence (or intermediate final_norm/lm_head fence) via
+// WaitFence strictly before Close on ExecSync error, missing out_fence_fd, validation
+// error, and non-external fallback paths, with zero leaked FDs.
+func TestExecLogitsWithFenceDrainsIncomingFenceOnError(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 1
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	modelDir := t.TempDir()
+	buildByteLevelTokenizerFile(t, filepath.Join(modelDir, "tokenizer.json"))
+	embedVals := make([]uint16, vocabSize*D)
+	for id := 0; id < vocabSize; id++ {
+		embedVals[id*D] = fp16.FromFloat32(float32(id))
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+
+	writeDedicatedXMultiLayerChunkChain(t, filepath.Join(modelDir, "dec0"), 1, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "final_norm"), xBytes, xBytes)
+	writeUnaryChain(t, filepath.Join(modelDir, "lm0"), xBytes, SurfSpan(120, 1, 1))
+	writeUnaryChain(t, filepath.Join(modelDir, "lm1"), xBytes, SurfSpan(140, 1, 1))
+
+	rawModel, _ := json.Marshal(map[string]any{
+		"version": 1, "arch": "qwen3", "hidden_size": D, "num_layers": numLayers, "num_heads": 1,
+		"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+		"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+		"tokenizer_path":   "tokenizer.json",
+		"final_norm_chain": "final_norm/chain.json",
+		"decode_chunks": []any{
+			map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": 1},
+		},
+		"lm_head_chunks": []any{
+			map[string]any{"chain": "lm0/chain.json", "vocab_start": 0, "vocab_count": 120},
+			map[string]any{"chain": "lm1/chain.json", "vocab_start": 120, "vocab_count": 140},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(modelDir, "model.json"), rawModel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hwxDec, _ := os.ReadFile(filepath.Join(modelDir, "dec0", "stage0.hwx"))
+	hwxFN, _ := os.ReadFile(filepath.Join(modelDir, "final_norm", "stage0.hwx"))
+	hwxLM0, _ := os.ReadFile(filepath.Join(modelDir, "lm0", "stage0.hwx"))
+	hwxLM1, _ := os.ReadFile(filepath.Join(modelDir, "lm1", "stage0.hwx"))
+	if bytes.Equal(hwxLM0, hwxLM1) {
+		t.Fatalf("expected distinct HWX binaries for lm0 and lm1")
+	}
+	decOutTotal := AlignUp(xBytes, 64) + 2*AlignUp(kvNewBytes, 64)
+
+	openEngine := func(t *testing.T) (*Engine, *extTrackingMockTransport) {
+		t.Helper()
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = func(hwx []byte, _ [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec):
+				return make([]byte, decOutTotal)
+			case bytes.Equal(hwx, hwxFN):
+				return make([]byte, xBytes)
+			case bytes.Equal(hwx, hwxLM0):
+				return make([]byte, SurfSpan(120, 1, 1))
+			default:
+				return make([]byte, SurfSpan(140, 1, 1))
+			}
+		}
+		eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if !eng.extDecodeActive || !eng.extFinalNormInExt || !eng.extLMHeadActive {
+			t.Fatalf("expected full external chain dec0 -> final_norm -> lm0 -> lm1")
+		}
+		return eng, tr
+	}
+
+	assertDrainedBeforeClose := func(t *testing.T, tr *extTrackingMockTransport, fd int32) {
+		t.Helper()
+		got := tr.fenceEventsFor(fd)
+		want := []fenceEvent{{op: "wait", fd: fd}, {op: "close", fd: fd}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("fence %d events = %+v, want %+v", fd, got, want)
+		}
+	}
+
+	t.Run("final_norm_exec_sync_error_drains_incoming_decode_fence", func(t *testing.T) {
+		for _, injectWaitErr := range []bool{false, true} {
+			eng, tr := openEngine(t)
+			var inFenceSeen int32 = -1
+			tr.execSyncHook = func(_ int, hwx []byte, inFence int32, _ bool) error {
+				if bytes.Equal(hwx, hwxFN) {
+					inFenceSeen = inFence
+					return syscall.EIO
+				}
+				return nil
+			}
+			if injectWaitErr {
+				tr.waitFenceHook = func(int32) error { return syscall.ETIMEDOUT }
+			}
+
+			_, err := eng.decodeTokenToLogits(1)
+			if !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO from final_norm, got %v", err)
+			}
+			if injectWaitErr && !errors.Is(err, syscall.ETIMEDOUT) {
+				t.Fatalf("expected joined WaitFence ETIMEDOUT, got %v", err)
+			}
+			if eng.pos != 0 {
+				t.Fatalf("expected pos=0 on error, got %d", eng.pos)
+			}
+			if inFenceSeen < 0 {
+				t.Fatalf("expected live incoming decode fence on final_norm")
+			}
+			assertDrainedBeforeClose(t, tr, inFenceSeen)
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+	})
+
+	t.Run("lm_head_mid_chain_error_and_missing_out_fence_drain_prior_fence", func(t *testing.T) {
+		// Case 1: lm1 ExecSync fails while holding lm0's out-fence.
+		{
+			eng, tr := openEngine(t)
+			var lm0Fence int32 = -1
+			tr.execSyncHook = func(_ int, hwx []byte, inFence int32, _ bool) error {
+				if bytes.Equal(hwx, hwxLM1) {
+					lm0Fence = inFence
+					return syscall.EIO
+				}
+				return nil
+			}
+			if _, err := eng.decodeTokenToLogits(1); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("expected EIO from lm1, got %v", err)
+			}
+			if lm0Fence < 0 {
+				t.Fatalf("expected live fence from lm0 on lm1")
+			}
+			assertDrainedBeforeClose(t, tr, lm0Fence)
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+
+		// Case 2: lm0 returns missing out_fence_fd (-1) while holding final_norm's out-fence.
+		{
+			eng, tr := openEngine(t)
+			var fnFence int32 = -1
+			tr.execSyncReturnHook = func(_ int, hwx []byte, inFence int32, outFence bool) (bool, int32, error) {
+				if bytes.Equal(hwx, hwxLM0) {
+					if !outFence {
+						t.Errorf("expected wantOutFence=true on lm0")
+					}
+					fnFence = inFence
+					return true, -1, nil
+				}
+				return false, -1, nil
+			}
+			if _, err := eng.decodeTokenToLogits(1); err == nil || !strings.Contains(err.Error(), "invalid out_fence_fd") {
+				t.Fatalf("expected invalid out_fence_fd on lm0, got %v", err)
+			}
+			if fnFence < 0 {
+				t.Fatalf("expected live fence from final_norm on lm0")
+			}
+			assertDrainedBeforeClose(t, tr, fnFence)
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+			}
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		}
+	})
+
+	t.Run("final_norm_validation_error_drains_incoming_fence", func(t *testing.T) {
+		eng, tr := openEngine(t)
+		inFence, err := eng.execDecodeLayersSync(1, true)
+		if err != nil || inFence < 0 {
+			t.Fatalf("execDecodeLayersSync: fence=%d err=%v", inFence, err)
+		}
+
+		// Poison finalNormInSlice and require non-NaN validation while inFence is live.
+		eng.finalNormReqNonNaN = true
+		binary.LittleEndian.PutUint16(eng.finalNormInSlice[0:], 0x7e00)
+		tr.waitFenceHook = func(int32) error { return syscall.ETIMEDOUT }
+
+		synced := false
+		_, err = eng.execLogitsWithFence(inFence, eng.decodeChunks[0].xOutSlice, true, func() { synced = true })
+		if err == nil || !strings.Contains(err.Error(), "FP16 NaN") || !errors.Is(err, syscall.ETIMEDOUT) {
+			t.Fatalf("expected joined FP16 NaN + ETIMEDOUT, got %v", err)
+		}
+		if synced {
+			t.Fatalf("expected onDecodeSynced NOT to run on validation error")
+		}
+		assertDrainedBeforeClose(t, tr, inFence)
+		if tr.OpenFencesCount() != 0 {
+			t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	t.Run("non_external_final_norm_drains_incoming_fence_before_notify", func(t *testing.T) {
+		eng, tr := openEngine(t)
+		inFence, err := eng.execDecodeLayersSync(1, true)
+		if err != nil || inFence < 0 {
+			t.Fatalf("execDecodeLayersSync: fence=%d err=%v", inFence, err)
+		}
+
+		// Unload the externally-bound final_norm so ensureFinalNormLoaded prepares a standard
+		// (non-external) PreparedChain for the !e.extFinalNorm StepInto path.
+		if err := eng.finalNormChain.Close(); err != nil {
+			t.Fatalf("close finalNormChain: %v", err)
+		}
+		eng.finalNormChain = nil
+		eng.extFinalNorm = false
+		synced := false
+		var eventsAtNotify []fenceEvent
+		_, err = eng.execLogitsWithFence(inFence, eng.decodeChunks[0].xOutSlice, false, func() {
+			synced = true
+			eventsAtNotify = append([]fenceEvent(nil), tr.fenceEventsFor(inFence)...)
+		})
+		if err != nil {
+			t.Fatalf("execLogitsWithFence: %v", err)
+		}
+		if !synced {
+			t.Fatalf("expected onDecodeSynced to be called")
+		}
+		want := []fenceEvent{{op: "wait", fd: inFence}, {op: "close", fd: inFence}}
+		if !reflect.DeepEqual(eventsAtNotify, want) {
+			t.Fatalf("events at notifySynced = %+v, want %+v", eventsAtNotify, want)
+		}
+		assertDrainedBeforeClose(t, tr, inFence)
+		if tr.OpenFencesCount() != 0 {
+			t.Fatalf("leaked %d fence(s)", tr.OpenFencesCount())
+		}
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
 }

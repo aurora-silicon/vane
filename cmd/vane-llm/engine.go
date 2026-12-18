@@ -114,6 +114,7 @@ type lmHeadChunkRuntime struct {
 // lm_head streaming, and/or bounded decode-chunk streaming.
 type Engine struct {
 	tr             ane.Transport
+	extTr          ane.ExternalSurfaceTransport
 	prepOpts       ane.ChainPrepareOptions
 	manifest       *ModelManifest
 	tok            *tokenizer.Tokenizer
@@ -541,6 +542,7 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 	}
 
 	wrappedTr := wrapTransportForLoadErrors(tr)
+	extTr, _ := wrappedTr.(ane.ExternalSurfaceTransport)
 	extSup, extDev, extChip, err := probeExternalSupport(wrappedTr, manifest, opts)
 	if err != nil {
 		return nil, err
@@ -553,6 +555,7 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 
 	e := &Engine{
 		tr:                wrappedTr,
+		extTr:             extTr,
 		prepOpts:          prepOpts,
 		manifest:          manifest,
 		tok:               tok,

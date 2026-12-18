@@ -92,6 +92,10 @@ func (t loadErrTagExtTransport) H16ExecSync(fd int, surfaceCount int, inFenceFD 
 	return t.ext.H16ExecSync(fd, surfaceCount, inFenceFD, outFence)
 }
 
+func (t loadErrTagExtTransport) WaitFence(fenceFD int32) error {
+	return t.ext.WaitFence(fenceFD)
+}
+
 var (
 	_ ane.Transport                = loadErrTagTransport{}
 	_ ane.ExternalSurfaceTransport = loadErrTagExtTransport{}

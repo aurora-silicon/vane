@@ -1075,6 +1075,25 @@ func (e *Engine) closeFence(fd *int32) {
 	}
 }
 
+// drainAndCloseFence waits for an open sync_file fence to signal before closing it
+// and resetting *fence to -1, ensuring any in-flight async ANE stages have finished
+// writing surfaces before the caller reuses or unmaps them.
+func (e *Engine) drainAndCloseFence(fence *int32) error {
+	if *fence < 0 {
+		return nil
+	}
+	var waitErr error
+	extTr := e.extTr
+	if extTr == nil {
+		extTr, _ = e.tr.(ane.ExternalSurfaceTransport)
+	}
+	if extTr != nil {
+		waitErr = extTr.WaitFence(*fence)
+	}
+	e.closeFence(fence)
+	return waitErr
+}
+
 func sameBacking(a, b []byte) bool {
 	return len(a) > 0 && len(b) > 0 && &a[0] == &b[0]
 }
@@ -1322,20 +1341,50 @@ func (e *Engine) writeDecodeNewKVFromSlices(pos int) {
 	}
 }
 
+// execSyncStep submits one single-stage PreparedChain via H16_EXEC_SYNC chained onto
+// *fence. On success it closes the consumed *fence and updates *fence to the returned
+// out-fence (when wantOutFence is true) or closes any stray returned fence and resets
+// *fence to -1 (when wantOutFence is false). On any error (including a missing
+// out_fence_fd when wantOutFence is true), it closes any stray out-fence and drains
+// *fence via WaitFence before closing it so earlier async stages complete before
+// returning, joining any wait error via errors.Join.
+func (e *Engine) execSyncStep(pc *ane.PreparedChain, fence *int32, wantOutFence bool) error {
+	nextFence, err := pc.ExecSync(*fence, wantOutFence)
+	if err == nil && wantOutFence && nextFence < 0 {
+		err = fmt.Errorf("kernel returned invalid out_fence_fd %d", nextFence)
+	}
+	if err != nil {
+		e.closeFence(&nextFence)
+		if werr := e.drainAndCloseFence(fence); werr != nil {
+			err = errors.Join(err, fmt.Errorf("wait for in-flight stages: %w", werr))
+		}
+		return err
+	}
+	e.closeFence(fence)
+	if wantOutFence {
+		*fence = nextFence
+	} else {
+		e.closeFence(&nextFence)
+	}
+	return nil
+}
+
 // execDecodeLayersSync runs all decode chunks via H16_EXEC_SYNC, chaining contiguous
 // external-bound chunks with sync_file fences. If chainToNext is true and the final
 // decode chunk feeds final_norm / lm_head zero-copy, returns the live outFenceFD
 // (caller must close it); otherwise blocks until completion and returns -1.
 func (e *Engine) execDecodeLayersSync(tokenID int32, chainToNext bool) (outFence int32, err error) {
 	pos := e.pos
-	if err := e.packDecodeStepInputsDirect(tokenID, pos); err != nil {
-		return -1, err
+	if packErr := e.packDecodeStepInputsDirect(tokenID, pos); packErr != nil {
+		return -1, packErr
 	}
 
 	fence := int32(-1)
 	defer func() {
-		if err != nil {
-			e.closeFence(&fence)
+		if err != nil && fence >= 0 {
+			if werr := e.drainAndCloseFence(&fence); werr != nil {
+				err = errors.Join(err, fmt.Errorf("wait for in-flight stages: %w", werr))
+			}
 		}
 	}()
 
@@ -1344,8 +1393,8 @@ func (e *Engine) execDecodeLayersSync(tokenID int32, chainToNext bool) (outFence
 	nDec := len(e.decodeChunks)
 	for ci := 0; ci < nDec; ci++ {
 		dc := &e.decodeChunks[ci]
-		if err := e.validateDecodeChunkFP16Inputs(dc, curXCached, &ropeCheckedNonNaN, &ropeCheckedNeNorm); err != nil {
-			return -1, fmt.Errorf("decode_chunks[%d] at pos=%d: %w", ci, pos, err)
+		if valErr := e.validateDecodeChunkFP16Inputs(dc, curXCached, &ropeCheckedNonNaN, &ropeCheckedNeNorm); valErr != nil {
+			return -1, fmt.Errorf("decode_chunks[%d] at pos=%d: %w", ci, pos, valErr)
 		}
 		if ci > 0 && !dc.extXChainedIn && curXCached != nil {
 			for _, dst := range dc.xInSlices {
@@ -1360,12 +1409,9 @@ func (e *Engine) execDecodeLayersSync(tokenID int32, chainToNext bool) (outFence
 			wantOutFence = chainToNext
 		}
 
-		nextFence, execErr := dc.chain.ExecSync(fence, wantOutFence)
-		e.closeFence(&fence)
-		if execErr != nil {
+		if execErr := e.execSyncStep(dc.chain, &fence, wantOutFence); execErr != nil {
 			return -1, fmt.Errorf("decode_chunks[%d] exec_sync at pos=%d: %w", ci, pos, execErr)
 		}
-		fence = nextFence
 
 		if ci+1 < nDec && !e.decodeChunks[ci+1].extXChainedIn {
 			// Next chunk either packs x or enforces FP16 input validation; fence was waited synchronously above.
@@ -1401,15 +1447,27 @@ func (e *Engine) decodeLayersStepExternal(tokenID int32) ([]byte, error) {
 }
 
 // execLogitsWithFence executes optional final_norm and all lm_head_chunks starting
-// from an optional incoming sync_file fence (ownership transferred: always closed
-// before returning). Uses one unbroken H16_EXEC_SYNC chain across final_norm and all
-// resident lm_head chunks when extLMHeadActive && !streamLMHead.
+// from an optional incoming sync_file fence (ownership transferred: always drained
+// on error and closed before returning). Uses one unbroken H16_EXEC_SYNC chain across
+// final_norm and all resident lm_head chunks when extLMHeadActive && !streamLMHead.
 // When onDecodeSynced is non-nil, it is invoked once the incoming decode fence has
 // completed (after final_norm when streaming lm_head, or after the final resident
 // lm_head chunk) and before any streaming lm_head reload could evict decode surfaces.
-func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlreadyInPlace bool, onDecodeSynced func()) ([]float32, error) {
+func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlreadyInPlace bool, onDecodeSynced func()) (logits []float32, err error) {
 	fence := inFence
-	defer e.closeFence(&fence)
+	defer func() {
+		if fence >= 0 {
+			if werr := e.drainAndCloseFence(&fence); werr != nil {
+				waitErr := fmt.Errorf("wait for in-flight stages: %w", werr)
+				if err != nil {
+					err = errors.Join(err, waitErr)
+				} else {
+					logits = nil
+					err = waitErr
+				}
+			}
+		}
+	}()
 
 	syncedCalled := false
 	notifySynced := func() {
@@ -1435,8 +1493,8 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 					checkBuf = e.xBufB
 				}
 				e.fp16Buf1[0] = checkBuf
-				if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], e.finalNormReqNonNaN, e.finalNormReqNeNorm, "final_norm_chain input"); err != nil {
-					return nil, err
+				if valErr := ane.ValidateFP16Inputs(e.fp16Buf1[:], e.finalNormReqNonNaN, e.finalNormReqNeNorm, "final_norm_chain input"); valErr != nil {
+					return nil, valErr
 				}
 				if needCopy {
 					copy(e.finalNormInSlice, checkBuf)
@@ -1445,12 +1503,9 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 				copy(e.finalNormInSlice, xHidden)
 			}
 			wantOutFence := allLMResident && nLM > 0
-			nextFence, err := e.finalNormChain.ExecSync(fence, wantOutFence)
-			e.closeFence(&fence)
-			if err != nil {
-				return nil, fmt.Errorf("final_norm_chain exec_sync: %w", err)
+			if execErr := e.execSyncStep(e.finalNormChain, &fence, wantOutFence); execErr != nil {
+				return nil, fmt.Errorf("final_norm_chain exec_sync: %w", execErr)
 			}
-			fence = nextFence
 			e.finalNormDur += time.Since(tFN)
 			if !wantOutFence {
 				notifySynced()
@@ -1459,11 +1514,13 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 			inputAlreadyInPlace = e.extLMHeadActive
 		} else {
 			if fence >= 0 {
-				e.closeFence(&fence)
+				if werr := e.drainAndCloseFence(&fence); werr != nil {
+					return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
+				}
 			}
 			notifySynced()
-			if err := e.ensureFinalNormLoaded(&xHidden); err != nil {
-				return nil, err
+			if loadErr := e.ensureFinalNormLoaded(&xHidden); loadErr != nil {
+				return nil, loadErr
 			}
 			dst := e.xBufB
 			if len(xHidden) > 0 && &xHidden[0] == &e.xBufB[0] {
@@ -1471,8 +1528,8 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 			}
 			e.finalNormIn[0] = xHidden
 			e.finalNormOut[0] = dst
-			if _, err := e.finalNormChain.StepInto(e.finalNormIn, e.finalNormOut); err != nil {
-				return nil, fmt.Errorf("final_norm_chain step: %w", err)
+			if _, stepErr := e.finalNormChain.StepInto(e.finalNormIn, e.finalNormOut); stepErr != nil {
+				return nil, fmt.Errorf("final_norm_chain step: %w", stepErr)
 			}
 			e.finalNormDur += time.Since(tFN)
 			xHidden = dst
@@ -1502,8 +1559,8 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 
 	if allLMResident {
 		for ci := 0; ci < nLM; ci++ {
-			if err := validateLMHeadInput(&e.lmHeadChunks[ci]); err != nil {
-				return nil, err
+			if valErr := validateLMHeadInput(&e.lmHeadChunks[ci]); valErr != nil {
+				return nil, valErr
 			}
 		}
 		if !inputAlreadyInPlace && e.extLMHeadIn != nil {
@@ -1520,12 +1577,9 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		for ci := 0; ci < nLM; ci++ {
 			ch := &e.lmHeadChunks[ci]
 			wantOutFence := ci+1 < nLM
-			nextFence, err := ch.chain.ExecSync(fence, wantOutFence)
-			e.closeFence(&fence)
-			if err != nil {
-				return nil, fmt.Errorf("lm_head_chunks[%d] exec_sync: %w", ci, err)
+			if execErr := e.execSyncStep(ch.chain, &fence, wantOutFence); execErr != nil {
+				return nil, fmt.Errorf("lm_head_chunks[%d] exec_sync: %w", ci, execErr)
 			}
-			fence = nextFence
 		}
 		e.lmHeadExecDur += time.Since(tExec)
 		notifySynced()
@@ -1539,6 +1593,12 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 	// Streaming lm_head (still uses extLMHeadIn + OutputSlice(0) when extLMHeadActive!)
 	// or non-external lm_head path.
 	if e.extLMHeadActive && !inputAlreadyInPlace && e.extLMHeadIn != nil {
+		if fence >= 0 {
+			if werr := e.drainAndCloseFence(&fence); werr != nil {
+				return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
+			}
+			notifySynced()
+		}
 		inBuf := e.extLMHeadIn.Bytes()[:len(xHidden)]
 		if len(xHidden) > 0 && !sameBacking(xHidden, inBuf) {
 			copy(inBuf, xHidden)
@@ -1550,30 +1610,39 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		if reverse {
 			ci = nLM - 1 - step
 		}
+		if e.lmHeadChunks[ci].chain == nil && fence >= 0 {
+			if werr := e.drainAndCloseFence(&fence); werr != nil {
+				return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
+			}
+			notifySynced()
+		}
 		// Pass &xHidden so enterStreamDecodeFromRuntime snapshots xHidden BEFORE
 		// unloadDecodeChains unmaps any decode/final_norm surface backing it.
-		if err := e.ensureLMHeadChunkLoaded(ci, &xHidden); err != nil {
-			return nil, err
+		if loadErr := e.ensureLMHeadChunkLoaded(ci, &xHidden); loadErr != nil {
+			return nil, loadErr
 		}
 		ch := &e.lmHeadChunks[ci]
 		tExec := time.Now()
 		if ch.extBoundIn {
-			if err := validateLMHeadInput(ch); err != nil {
-				return nil, err
+			if valErr := validateLMHeadInput(ch); valErr != nil {
+				return nil, valErr
 			}
-			nextFence, err := ch.chain.ExecSync(fence, false)
-			e.closeFence(&fence)
-			if err != nil {
-				return nil, fmt.Errorf("lm_head_chunks[%d] exec_sync: %w", ci, err)
+			if execErr := e.execSyncStep(ch.chain, &fence, false); execErr != nil {
+				return nil, fmt.Errorf("lm_head_chunks[%d] exec_sync: %w", ci, execErr)
 			}
-			fence = nextFence
 			e.lmHeadExecDur += time.Since(tExec)
 			notifySynced()
 			UnpackLMHeadChunk(e.logits, ch.outSlice, ch.ref.VocabStart, ch.ref.VocabCount)
 		} else {
+			if fence >= 0 {
+				if werr := e.drainAndCloseFence(&fence); werr != nil {
+					return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
+				}
+				notifySynced()
+			}
 			ch.inputs[0] = xHidden
-			if _, err := ch.chain.StepInto(ch.inputs, ch.outs); err != nil {
-				return nil, fmt.Errorf("lm_head_chunks[%d] step: %w", ci, err)
+			if _, stepErr := ch.chain.StepInto(ch.inputs, ch.outs); stepErr != nil {
+				return nil, fmt.Errorf("lm_head_chunks[%d] step: %w", ci, stepErr)
 			}
 			e.lmHeadExecDur += time.Since(tExec)
 			notifySynced()
