@@ -43,10 +43,39 @@ if TYPE_CHECKING:
 DEFAULT_REPO_ID = "t9749/mediapipe-face-landmarker-onnx"
 DEFAULT_FILENAME = "face_landmarks_detector.onnx"
 DEFAULT_REVISION = "5c3cc92b90fe"
+EXPECTED_MODEL_SHA256 = "3cdfb2d9d9b3cfea1420e399e4a580b020083f91440ca68d3682bd0f2626a2e3"
 DMA_LINE_BYTES = 64
 # MediaPipe FaceMesh outer eye corner landmark indices for Inter-Ocular Distance (IOD) NME.
 LEFT_EYE_OUTER_IDX = 33
 RIGHT_EYE_OUTER_IDX = 263
+
+
+def verify_model_sha256(path: Path, expected_sha256: Optional[str]) -> str:
+    """Compute file SHA-256 and fail closed if `expected_sha256` does not match."""
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if expected_sha256 is not None and actual != expected_sha256.lower():
+        raise ValueError(
+            f"Downloaded model {path} SHA-256 mismatch: got {actual}, expected {expected_sha256.lower()}"
+        )
+    return actual
+
+
+def unique_sample_stems(raw_stems: Sequence[str]) -> List[str]:
+    """Return collision-free output stems, appending `_{idx}` when duplicate stems occur."""
+    counts: dict[str, int] = {}
+    for s in raw_stems:
+        counts[s] = counts.get(s, 0) + 1
+    used: set[str] = set()
+    out: List[str] = []
+    for idx, s in enumerate(raw_stems):
+        cand = s if counts[s] == 1 and s not in used else f"{s}_{idx}"
+        suffix = idx
+        while cand in used:
+            suffix += 1
+            cand = f"{s}_{suffix}"
+        used.add(cand)
+        out.append(cand)
+    return out
 
 
 def _align_up(n: int, align: int = DMA_LINE_BYTES) -> int:
@@ -232,6 +261,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--repo-id", default=DEFAULT_REPO_ID, help=f"HuggingFace repo id (default: {DEFAULT_REPO_ID})")
     ap.add_argument("--filename", default=DEFAULT_FILENAME, help=f"ONNX path inside repo (default: {DEFAULT_FILENAME})")
     ap.add_argument("--revision", default=DEFAULT_REVISION, help=f"Pinned HF git revision (default: {DEFAULT_REVISION})")
+    ap.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Expected SHA-256 of downloaded ONNX (defaults to pinned digest for default repo/revision)",
+    )
     ap.add_argument("--cache-dir", type=Path, default=None, help="Optional HuggingFace download cache directory")
     ap.add_argument(
         "--image",
@@ -255,6 +289,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_dir=str(args.cache_dir) if args.cache_dir else None,
         )
     )
+    expected_sha256 = args.expected_sha256
+    if (
+        expected_sha256 is None
+        and args.repo_id == DEFAULT_REPO_ID
+        and args.filename == DEFAULT_FILENAME
+        and args.revision == DEFAULT_REVISION
+    ):
+        expected_sha256 = EXPECTED_MODEL_SHA256
+    verify_model_sha256(src_path, expected_sha256)
     model_fp16 = convert_to_opset20_fp16(src_path)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     onnx.save(model_fp16, str(args.out))
@@ -280,11 +323,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         specs: List[Tuple[Optional[Path], Optional[Tuple[float, float, float, float]]]] = (
             list(args.image) if args.image else [(None, None)]
         )
+        stems = unique_sample_stems(
+            [imp.stem if imp is not None else "synthetic_face" for imp, _ in specs]
+        )
         if args.dump_inputs_dir is not None:
             args.dump_inputs_dir.mkdir(parents=True, exist_ok=True)
 
         summary = []
-        for idx, (imp, crop_box) in enumerate(specs):
+        for idx, ((imp, crop_box), stem) in enumerate(zip(specs, stems)):
             x32, label = load_face_nhwc(imp, crop_box)
             x16 = canonicalize_fp16(x32, f"input_{idx}")
             y32 = s32.run(None, {in_name: x32})
@@ -295,7 +341,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"mean_2d={m['mean_2d_px_err']:.4f}px (NME_IOD={m['nme_iod_pct']:.4f}%), "
                 f"score={m['score_a']:.3f} vs {m['score_b']:.3f}"
             )
-            stem = imp.stem if imp is not None else "synthetic_face"
             if args.dump_inputs_dir is not None:
                 (args.dump_inputs_dir / f"{stem}_in.bin").write_bytes(pack_surface_4d(x16))
                 for oi, (o32, o16) in enumerate(zip(y32, y16)):

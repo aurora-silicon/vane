@@ -5896,12 +5896,12 @@ def main() -> int:
         ),
         [("x", m18_r4)],
         [1, 8, 8, 12],
-        max_abs_limit=1e-4,
-        rmse_limit=2e-5,
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
         validate_hwx=True,
     )
     run_and_record(
-        "M18 Resize 4D nearest 4x cascaded via INT64 sizes",
+        "M18 Resize 4D nearest 4x via INT64 sizes",
         _pb_model(
             "m18_resize_nn_4x_sizes",
             [("x", [1, 4, 2, 3])],
@@ -5923,8 +5923,103 @@ def main() -> int:
         ),
         [("x", m18_r4_small)],
         [1, 4, 8, 12],
-        max_abs_limit=1e-4,
-        rmse_limit=2e-5,
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    # Exact 0-ULP bit preservation across extreme finite magnitudes (|x| > 32768) & subnormals
+    m18_ext_words = np.array(
+        [0x78E2, 0xFA1A, 0x7BFF, 0xFBFF, 0x1419, 0x00A8, 0x80A8, 0x0001, 0x8001, 0x03FF, 0x3C00, 0x0000],
+        dtype=np.uint16,
+    )
+    m18_ext_4d_2x = np.resize(m18_ext_words, (1, 4, 4, 6)).view("<f2").copy()
+    m18_ext_4d_4x = np.resize(m18_ext_words, (1, 4, 2, 3)).view("<f2").copy()
+    m18_ext_3d_2x = np.resize(m18_ext_words, (1, 4, 10)).view("<f2").copy()
+    run_and_record(
+        "M18 Resize Nearest Extreme Magnitudes 4D 2x",
+        _pb_model(
+            "m18_resize_nn_ext_4d_2x",
+            [("x", [1, 4, 4, 6])],
+            [("y", [1, 4, 8, 12])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                        _pb_attr_str("nearest_mode", "round_prefer_floor"),
+                    ],
+                )
+            ],
+            extra_initializers=[
+                _pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0, 2.0], dtype="<f4")),
+            ],
+            opset=20,
+        ),
+        [("x", m18_ext_4d_2x)],
+        [1, 4, 8, 12],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Resize Nearest Extreme Magnitudes 4D 4x",
+        _pb_model(
+            "m18_resize_nn_ext_4d_4x",
+            [("x", [1, 4, 2, 3])],
+            [("y", [1, 4, 8, 12])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "", "sizes"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "half_pixel"),
+                    ],
+                )
+            ],
+            extra_initializers=[_pb_tensor_i64("sizes", [1, 4, 8, 12])],
+            opset=20,
+        ),
+        [("x", m18_ext_4d_4x)],
+        [1, 4, 8, 12],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
+        validate_hwx=True,
+    )
+    run_and_record(
+        "M18 Resize Nearest Extreme Magnitudes 3D 2x",
+        _pb_model(
+            "m18_resize_nn_ext_3d_2x",
+            [("x", [1, 4, 10])],
+            [("y", [1, 4, 20])],
+            [
+                _pb_node(
+                    "Resize",
+                    "rsz",
+                    ["x", "", "scales"],
+                    ["y"],
+                    [
+                        _pb_attr_str("mode", "nearest"),
+                        _pb_attr_str("coordinate_transformation_mode", "asymmetric"),
+                        _pb_attr_str("nearest_mode", "floor"),
+                    ],
+                )
+            ],
+            extra_initializers=[
+                _pb_tensor_f32("scales", np.array([1.0, 1.0, 2.0], dtype="<f4")),
+            ],
+            opset=20,
+        ),
+        [("x", m18_ext_3d_2x)],
+        [1, 4, 20],
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
         validate_hwx=True,
     )
     for cm, extra_attrs in [
@@ -5984,8 +6079,8 @@ def main() -> int:
         ),
         [("x", m18_r3)],
         [1, 8, 20],
-        max_abs_limit=1e-4,
-        rmse_limit=2e-5,
+        max_abs_limit=0.0,
+        rmse_limit=0.0,
         validate_hwx=True,
     )
     run_and_record(

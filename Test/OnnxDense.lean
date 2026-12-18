@@ -35,7 +35,9 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 6. `InstanceNormalization` (4D `[1, C, H, W]` & 3D `[1, C, W]`, default & custom `epsilon`).
 7. `Resize` nearest (`1×1` identity, `2×2`, `4×4`, `1×2`, `2×1`, 3D `2×`, `half_pixel`, `asymmetric`,
    `C=1` & `C=32`, F32 `scales`, FP16 `scales`, INT64 `sizes`, spec-ignored `cubic_coeff_a`/
-   `extrapolation_value`, empty `[0]` F32 `roi` via `Constant` & initializer) and bilinear (`2×2`,
+   `extrapolation_value`, empty `[0]` F32 `roi` via `Constant` & initializer, plus extreme-magnitude
+   & subnormal 0-ULP bit preservation including `|x| > 32768`, `65504.0`, `1e-5`, `0x0001`, and
+   `C*H = 2048 > 1024` C-axis chunked view replication) and bilinear (`2×2`,
    `1×2`, `2×1`, 3D `2×`, `half_pixel`, `pytorch_half_pixel`, `asymmetric`, `H=1` boundary, `C=1`
    & `C=16`, spec-ignored `cubic_coeff_a`/`extrapolation_value`).
 8. `ConvTranspose` 2D (`2×2 s=2 p=0`, `3×3 s=2 p=1 op=1`, `3×3 s=2 p=1 op=0`, `4×4 s=2 p=1`,
@@ -413,6 +415,47 @@ private def testResizeNearest (_ : Unit) : Except String Unit := do
   checkOnnxDense0Ulp "resize_nn_empty_roi_init" (pbWrapModel 20 gEmptyRoiInit)
     #[[1, 4, 4, 4]] #[xId] [1, 4, 8, 8]
 
+/-- Extreme-magnitude & subnormal FP16 bit patterns:
+    `40000.0` (`0x78e2`), `-49984.0` (`0xfa1a`), `65504.0` (`0x7bff`), `-65504.0` (`0xfbff`),
+    `0.001` (`0x1419`), `1e-5` (`0x00a8`), `-1e-5` (`0x80a8`), min subnormals `0x0001`/`0x8001`,
+    max subnormal `0x03ff`, `1.0` (`0x3c00`), and `+0.0` (`0x0000`). -/
+private def extremeResizeFp16Vals : Array UInt16 :=
+  #[0x78e2, 0xfa1a, 0x7bff, 0xfbff, 0x1419, 0x00a8, 0x80a8, 0x0001, 0x8001, 0x03ff, 0x3c00, 0x0000]
+
+private def testResizeNearestExtreme (_ : Unit) : Except String Unit := do
+  -- 1. 4D 2x2 & 4x4 extreme magnitudes + subnormals (literal 0-ULP bit preservation on h16 & h17)
+  let cases4D : Array (String × List Nat × List Nat × Array UInt32) := #[
+    ("ext_2x2", [1, 4, 4, 4], [1, 4, 8, 8], #[f32One, f32One, f32Two, f32Two]),
+    ("ext_4x4", [1, 4, 2, 3], [1, 4, 8, 12], #[f32One, f32One, f32Four, f32Four]),
+    -- C * H = 64 * 32 = 2048 > 1024 exercises the C-axis chunked emitRepeatHSmallH path
+    ("ext_ch2048_2x2", [1, 64, 32, 4], [1, 64, 64, 8], #[f32One, f32One, f32Two, f32Two])
+  ]
+  for (tag, inSh, outSh, scBits) in cases4D do
+    let dIn ← dimsOfShape! s!"resize_nn_{tag}" inSh
+    let x := mkSurfacePattern dIn 17 extremeResizeFp16Vals
+    let sc := pbF32BitsRawTensor "scales" #[4] scBits
+    let nd := pbNode "Resize" "rsz" #["x", "", "scales"] #["y"] #[
+      pbAttrString "mode" "nearest",
+      pbAttrString "coordinate_transformation_mode" "half_pixel",
+      pbAttrString "nearest_mode" "round_prefer_floor"
+    ]
+    let g := pbGraph s!"resize_nn_{tag}" #[pbVITyped "x" (toIntDims inSh)] #[pbVITyped "y" (toIntDims outSh)] #[sc] #[nd]
+    checkOnnxDense0Ulp s!"resize_nn_{tag}" (pbWrapModel 20 g) #[inSh] #[x] outSh
+
+  -- 2. 3D 2x extreme magnitudes + subnormals
+  let sh3In := [1, 4, 6]
+  let sh3Out := [1, 4, 12]
+  let d3 ← dimsOfShape! "resize_nn_ext_3d_2x" sh3In
+  let x3 := mkSurfacePattern d3 18 extremeResizeFp16Vals
+  let sc3 := pbF32BitsRawTensor "scales" #[3] #[f32One, f32One, f32Two]
+  let nd3 := pbNode "Resize" "rsz3d" #["x", "", "scales"] #["y"] #[
+    pbAttrString "mode" "nearest",
+    pbAttrString "coordinate_transformation_mode" "asymmetric",
+    pbAttrString "nearest_mode" "floor"
+  ]
+  let g3 := pbGraph "resize_nn_ext_3d_2x" #[pbVITyped "x" (toIntDims sh3In)] #[pbVITyped "y" (toIntDims sh3Out)] #[sc3] #[nd3]
+  checkOnnxDense0Ulp "resize_nn_ext_3d_2x" (pbWrapModel 20 g3) #[sh3In] #[x3] sh3Out
+
 private def testResizeLinear (_ : Unit) : Except String Unit := do
   -- 4D linear (bilinear) variants: 2x2 (half_pixel, pytorch_half_pixel, asymmetric, C=1 & C=16),
   -- 1x2, 2x1, and H=1 boundary (half_pixel & pytorch_half_pixel)
@@ -730,6 +773,7 @@ public def runOnnxDenseTests (parallel : Bool := true) : IO (Array TestResult) :
     fun () => runCheck "onnx_dense_prelu" testPReLU,
     fun () => runCheck "onnx_dense_instance_norm" testInstanceNorm,
     fun () => runCheck "onnx_dense_resize_nearest" testResizeNearest,
+    fun () => runCheck "onnx_dense_resize_nearest_extreme" testResizeNearestExtreme,
     fun () => runCheck "onnx_dense_resize_linear" testResizeLinear,
     fun () => runCheck "onnx_dense_conv_transpose_2d" testConvTranspose2D,
     fun () => runCheck "onnx_dense_conv_transpose_1d" testConvTranspose1D,

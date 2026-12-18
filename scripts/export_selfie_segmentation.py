@@ -39,7 +39,36 @@ if TYPE_CHECKING:
 DEFAULT_REPO_ID = "onnx-community/mediapipe_selfie_segmentation"
 DEFAULT_FILENAME = "onnx/model.onnx"
 DEFAULT_REVISION = "be49485c8e02"
+EXPECTED_MODEL_SHA256 = "3241ac4ad8aa35bdaf33946776db29f7c283a413aa0b0dacb9483594b4531aad"
 DMA_LINE_BYTES = 64
+
+
+def verify_model_sha256(path: Path, expected_sha256: Optional[str]) -> str:
+    """Compute file SHA-256 and fail closed if `expected_sha256` does not match."""
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if expected_sha256 is not None and actual != expected_sha256.lower():
+        raise ValueError(
+            f"Downloaded model {path} SHA-256 mismatch: got {actual}, expected {expected_sha256.lower()}"
+        )
+    return actual
+
+
+def unique_sample_stems(raw_stems: Sequence[str]) -> List[str]:
+    """Return collision-free output stems, appending `_{idx}` when duplicate stems occur."""
+    counts: dict[str, int] = {}
+    for s in raw_stems:
+        counts[s] = counts.get(s, 0) + 1
+    used: set[str] = set()
+    out: List[str] = []
+    for idx, s in enumerate(raw_stems):
+        cand = s if counts[s] == 1 and s not in used else f"{s}_{idx}"
+        suffix = idx
+        while cand in used:
+            suffix += 1
+            cand = f"{s}_{suffix}"
+        used.add(cand)
+        out.append(cand)
+    return out
 
 
 def _align_up(n: int, align: int = DMA_LINE_BYTES) -> int:
@@ -212,6 +241,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--repo-id", default=DEFAULT_REPO_ID, help=f"HuggingFace repo id (default: {DEFAULT_REPO_ID})")
     ap.add_argument("--filename", default=DEFAULT_FILENAME, help=f"ONNX path inside repo (default: {DEFAULT_FILENAME})")
     ap.add_argument("--revision", default=DEFAULT_REVISION, help=f"Pinned HF git revision (default: {DEFAULT_REVISION})")
+    ap.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Expected SHA-256 of downloaded ONNX (defaults to pinned digest for default repo/revision)",
+    )
     ap.add_argument("--cache-dir", type=Path, default=None, help="Optional HuggingFace download cache directory")
     ap.add_argument("--image", type=Path, action="append", default=[], help="Portrait image(s) for verification/dumping")
     ap.add_argument("--dump-inputs-dir", type=Path, default=None, help="Directory for canonical ANE .bin inputs & refs")
@@ -229,6 +263,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_dir=str(args.cache_dir) if args.cache_dir else None,
         )
     )
+    expected_sha256 = args.expected_sha256
+    if (
+        expected_sha256 is None
+        and args.repo_id == DEFAULT_REPO_ID
+        and args.filename == DEFAULT_FILENAME
+        and args.revision == DEFAULT_REVISION
+    ):
+        expected_sha256 = EXPECTED_MODEL_SHA256
+    verify_model_sha256(src_path, expected_sha256)
     model_fp16 = convert_to_opset20_fp16(src_path)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     onnx.save(model_fp16, str(args.out))
@@ -252,11 +295,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         in_name = s16.get_inputs()[0].name
 
         img_list: List[Optional[Path]] = list(args.image) if args.image else [None]
+        stems = unique_sample_stems(
+            [imp.stem if imp is not None else "synthetic_portrait" for imp in img_list]
+        )
         if args.dump_inputs_dir is not None:
             args.dump_inputs_dir.mkdir(parents=True, exist_ok=True)
 
         summary = []
-        for idx, imp in enumerate(img_list):
+        for idx, (imp, stem) in enumerate(zip(img_list, stems)):
             x32, label = load_portrait_nchw(imp)
             x16 = canonicalize_fp16(x32, f"input_{idx}")
             y32 = s32.run(None, {in_name: x32})[0]
@@ -267,7 +313,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"max_abs={m['max_abs']:.6g}, IoU={m['iou']:.6f}, Dice={m['dice']:.6f}, "
                 f"fg={m['fg_frac_b']:.3f}"
             )
-            stem = imp.stem if imp is not None else "synthetic_portrait"
             if args.dump_inputs_dir is not None:
                 (args.dump_inputs_dir / f"{stem}_in.bin").write_bytes(pack_surface_4d(x16))
                 np.save(args.dump_inputs_dir / f"{stem}_ort_fp32.npy", y32.astype(np.float32))
