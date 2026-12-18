@@ -1375,27 +1375,39 @@ func (pc *PreparedChain) stepRaw(inputs [][]byte, stageTimings []float64, runLab
 					stT0 := time.Now()
 					outFence, err := extTr.H16ExecSync(st.fd, st.loaded.SurfaceCount, inFence, wantOutFence)
 					stDT := float64(time.Since(stT0).Nanoseconds()) / 1e6
-					if inFence >= 0 {
-						_ = pc.tr.Close(int(inFence))
-						inFence = -1
+					if err == nil && wantOutFence && outFence < 0 {
+						// Stage k was accepted but cannot be waited on. Stages a..k-1
+						// are still drained below.
+						err = fmt.Errorf("kernel returned invalid out_fence_fd %d", outFence)
 					}
 					if err != nil {
 						if outFence >= 0 {
 							_ = pc.tr.Close(int(outFence))
+						}
+						// Stages a..k-1 were submitted async and may still be writing the
+						// chain's surfaces. inFence is stage k-1's out-fence, which signals
+						// only after every earlier stage in the run, so wait on it before
+						// handing the surfaces back to the caller.
+						if inFence >= 0 {
+							if werr := extTr.WaitFence(inFence); werr != nil {
+								err = errors.Join(err, fmt.Errorf("wait for in-flight stages: %w", werr))
+							}
+							_ = pc.tr.Close(int(inFence))
+							inFence = -1
 						}
 						if runLabel > 0 {
 							return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s run %d): %w", st.name, pc.mode, runLabel, err)
 						}
 						return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s step %d): %w", st.name, pc.mode, stepNum, err)
 					}
+					if inFence >= 0 {
+						_ = pc.tr.Close(int(inFence))
+						inFence = -1
+					}
 					if wantOutFence {
-						if outFence < 0 {
-							if runLabel > 0 {
-								return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s run %d): kernel returned invalid out_fence_fd %d", st.name, pc.mode, runLabel, outFence)
-							}
-							return 0, fmt.Errorf("stage %q DRM_IOCTL_ANE_H16_EXEC_SYNC (%s step %d): kernel returned invalid out_fence_fd %d", st.name, pc.mode, stepNum, outFence)
-						}
 						inFence = outFence
+					} else if outFence >= 0 {
+						_ = pc.tr.Close(int(outFence))
 					}
 					if stageTimings != nil {
 						stageTimings[k] = stDT

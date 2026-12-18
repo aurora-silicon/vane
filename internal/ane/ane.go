@@ -647,8 +647,9 @@ func (LinuxTransport) PageSize() int {
 
 // QueryCaps issues DRM_IOCTL_ANE_GET_CAPS on an open accel fd. When tr
 // implements ExternalSurfaceTransport, it queries the 48-byte GetCapsExt struct
-// first and populates extended H16 surface/capability fields when advertised,
-// falling back cleanly to the 32-byte GetCaps ioctl on older kernels.
+// first and populates the H16 surface limits when the kernel fills at least 40
+// bytes (ABI v3 minor 3) and cap_flags when it fills all 48, falling back cleanly
+// to the 32-byte GetCaps ioctl on older kernels.
 func QueryCaps(tr Transport, fd int, path string) (DeviceCaps, error) {
 	if extTr, ok := tr.(ExternalSurfaceTransport); ok {
 		extArgs, err := extTr.GetCapsExt(fd)
@@ -662,9 +663,11 @@ func QueryCaps(tr Transport, fd int, path string) (DeviceCaps, error) {
 				BindSize:    extArgs.BindSize,
 				ExecIOSize:  extArgs.ExecIOSize,
 			}
-			if extArgs.Size >= uint32(unsafe.Sizeof(GetCapsExtArgs{})) {
+			if extArgs.Size >= uint32(unsafe.Offsetof(extArgs.CapFlags)) {
 				caps.H16MaxSurfaces = extArgs.H16MaxSurfaces
 				caps.H16MaxOutputs = extArgs.H16MaxOutputs
+			}
+			if extArgs.Size >= uint32(unsafe.Sizeof(GetCapsExtArgs{})) {
 				caps.CapFlags = extArgs.CapFlags
 				caps.HasNoReplaySnapshot = (extArgs.CapFlags & CapH16NoReplaySnapshot) != 0
 				caps.HasExternalSurfaces = (extArgs.CapFlags & CapH16ExternalSurfaces) != 0
