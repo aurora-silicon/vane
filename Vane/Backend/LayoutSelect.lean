@@ -948,14 +948,15 @@ private def lowerTranspose (nd : IRNode CoreOp) (baseName ctx : String) (perm : 
     if perm.size != 4 then throw s!"{ctx}: perm must have length 4, got {perm.toList}"
     if !(← get).allowViewOps then
       throw s!"{ctx}: non-no-op view op Transpose (perm={perm.toList}) requires --allow-view-ops=true"
-    let isGraphOutput := (← get).graphOutputs.contains outVid
     let v ← match planTranspose inSh4 perm with
       | .ok vp =>
         if vp.outShape.n != 1 then
           throw s!"{ctx}: Transpose output batch dimension must be 1, got {vp.outShape.n}"
         emitPlanView baseName inSh4 vp "transpose" xAVid
-      | .error err =>
-        if isGraphOutput then throw err
+      | .error _ =>
+        -- Oversized T-mode transpose (`C > W`): emit into BAR 3 DRAM scratch; if this value
+        -- becomes a graph output, the post-pass below appends `neAct .copy` (matching
+        -- `CoreFp16Sem.resolveCoreOutputs`).
         let (vp, reqScratch) ← planTransposeScratch inSh4 perm
         let desc := { dmaViewSpecFromPlan inSh4 vp with minDramBytes := reqScratch }
         pushAneNode baseName (.dmaView desc "transpose") #[xAVid] vp.outShape (outPlace? := some .dram)

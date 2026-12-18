@@ -143,10 +143,12 @@ Supported operators & features:
 - Dense/spatial unary, binary, normalization, upsampling, and transposed convolution operators
   (pure zero-`Float`): `LeakyRelu` (opset ≥ 6), `Elu` (opset ≥ 6), `Swish` (opset ≥ 24, `alpha = 1.0`),
   `Abs` (opset ≥ 6), `Exp` (opset ≥ 6), `PRelu` (opset ≥ 9, unidirectional broadcast),
-  `InstanceNormalization` (opset ≥ 6, 4D/3D), `Resize` (opset ≥ 11, 4D/3D `"nearest"` power-of-two
-  upsampling and `"linear"` `2×` edge-padded phase-conv upsampling under `"half_pixel"`,
+  `InstanceNormalization` (opset ≥ 6, 4D/3D), `Resize` (opset ≥ 11, 4D/3D `"nearest"` exact
+  bit-preserving power-of-two spatial replication like `Expand`/`Gather`/`Slice`/`Concat`, and
+  `"linear"` `2×` edge-padded Q15.16 NE `phaseConv` upsampling under `"half_pixel"`,
   `"pytorch_half_pixel"`, or `"asymmetric"`), and `ConvTranspose` (opset ≥ 1, 2D and 1D polyphase
-  transposed convolution via `evalCorePhaseConvVal` / `evalCoreConvVal`).
+  transposed convolution via Q15.16 NE `evalCorePhaseConvVal` / `evalCoreConvVal`, consistent with
+  `Conv`/`MatMul`).
 -/
 
 namespace Vane.Spec
@@ -6582,15 +6584,6 @@ def resizeLinear1DQuarterWeight (scale : Nat) (isAsymmetric : Bool) (phase tap :
     else
       if tap == 1 then 3 else if tap == 2 then 1 else 0
 
-/-- Construct the exact `[C * vy * hx, 1, 1, 3]` depthwise identity phase-conv weight
-    (`[0.0, 1.0, 0.0]` per lane) for one `2×` nearest-neighbor upsampling stage. -/
-def mkResizeNearestWeight (c hx vy : Nat) : TensorVal UInt16 :=
-  {
-    shape := [c * vy * hx, 1, 1, 3]
-    data := fun idx =>
-      if idx.val % 3 == 1 then 0x3c00 else 0x0000
-  }
-
 /-- Construct the exact `[C * vy * hx, 1, kh, kw]` depthwise dyadic FP16 bilinear/linear phase-conv
     weight for `Resize(mode="linear")` with `vy, hx ∈ {1, 2}` and `edgePad = true`. -/
 def mkResizeLinearWeight (c hx vy : Nat) (isAsymmetric : Bool) : TensorVal UInt16 :=
@@ -6613,42 +6606,29 @@ def mkResizeLinearWeight (c hx vy : Nat) (isAsymmetric : Bool) : TensorVal UInt1
       dyadicSixteenthToF16 (wy * wx)
   }
 
-/-- Run `rem` sequential `2×` nearest-neighbor `evalCorePhaseConvVal` upsampling stages until both
-    `ky` and `kx` reach `0`. -/
-def runResizeNearestStages (is3D : Bool) (c : Nat) :
-    Nat → Nat → Nat → TensorVal UInt16 → Except String (TensorVal UInt16)
-  | 0, 0, 0, cur => .ok cur
-  | 0, _, _, _ => .error "evalOnnxNode: Resize nearest stage fuel exhausted"
-  | fuel + 1, ky, kx, cur =>
-    if ky == 0 && kx == 0 then .ok cur
-    else
-      let vy := if ky > 0 then 2 else 1
-      let hx := if kx > 0 then 2 else 1
-      let (outSh, ok) : List Nat × Bool :=
-        if is3D then
-          match cur.shape with
-          | [1, cCur, wCur] =>
-            if cCur == c && wCur * hx <= 65535 then
-              ([1, c, wCur * hx], true)
-            else ([], false)
-          | _ => ([], false)
-        else
-          match cur.shape with
-          | [1, cCur, hCur, wCur] =>
-            if cCur == c && hCur * vy <= 65535 && wCur * hx <= 65535 then
-              ([1, c, hCur * vy, wCur * hx], true)
-            else ([], false)
-          | _ => ([], false)
-      if !ok then
-        .error s!"evalOnnxNode: Resize nearest stage invalid shape {cur.shape} for (vy={vy}, hx={hx})"
+/-- Exact bit-preserving nearest-neighbor spatial replication for 4D `[1, c, h, w]` or
+    3D `[1, c, w]` (`h = 1, sy = 1`) tensors with positive integer scale factors `(sy, sx)`:
+    `y[0, ch, oy, ox] = x[0, ch, oy / sy, ox / sx]` (zero Q15.16 rounding or overflow). -/
+def evalResizeNearestTensor (is3D : Bool) (c h w sy sx : Nat)
+    (x : TensorVal UInt16) : TensorVal UInt16 :=
+  let outH := h * sy
+  let outW := w * sx
+  let outSh : List Nat := if is3D then [1, c, outW] else [1, c, outH, outW]
+  {
+    shape := outSh
+    data := fun idx =>
+      let ox := idx.val % outW
+      let rem := idx.val / outW
+      let oy := if is3D then 0 else rem % outH
+      let ch := if is3D then rem else rem / outH
+      let iy := oy / sy
+      let ix := ox / sx
+      let inIdx := (ch * h + iy) * w + ix
+      if hIn : inIdx < shapeProd x.shape then
+        x.data ⟨inIdx, hIn⟩
       else
-        let w := mkResizeNearestWeight c hx vy
-        let outTy : TensorType := { shape := outSh.toArray, dtype := .fp16 }
-        match evalCorePhaseConvVal 1 3 1 1 #[0, 1, 0, 1] c hx vy false .none cur w none outTy with
-        | some [next] =>
-          runResizeNearestStages is3D c fuel (if ky > 0 then ky - 1 else 0) (if kx > 0 then kx - 1 else 0) next
-        | _ =>
-          .error s!"evalOnnxNode: Resize nearest phase-conv stage failed for {cur.shape} -> {outSh}"
+        0x0000
+  }
 
 /-- Decode power-of-two spatial scale exponents `(ky, kx)` from ONNX `Resize` `scales` (1D static
     `FLOAT32` or `FP16`) or `sizes` (1D static `INT64`), enforcing unit batch/channel scale. -/
@@ -6738,10 +6718,12 @@ def isEmptyResizeRoi (f32Inits : OnnxF32InitMap) (roiName : String) : Bool :=
   | some f => f.shape == [0]
   | none => false
 
-/-- Evaluate one ONNX `Resize` node (opset ≥ 11, 4D `[1, C, H, W]` or 3D `[1, C, W]` FP16)
-    supporting `"nearest"` (power-of-two upsampling via `evalCorePhaseConvVal`) and `"linear"`
-    (`2×` edge-padded dyadic phase-conv upsampling under `"half_pixel"`, `"pytorch_half_pixel"`,
-    or `"asymmetric"`). -/
+/-- Evaluate one ONNX `Resize` node (opset ≥ 11, 4D `[1, C, H, W]` or 3D `[1, C, W]` FP16):
+    - `mode = "nearest"`: exact bit-preserving power-of-two spatial replication
+      (`evalResizeNearestTensor`, zero Q15.16 rounding or overflow, like
+      `Expand`/`Gather`/`Slice`/`Concat`);
+    - `mode = "linear"`: `2×` edge-padded dyadic Q15.16 NE `phaseConv` upsampling under
+      `"half_pixel"`, `"pytorch_half_pixel"`, or `"asymmetric"` (consistent with `Conv`/`MatMul`). -/
 def evalOnnxResize (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
     Except String OnnxEvalState := do
   if opset < 11 then
@@ -6789,8 +6771,7 @@ def evalOnnxResize (opset : Int) (st : OnnxEvalState) (nd : OnnxNode) :
       (attrs.coordMode == "asymmetric" && attrs.nearestMode == "round_prefer_floor" && ky <= 1 && kx <= 1)
     if !coordNearestOk then
       throw s!"evalOnnxNode: Resize nearest unsupported combination coord='{attrs.coordMode}' nearest='{attrs.nearestMode}' scales=({sy}, {sx})"
-    let y ← runResizeNearestStages is3D c (max ky kx) ky kx x
-    pure { st with env := (outName, y) :: st.env }
+    pure { st with env := (outName, evalResizeNearestTensor is3D c h w sy sx x) :: st.env }
   else
     -- mode == "linear"
     if ky > 1 || kx > 1 then
@@ -7276,7 +7257,8 @@ def evalOnnxConvTranspose1D (attrs : OnnxConvTransposeAttrs) (x w : TensorVal UI
     throw s!"evalOnnxNode: ConvTranspose 1D expects 3D input and weight, got x={x.shape} w={w.shape}"
 
 /-- Evaluate one ONNX `ConvTranspose` node (opset ≥ 1, 2D `[1, C, H, W]` or 1D `[1, C, W]` FP16)
-    with static FP16 weight and optional static FP16 bias. -/
+    with static FP16 weight and optional static FP16 bias using Q15.16 NE `phaseConv` / `conv`
+    semantics (consistent with `Conv`/`MatMul`). -/
 def evalOnnxConvTranspose (st : OnnxEvalState) (nd : OnnxNode) :
     Except String OnnxEvalState := do
   if (nd.inputs.size != 2 && nd.inputs.size != 3) || nd.outputs.size != 1 then

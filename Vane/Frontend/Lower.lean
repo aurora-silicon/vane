@@ -5358,53 +5358,164 @@ def lowerInstanceNorm (opset : Int) (st : LowerState) (nd : OnnxNode) :
   pure ({ st with nextVid := nvNorm + 4, mp := (outName, vOut, xShape, false) :: st.mp },
     normNds ++ [scaleConstNd, biasConstNd, scaleNd, biasNd])
 
-/-- Emit cascaded `2×` nearest-neighbor `CoreOp.phaseConv` stages matching
-    `runResizeNearestStages` bit-for-bit. -/
-def emitResizeNearestStages (baseName : String) (is3D : Bool) (c : Nat) :
-    Nat → Nat → Nat → Nat → Nat → ValueId → Nat →
-    Except String (Nat × ValueId × List Nat × List (IRNode CoreOp))
-  | 0, 0, 0, hCur, wCur, curVid, nv =>
-    let curSh := if is3D then [1, c, wCur] else [1, c, hCur, wCur]
-    .ok (nv, curVid, curSh, [])
-  | 0, _, _, _, _, _, _ =>
-    .error "lowerOnnxToCore: Resize nearest stage fuel exhausted"
-  | fuel + 1, ky, kx, hCur, wCur, curVid, nv => do
-    if ky == 0 && kx == 0 then
-      let curSh := if is3D then [1, c, wCur] else [1, c, hCur, wCur]
-      pure (nv, curVid, curSh, [])
+/-- Fast-path H-axis nearest-neighbor replication (`c * h ≤ 1024`, `factor ≥ 2`):
+    `[1, c, h, w] → reshape [1, c * h, 1, w] → concat(axis=2, factor copies) [1, c * h, factor, w]
+    → reshape [1, c, h * factor, w]`. Zero-copy reshapes keep `w` unchanged regardless of `w % 32`
+    and match `SpatialTile.upsampleH`. -/
+def emitRepeatHFast (baseName : String) (inVid : ValueId) (c h w factor nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let v0 := nextVid
+  let v1 := nextVid + 1
+  let v2 := nextVid + 2
+  let r0Nd : IRNode CoreOp := {
+    name := s!"{baseName}_r0"
+    op := .reshape #[1, c * h, 1, w]
+    inputs := #[inVid]
+    outputs := #[(v0, { shape := #[1, c * h, 1, w], dtype := .fp16 })]
+  }
+  let catNd : IRNode CoreOp := {
+    name := s!"{baseName}_cat"
+    op := .concat 2
+    inputs := Array.replicate factor v0
+    outputs := #[(v1, { shape := #[1, c * h, factor, w], dtype := .fp16 })]
+  }
+  let r1Nd : IRNode CoreOp := {
+    name := baseName
+    op := .reshape #[1, c, h * factor, w]
+    inputs := #[v1]
+    outputs := #[(v2, { shape := #[1, c, h * factor, w], dtype := .fp16 })]
+  }
+  (nextVid + 3, v2, [r0Nd, catNd, r1Nd])
+
+/-- Slice axis 1 (`C`) into chunks of size `≤ chunkC` (with `chunkC * h ≤ 1024`), replicate each
+    chunk along H via `emitRepeatHFast`, and return `(nextVid', chunkVids, chunkNodes)`. -/
+def emitRepeatHChunkC (baseName : String) (inVid : ValueId) (c h w factor chunkC : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, off, nextVid =>
+    if off >= c then (nextVid, [], [])
     else
-      let vy := if ky > 0 then 2 else 1
-      let hx := if kx > 0 then 2 else 1
-      let outH := hCur * vy
-      let outW := wCur * hx
-      if (is3D && outW > 65535) || (!is3D && (outH > 65535 || outW > 65535)) then
-        throw s!"lowerOnnxToCore: Resize nearest stage output dims ({outH}, {outW}) exceed 65535"
-      let outSh : List Nat := if is3D then [1, c, outW] else [1, c, outH, outW]
-      let wTv := mkResizeNearestWeight c hx vy
-      let wVid := nv
-      let outVid := nv + 1
-      let stageIdx := max ky kx
-      let wNd : IRNode CoreOp := {
-        name := s!"{baseName}_nr_w_{stageIdx}"
-        op := .const (.fp16 (tensorValToFp16Bytes wTv))
-        inputs := #[]
-        outputs := #[(wVid, { shape := wTv.shape.toArray, dtype := .fp16 })]
+      let chunk := min chunkC (c - off)
+      let slVid := nextVid
+      let slNode : IRNode CoreOp := {
+        name := s!"{baseName}_csl_{off}"
+        op := .slice #[0, off, 0, 0] #[1, off + chunk, h, w] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, chunk, h, w], dtype := .fp16 })]
       }
-      let pcNd : IRNode CoreOp := {
-        name := s!"{baseName}_nr_{stageIdx}"
-        op := .phaseConv 1 3 1 1 #[0, 1, 0, 1] c hx vy false false .none
-        inputs := #[curVid, wVid]
-        outputs := #[(outVid, { shape := outSh.toArray, dtype := .fp16 })]
+      let (nv1, repVid, repNds) :=
+        emitRepeatHFast s!"{baseName}_cf_{off}" slVid chunk h w factor (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitRepeatHChunkC baseName inVid c h w factor chunkC fuel (off + chunk) nv1
+      (nv2, repVid :: vidsRest, slNode :: repNds ++ ndsRest)
+
+/-- Exact bit-preserving H-axis replication `[1, c, h, w] → [1, c, h * factor, w]` for `h ≤ 1024`
+    (fast path when `c * h ≤ 1024`, else C-axis chunked with `chunkC = max 1 (1024 / h)`). -/
+def emitRepeatHSmallH (baseName : String) (inVid : ValueId) (c h w factor nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if c * h <= 1024 then
+    emitRepeatHFast baseName inVid c h w factor nextVid
+  else
+    let chunkC := max 1 (1024 / h)
+    let (nv1, chunkVids, chunkNds) :=
+      emitRepeatHChunkC baseName inVid c h w factor chunkC c 0 nextVid
+    let outVid := nv1
+    let catNode : IRNode CoreOp := {
+      name := baseName
+      op := .concat 1
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, c, h * factor, w], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNode])
+
+/-- Slice axis 2 (`H`) into chunks of size `≤ 1024`, replicate each chunk along H via
+    `emitRepeatHSmallH`, and return `(nextVid', chunkVids, chunkNodes)`. -/
+def emitRepeatHChunkH (baseName : String) (inVid : ValueId) (c h w factor : Nat) :
+    Nat → Nat → Nat → Nat × List ValueId × List (IRNode CoreOp)
+  | 0, _, nextVid => (nextVid, [], [])
+  | fuel + 1, off, nextVid =>
+    if off >= h then (nextVid, [], [])
+    else
+      let chunk := min 1024 (h - off)
+      let slVid := nextVid
+      let slNode : IRNode CoreOp := {
+        name := s!"{baseName}_hsl_{off}"
+        op := .slice #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1]
+        inputs := #[inVid]
+        outputs := #[(slVid, { shape := #[1, c, chunk, w], dtype := .fp16 })]
       }
-      let (nvNext, finVid, finSh, restNds) ←
-        emitResizeNearestStages baseName is3D c fuel
-          (if ky > 0 then ky - 1 else 0) (if kx > 0 then kx - 1 else 0)
-          outH outW outVid (nv + 2)
-      pure (nvNext, finVid, finSh, wNd :: pcNd :: restNds)
+      let (nv1, repVid, repNds) :=
+        emitRepeatHSmallH s!"{baseName}_hf_{off}" slVid c chunk w factor (nextVid + 1)
+      let (nv2, vidsRest, ndsRest) :=
+        emitRepeatHChunkH baseName inVid c h w factor fuel (off + chunk) nv1
+      (nv2, repVid :: vidsRest, slNode :: repNds ++ ndsRest)
+
+/-- Exact bit-preserving H-axis replication `[1, c, h, w] → [1, c, h * factor, w]` (`factor ≥ 2`)
+    built strictly from `.reshape`, `.concat`, and `.slice` keeping every `.concat 2` source
+    channel count `≤ 1024`. -/
+def emitRepeatH (baseName : String) (inVid : ValueId) (c h w factor nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  if h <= 1024 then
+    emitRepeatHSmallH baseName inVid c h w factor nextVid
+  else
+    let (nv1, chunkVids, chunkNds) :=
+      emitRepeatHChunkH baseName inVid c h w factor h 0 nextVid
+    let outVid := nv1
+    let catNode : IRNode CoreOp := {
+      name := baseName
+      op := .concat 2
+      inputs := chunkVids.toArray
+      outputs := #[(outVid, { shape := #[1, c, h * factor, w], dtype := .fp16 })]
+    }
+    (nv1 + 1, outVid, chunkNds ++ [catNode])
+
+/-- Exact bit-preserving W-axis replication `[1, c, h, w] → [1, c, h, w * factor]` (`factor ≥ 2`)
+    via `emitChunkedTransposeHW → emitRepeatH → emitChunkedTransposeHW`. -/
+def emitRepeatW (baseName : String) (inVid : ValueId) (c h w factor nextVid : Nat) :
+    Nat × ValueId × List (IRNode CoreOp) :=
+  let (nv1, vTr1, tr1Nds) := emitChunkedTransposeHW s!"{baseName}_tr1" inVid c h w nextVid
+  let (nv2, vRep, repNds) := emitRepeatH s!"{baseName}_rh" vTr1 c w h factor nv1
+  let (nv3, vOut, tr2Nds) := emitChunkedTransposeHW baseName vRep c (w * factor) h nv2
+  (nv3, vOut, tr1Nds ++ repNds ++ tr2Nds)
+
+/-- Emit exact bit-preserving nearest-neighbor spatial replication for 4D `[1, c, h, w]` or 3D
+    `[1, c, w]` (`h = 1, sy = 1`) matching `evalResizeNearestTensor` bit-for-bit using only
+    CoreIR view ops (`.reshape`, `.concat`, `.slice`, `emitChunkedTransposeHW`). -/
+def emitResizeNearest (baseName : String) (is3D : Bool) (c h w sy sx : Nat)
+    (xVid nextVid : Nat) : Nat × ValueId × List Nat × List (IRNode CoreOp) :=
+  if is3D then
+    if sx <= 1 then
+      (nextVid, xVid, [1, c, w], [])
+    else
+      let v4In := nextVid
+      let rInNd : IRNode CoreOp := {
+        name := s!"{baseName}_in4d"
+        op := .reshape #[1, c, 1, w]
+        inputs := #[xVid]
+        outputs := #[(v4In, { shape := #[1, c, 1, w], dtype := .fp16 })]
+      }
+      let (nv1, v4Out, repNds) := emitRepeatW s!"{baseName}_rw" v4In c 1 w sx (nextVid + 1)
+      let vOut := nv1
+      let rOutNd : IRNode CoreOp := {
+        name := baseName
+        op := .reshape #[1, c, w * sx]
+        inputs := #[v4Out]
+        outputs := #[(vOut, { shape := #[1, c, w * sx], dtype := .fp16 })]
+      }
+      (nv1 + 1, vOut, [1, c, w * sx], rInNd :: repNds ++ [rOutNd])
+  else
+    let (nv1, vW, wNds) :=
+      if sx <= 1 then (nextVid, xVid, [])
+      else emitRepeatW (if sy <= 1 then baseName else s!"{baseName}_rw") xVid c h w sx nextVid
+    let (nv2, vOut, hNds) :=
+      if sy <= 1 then (nv1, vW, [])
+      else emitRepeatH baseName vW c h (w * sx) sy nv1
+    (nv2, vOut, [1, c, h * sy, w * sx], wNds ++ hNds)
 
 /-- Lower ONNX `Resize` (opset ≥ 11, 4D `[1, C, H, W]` or 3D `[1, C, W]`, `mode ∈ {"nearest",
     "linear"}`, static `FLOAT32`/`FP16` `scales` or static `INT64` `sizes`) into zero-copy
-    identity or exact `CoreOp.phaseConv` stages matching `evalOnnxResize` bit-for-bit. -/
+    identity, exact bit-preserving view replication (`"nearest"`), or exact `CoreOp.phaseConv`
+    (`"linear"`) matching `evalOnnxResize` bit-for-bit. -/
 def lowerResize (opset : Int) (st : LowerState) (nd : OnnxNode) :
     Except String (LowerState × List (IRNode CoreOp)) := do
   if opset < 11 then
@@ -5459,8 +5570,8 @@ def lowerResize (opset : Int) (st : LowerState) (nd : OnnxNode) :
       (attrs.coordMode == "asymmetric" && attrs.nearestMode == "round_prefer_floor" && ky <= 1 && kx <= 1)
     if !coordNearestOk then
       throw s!"lowerOnnxToCore: Resize nearest unsupported combination coord='{attrs.coordMode}' nearest='{attrs.nearestMode}' scales=({sy}, {sx})"
-    let (nv1, finVid, finSh, stageNds) ←
-      emitResizeNearestStages baseName is3D c (max ky kx) ky kx h w xVid st.nextVid
+    let (nv1, finVid, finSh, stageNds) :=
+      emitResizeNearest baseName is3D c h w sy sx xVid st.nextVid
     pure ({ st with nextVid := nv1, mp := (outName, finVid, finSh, false) :: st.mp }, stageNds)
   else
     if ky > 1 || kx > 1 then
