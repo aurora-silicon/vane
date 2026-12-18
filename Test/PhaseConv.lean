@@ -351,8 +351,8 @@ public def runPhaseConvTests (parallel : Bool := true) : IO (Array TestResult) :
     pure ()
   ))
 
-  -- 4. Dense phase-conv SOK channel splitting (Cout=96 & 128 for phases=4, Cout=160 for phases=2, edgePad=true SOK, 1x1 SOK, and intermediate Pattern 1A zero-copy SOK)
-  tasks := tasks.push (fun () => checkOk "phaseConv: SOK channel splitting (Cout=96/128 hx=vy=2, Cout=160 hx=2/vy=1, edgePad=true, 1x1, and intermediate zero-copy) 0-ULP on H16 & H17" (do
+  -- 4. Dense phase-conv SOK channel splitting (Cout=96/97/128 for phases=4, Cout=160 for phases=2, edgePad=true SOK, 1x1 SOK, and intermediate Pattern 1A zero-copy SOK)
+  tasks := tasks.push (fun () => checkOk "phaseConv: SOK channel splitting (Cout=96/97/128 hx=vy=2, Cout=160 hx=2/vy=1, edgePad=true, 1x1, and intermediate zero-copy) 0-ULP on H16 & H17" (do
     for tgt in #[Target.h16, Target.h17] do
       -- 4a. 3x3 dense hx=2, vy=2, Cout=96 (exceeds 64 single-task cap -> 2 SOK slices + sok_concat)
       let w96 := mkF16Bytes (96 * 4 * 4 * 9) 81
@@ -400,6 +400,14 @@ public def runPhaseConvTests (parallel : Bool := true) : IO (Array TestResult) :
       let (_, _, cmInter, _) ← checkPhaseConvCoreE2E s!"{tgt.name}_sok_inter_c96" gInter 127 (checkDirectUnmemo := false)
       if cmInter.verifySummary.total != 3 then
         throw s!"{tgt.name}_sok_inter_c96: expected 3 tasks (2 zero-copy SOK slices + 1 PE abs), got {cmInter.verifySummary.total}"
+
+      -- 4f. 3x3 dense hx=2, vy=2, non-divisible Cout=97 (uneven SOK slices 49 + 48 + sok_concat)
+      let w97 := mkF16Bytes (97 * 4 * 4 * 9) 129
+      let b97 := mkF16Bytes (97 * 4) 131
+      let g97 := mkPhaseConvGraph4D tgt 4 97 3 4 3 3 1 1 #[1, 1, 1, 1] 1 2 2 false w97 (some b97)
+      let (_, _, cm97, _) ← checkPhaseConvCoreE2E s!"{tgt.name}_sok_3x3_c97" g97 137 (checkDirectUnmemo := false)
+      if cm97.verifySummary.total <= 1 then
+        throw s!"{tgt.name}_sok_3x3_c97: expected SOK split (>1 task), got {cm97.verifySummary.total}"
     pure ()
   ))
 

@@ -41,7 +41,7 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 8. `ConvTranspose` 2D (`2×2 s=2 p=0`, `3×3 s=2 p=1 op=1`, `3×3 s=2 p=1 op=0`, `4×4 s=2 p=1`,
    `3×3 s=1 p=1`, asymmetric pads, `output_shape`, `SAME_UPPER`, `SAME_LOWER`, depthwise `group=C`,
    dense `Cout=96` SOK split) and 1D (`s=1`, `s=2 k=4`, `s=2 k=10`, H-transposed `9 ≤ kFx ≤ 16`,
-   and dense `s=4`/`s=8` stride > 2 with & without trailing slice).
+   and dense `s=4`/`s=8`/`s=32` stride > 2 with & without trailing slice).
 9. Multi-op encoder-decoder compositions:
    - `Conv -> InstanceNormalization -> LeakyRelu -> MaxPool -> Conv -> (ConvTranspose + Resize(linear)) -> Concat -> Conv`
    - `Conv -> BatchNormalization -> PRelu -> Resize(nearest) -> Conv`
@@ -241,12 +241,13 @@ private def testAbsExp (_ : Unit) : Except String Unit := do
 -- ============================================================================
 
 private def testPReLU (_ : Unit) : Except String Unit := do
-  -- Static slope initializer cases: 4D scalar [1], 4D per-channel [4, 1, 1], 3D [4, 1], 2D [8]
+  -- Static slope initializer cases: 4D scalar [1], 4D per-channel [4, 1, 1], 3D [4, 1], 2D [8] & 2D M>=2 [4, 8]
   let staticCases : Array (String × List Nat × List Nat) := #[
     ("4d_scalar_static", [1, 4, 2, 8], [1]),
     ("4d_ch_static", [1, 4, 2, 8], [4, 1, 1]),
     ("3d_ch_static", [1, 4, 8], [4, 1]),
-    ("2d_ch_static", [1, 8], [8])
+    ("2d_ch_static", [1, 8], [8]),
+    ("2d_m4_static", [4, 8], [8])
   ]
   for (tag, xSh, sSh) in staticCases do
     let dX ← dimsOfShape! s!"prelu_{tag}" xSh
@@ -257,12 +258,14 @@ private def testPReLU (_ : Unit) : Except String Unit := do
     let g := pbGraph s!"prelu_{tag}" #[pbVITyped "x" (toIntDims xSh)] #[pbVITyped "y" (toIntDims xSh)] #[sInit] #[nd]
     checkOnnxDense0Ulp s!"prelu_{tag}" (pbWrapModel 17 g) #[xSh] #[xSurf] xSh
 
-  -- Runtime slope input cases: 4D [1, 4, 1, 1], 4D [1, 1, 1, 1], 3D [1, 4, 1], 2D [1, 8]
+  -- Runtime slope input cases: 4D [1, 4, 1, 1], 4D [1, 1, 1, 1], 3D [1, 4, 1], 2D [1, 8], and 2D M>=2 [4, 8]
   let runtimeCases : Array (String × List Nat × List Nat) := #[
     ("4d_scalar_rt", [1, 4, 2, 8], [1, 1, 1, 1]),
     ("4d_ch_rt", [1, 4, 2, 8], [1, 4, 1, 1]),
     ("3d_ch_rt", [1, 4, 8], [1, 4, 1]),
-    ("2d_ch_rt", [1, 8], [1, 8])
+    ("2d_ch_rt", [1, 8], [1, 8]),
+    ("2d_m4_rt", [4, 8], [4, 8]),
+    ("2d_m4_row_rt", [4, 8], [1, 8])
   ]
   for (tag, xSh, sSh) in runtimeCases do
     let dX ← dimsOfShape! s!"prelu_{tag}_x" xSh
@@ -551,6 +554,9 @@ private def testConvTranspose1D (_ : Unit) : Except String Unit := do
   -- Branch 3 (dense stride 8): s=8 k=16 p=4 (outW = 32)
   runConvT1DCase "s8_k16_p4" [1, 4, 4] [4, 8, 16] [1, 8, 32] true
     #[pbAttrInts "strides" #[8], pbAttrInts "pads" #[4, 4]] 48
+  -- Branch 3 (dense stride 32 direct-reshape fast path: sx % 32 == 0, qConvX = 4 > 1)
+  runConvT1DCase "s32_k32_direct" [1, 4, 4] [4, 8, 32] [1, 8, 128] true
+    #[pbAttrInts "strides" #[32], pbAttrInts "pads" #[0, 0]] 49
 
 -- ============================================================================
 -- 9. Multi-Op Encoder-Decoder Compositions (0 ULP on h16 & h17)

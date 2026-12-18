@@ -765,10 +765,8 @@ private theorem validateDagNodes_sound_fuel :
           by_cases hEmp : cOutIds.isEmpty = true
           · simp only [pred, cOutIds, hEmp, ↓reduceIte] at hVal; cases hVal
           · simp only [pred, cOutIds, hEmp, Bool.false_eq_true, ↓reduceIte] at hVal
-            obtain ⟨sEnvAfter, vEnvAfter, outT, hRemV, hEvRem, hJoinFresh0, hJoinSAfter, hJoinVAfter, hPresAll, hMatchCore⟩ :=
+            obtain ⟨sEnvAfter, vEnvAfter, outT, hRemV, hEvRem, _, hJoinSAfter, hJoinVAfter, hPresAll, hMatchCore⟩ :=
               validateDagNodes_sokGroup_step hSplit hV hEv
-            have hNotInRel : ∀ cVid, (joinOutId, cVid) ∉ rel := fun cVid hm => by
-              have hs := hDom (joinOutId, cVid) hm; rw [hJoinFresh0] at hs; cases hs
             have hDom' : RelDomainIn sEnvAfter ((cOutIds.map fun cOut => (joinOutId, cOut)) ++ rel) := fun p hp => by
               rcases List.mem_append.mp hp with hpNew | hpOld
               · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hpNew; rw [hJoinSAfter]; rfl

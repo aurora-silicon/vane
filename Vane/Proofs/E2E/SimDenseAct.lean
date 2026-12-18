@@ -12,7 +12,7 @@ import Vane.Proofs.ProofHelpers
 public section
 
 /-!
-# Extended ONNX Dense Activation & InstanceNorm Simulation (`Vane.Proofs.E2E.SimDenseAct`)
+# Extended ONNX Dense Activation Simulation (`Vane.Proofs.E2E.SimDenseAct`)
 
 Proves 0-ULP simulation against `evalOnnxNodeExtended` for:
 - `lowerLeakyRelu_sim` (`LeakyRelu`, opset ≥ 6)
@@ -21,7 +21,6 @@ Proves 0-ULP simulation against `evalOnnxNodeExtended` for:
 - `lowerAbs_sim` (`Abs`, opset ≥ 6)
 - `lowerExp_sim` (`Exp`, opset ≥ 6)
 - `lowerPReLU_sim` (`PRelu`, opset ≥ 9, unidirectional broadcast)
-- `lowerInstanceNorm_sim` (`InstanceNormalization`, opset ≥ 6, 4D & 3D)
 -/
 
 namespace Vane.Proofs.E2E
@@ -36,7 +35,8 @@ open Vane.Proofs.Fp16Helpers
 open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
--- 1. Shared Constant Serialization & Binary Helpers (Reused by `SimDenseSpatial`)
+-- 1. Shared Constant Serialization & Binary Helpers (Reused by `SimDenseNorm`,
+--    `SimDenseResize`, `SimDenseConvT2D`, `SimDenseConvT1D`)
 -- ============================================================================
 
 /-- Evaluating a `CoreOp.const (.fp16 (tensorValToFp16Bytes tv))` node with shape `outSh`

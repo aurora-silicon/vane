@@ -10,11 +10,10 @@ import Vane.Proofs.ProofHelpers
 public section
 
 /-!
-# Extended ONNX Spatial Upsampling & Transposed Convolution Simulation (`Vane.Proofs.E2E.SimDenseSpatial`)
+# Extended ONNX Spatial Resize Simulation (`Vane.Proofs.E2E.SimDenseResize`)
 
 Proves 0-ULP simulation against `evalOnnxNodeExtended` for:
 - `lowerResize_sim` (`Resize`, opset ≥ 11, `"nearest"` + `"linear"`, 4D & 3D, static F32/FP16 `scales` & INT64 `sizes`)
-- `lowerConvTranspose_sim` (`ConvTranspose`, opset ≥ 1, 2D `[1, C, H, W]` & 1D `[1, C, W]`, all 3 polyphase branches)
 -/
 
 namespace Vane.Proofs.E2E
@@ -859,6 +858,8 @@ theorem lowerResize_sim
       · rw [evalNodes_onnx_eq_core_of_no_lut _ _ hNoLut]; exact hEvNds
       · exact allNonNaNExt_add_mp_act hRel hFreshEnv hNN hYNN
 
+-- ============================================================================
+-- 2. Shared Weight/Bias Constant Node Helper (Reused by `SimDenseConvT2D` & `SimDenseConvT1D`)
 -- ============================================================================
 theorem evalWBConstNodes_sim
     {baseName : String} {nv : Nat} {envCur : Env CoreQuantScalar}

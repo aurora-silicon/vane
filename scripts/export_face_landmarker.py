@@ -21,7 +21,7 @@ Example:
   python3 scripts/export_face_landmarker.py \\
     --out /tmp/m18_facelm/face_landmarker_fp16.onnx \\
     --image portrait.jpg:0.25,0.05,0.75,0.45 \\
-    --image business-person.png:0.30,0.05,0.70,0.38 \\
+    --image business_person.png:0.30,0.05,0.70,0.38 \\
     --dump-inputs-dir /tmp/m18_facelm/inputs/
   vane compile-onnx --target h17 --partition auto \\
     --model /tmp/m18_facelm/face_landmarker_fp16.onnx \\
@@ -33,10 +33,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 DEFAULT_REPO_ID = "t9749/mediapipe-face-landmarker-onnx"
 DEFAULT_FILENAME = "face_landmarks_detector.onnx"
@@ -53,6 +55,8 @@ def _align_up(n: int, align: int = DMA_LINE_BYTES) -> int:
 
 def canonicalize_fp16(arr: np.ndarray, name: str) -> np.ndarray:
     """Convert array to finite little-endian FP16 with -0.0 canonicalized to +0.0."""
+    import numpy as np
+
     arr_np = np.asarray(arr)
     arr16 = np.ascontiguousarray(np.clip(arr_np, -65504.0, 65504.0), dtype="<f2")
     if not np.all(np.isfinite(arr16)):
@@ -128,11 +132,34 @@ def convert_to_opset20_fp16(src_path: Path) -> "onnx.ModelProto":
 
 def parse_image_spec(spec: str) -> Tuple[Path, Optional[Tuple[float, float, float, float]]]:
     """Parse `path[:x0,y0,x1,y1]` CLI image specification."""
+    if Path(spec).exists():
+        return Path(spec), None
     if ":" in spec:
         p_str, box_str = spec.rsplit(":", 1)
-        parts = [float(v) for v in box_str.split(",")]
-        if len(parts) == 4:
-            return Path(p_str), (parts[0], parts[1], parts[2], parts[3])
+        if not p_str:
+            raise argparse.ArgumentTypeError(
+                f"Invalid --image spec {spec!r}: missing image path before ':'"
+            )
+        raw_parts = box_str.split(",")
+        if len(raw_parts) != 4:
+            raise argparse.ArgumentTypeError(
+                f"Invalid --image crop box in {spec!r}: expected 4 comma-separated floats "
+                f"'path:x0,y0,x1,y1', got {len(raw_parts)} field(s)"
+            )
+        try:
+            x0, y0, x1, y1 = (float(v) for v in raw_parts)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"Invalid --image crop box in {spec!r}: non-numeric coordinate ({exc})"
+            ) from exc
+        if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or not (
+            0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0
+        ):
+            raise argparse.ArgumentTypeError(
+                f"Invalid --image crop box in {spec!r}: expected finite floats with "
+                "0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1"
+            )
+        return Path(p_str), (x0, y0, x1, y1)
     return Path(spec), None
 
 
@@ -141,6 +168,8 @@ def load_face_nhwc(
     crop_box: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[np.ndarray, str]:
     """Load and crop/resize a face RGB image to [1, 256, 256, 3] float32 in [0, 1]."""
+    import numpy as np
+
     if image_path is None:
         yy, xx = np.mgrid[0:256, 0:256].astype(np.float32) / 255.0
         oval = ((xx - 0.5) ** 2 / 0.28**2 + (yy - 0.5) ** 2 / 0.36**2) < 1.0
@@ -168,6 +197,8 @@ def load_face_nhwc(
 
 
 def landmark_metrics(a_outs: Sequence[np.ndarray], b_outs: Sequence[np.ndarray]) -> dict:
+    import numpy as np
+
     lm_a = a_outs[0].astype(np.float32).reshape(478, 3)
     lm_b = b_outs[0].astype(np.float32).reshape(478, 3)
     diff = np.abs(lm_a - lm_b)
@@ -204,6 +235,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--cache-dir", type=Path, default=None, help="Optional HuggingFace download cache directory")
     ap.add_argument(
         "--image",
+        type=parse_image_spec,
         action="append",
         default=[],
         help="Face image spec `path[:x0,y0,x1,y1]` for verification/dumping",
@@ -238,6 +270,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  ops: {dict(sorted(op_counts.items()))}")
 
     if not args.skip_verify or args.dump_inputs_dir is not None:
+        import numpy as np
         import onnxruntime as ort
 
         s32 = ort.InferenceSession(str(src_path), providers=["CPUExecutionProvider"])
@@ -245,7 +278,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         in_name = s16.get_inputs()[0].name
 
         specs: List[Tuple[Optional[Path], Optional[Tuple[float, float, float, float]]]] = (
-            [parse_image_spec(s) for s in args.image] if args.image else [(None, None)]
+            list(args.image) if args.image else [(None, None)]
         )
         if args.dump_inputs_dir is not None:
             args.dump_inputs_dir.mkdir(parents=True, exist_ok=True)

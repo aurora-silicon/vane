@@ -13,12 +13,12 @@ Native M18 dense-prediction operators exercised in the compiled graph:
   - 3x `Resize` (bilinear 2x, `half_pixel`, PyTorch `cubic_coeff_a=-0.75`)
   - 1x `ConvTranspose` (2x2 stride-2 decoder upsampling)
   - 3x skip `Concat` + 54x `Conv` + 14x `Add` + 11x `HardSwish` + 10x `ReduceMean`
-    + 11x `Sigmoid` + 22x `Relu` + 10x `Mul` + 3x `Shape` + 3x `Slice` (142 ONNX nodes)
+    + 11x `Sigmoid` + 22x `Relu` + 10x `Mul` + 3x `Shape` + 3x `Slice` (145 ONNX nodes)
 
 Example:
   python3 scripts/export_selfie_segmentation.py \\
     --out /tmp/m18_selfie/selfie_seg_fp16.onnx \\
-    --image portrait.jpg --image business-person.png \\
+    --image portrait.jpg --image business_person.png \\
     --dump-inputs-dir /tmp/m18_selfie/inputs/
   vane compile-onnx --target h17 --partition auto \\
     --model /tmp/m18_selfie/selfie_seg_fp16.onnx \\
@@ -31,9 +31,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 DEFAULT_REPO_ID = "onnx-community/mediapipe_selfie_segmentation"
 DEFAULT_FILENAME = "onnx/model.onnx"
@@ -47,6 +48,8 @@ def _align_up(n: int, align: int = DMA_LINE_BYTES) -> int:
 
 def canonicalize_fp16(arr: np.ndarray, name: str) -> np.ndarray:
     """Convert array to finite little-endian FP16 with -0.0 canonicalized to +0.0."""
+    import numpy as np
+
     arr_np = np.asarray(arr)
     arr16 = np.ascontiguousarray(np.clip(arr_np, -65504.0, 65504.0), dtype="<f2")
     if not np.all(np.isfinite(arr16)):
@@ -74,6 +77,7 @@ def pack_surface_4d(arr: np.ndarray) -> bytes:
 
 def convert_to_opset20_fp16(src_path: Path) -> "onnx.ModelProto":
     """Convert pretrained Selfie Segmentation FP32 ONNX to static N=1 opset-20 FP16."""
+    import numpy as np
     import onnx
     from onnx import TensorProto, numpy_helper
 
@@ -147,6 +151,8 @@ def convert_to_opset20_fp16(src_path: Path) -> "onnx.ModelProto":
 
 def load_portrait_nchw(image_path: Optional[Path]) -> Tuple[np.ndarray, str]:
     """Load and center-crop/resize an RGB image to [1, 3, 256, 256] float32 in [0, 1]."""
+    import numpy as np
+
     if image_path is None:
         yy, xx = np.mgrid[0:256, 0:256].astype(np.float32) / 255.0
         img = np.stack(
@@ -175,6 +181,8 @@ def load_portrait_nchw(image_path: Optional[Path]) -> Tuple[np.ndarray, str]:
 
 
 def mask_metrics(a: np.ndarray, b: np.ndarray) -> dict:
+    import numpy as np
+
     af = a.astype(np.float32).ravel()
     bf = b.astype(np.float32).ravel()
     diff = np.abs(af - bf)
@@ -236,6 +244,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"  ops: {dict(sorted(op_counts.items()))}")
 
     if not args.skip_verify or args.dump_inputs_dir is not None:
+        import numpy as np
         import onnxruntime as ort
 
         s32 = ort.InferenceSession(str(src_path), providers=["CPUExecutionProvider"])
