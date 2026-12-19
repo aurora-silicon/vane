@@ -17,9 +17,10 @@ import (
 
 // EngineOptions configures device selection and surface execution mode for Engine.
 type EngineOptions struct {
-	Device       string
-	InPlace      bool
-	StreamDecode bool
+	Device                  string
+	InPlace                 bool
+	StreamDecode            bool
+	DisableExternalSurfaces bool
 }
 
 // GenerateConfig configures autoregressive generation and sampling.
@@ -656,11 +657,13 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 			ok = true
 			return e, nil
 		}
-		if extErr != nil && !isLoadCapacityErr(extErr) {
+		if extErr != nil && isFatalExternalDecodeErr(extErr) {
 			return nil, extErr
 		}
-		// Capacity error during external setup: fall back cleanly to standard loading
-		// (which may enable streamLMHead or streamDecode).
+		// Disable external surfaces after fallback (capacity, unsupported ioctl/flags,
+		// or ineligible manifest) so subsequent phase swaps do not repeatedly retry
+		// and roll back external setup.
+		e.extSupported = false
 	}
 
 	// Standard path: prepare decode chunks and bind persistent KV caches (exploiting InputSlice
@@ -1023,6 +1026,10 @@ func (e *Engine) DecodeLayersStep(tokenID int32) ([]byte, error) {
 func (e *Engine) ComputeLogits(xHidden []byte) ([]float32, error) {
 	if e == nil || e.closed {
 		return nil, errors.New("engine is closed")
+	}
+	wantBytes := SurfSpan(e.manifest.HiddenSize, 1, 1)
+	if len(xHidden) != wantBytes {
+		return nil, fmt.Errorf("ComputeLogits: xHidden len %d != expected %d", len(xHidden), wantBytes)
 	}
 	if err := e.ensureDecodePhase(); err != nil {
 		return nil, err

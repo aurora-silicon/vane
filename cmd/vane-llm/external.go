@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -103,6 +104,21 @@ func readFixedASCIIZero(buf []byte, off, width int) (string, error) {
 	return string(raw[:nul]), nil
 }
 
+func alignUpU64(n, align uint64) (uint64, bool) {
+	if align == 0 {
+		return n, true
+	}
+	rem := n % align
+	if rem == 0 {
+		return n, true
+	}
+	add := align - rem
+	if n > ^uint64(0)-add {
+		return 0, false
+	}
+	return n + add, true
+}
+
 // parseHWXSurfaceSpecs extracts physical surface directions (1=input, 2=output),
 // exact logical byte sizes (from tensor descriptors / section headers), and
 // 16 KiB-aligned allocation sizes (from __FVMLIB segment vmsize) in HWX order.
@@ -112,14 +128,14 @@ func parseHWXSurfaceSpecs(hwx []byte) ([]hwxSurfaceSpec, error) {
 	}
 	ncmds := binary.LittleEndian.Uint32(hwx[0x10:])
 	sizeofcmds := binary.LittleEndian.Uint32(hwx[0x14:])
-	cmdEnd := 32 + int(sizeofcmds)
-	if cmdEnd > len(hwx) {
+	if uint64(sizeofcmds) > uint64(len(hwx)-32) {
 		return nil, errors.New("HWX load commands exceed file length")
 	}
+	cmdEnd := 32 + int(sizeofcmds)
 
 	// Pass 1: collect exact tensor descriptor spans (n * batchStride) keyed by shortName
 	// and LC_BUF_REF (cmd=0x40) address/order -> shortName mappings, matching Vane/Hwx.lean
-	// and internal/ane/mock.go.
+	// and internal/ane/external.go.
 	tensorSpans := map[string]uint64{}
 	bufRefByAddr := map[uint64]string{}
 	var bufRefs []string
@@ -129,10 +145,11 @@ func parseHWXSurfaceSpecs(hwx []byte) ([]hwxSurfaceSpec, error) {
 			return nil, fmt.Errorf("truncated HWX load command %d", ci)
 		}
 		cmd := binary.LittleEndian.Uint32(hwx[cursor:])
-		cmdsize := int(binary.LittleEndian.Uint32(hwx[cursor+4:]))
-		if cmdsize < 8 || cursor+cmdsize > cmdEnd {
-			return nil, fmt.Errorf("invalid HWX cmdsize %d at 0x%x", cmdsize, cursor)
+		cmdsizeU := binary.LittleEndian.Uint32(hwx[cursor+4:])
+		if cmdsizeU < 8 || uint64(cmdsizeU) > uint64(cmdEnd-cursor) {
+			return nil, fmt.Errorf("invalid HWX cmdsize %d at 0x%x", cmdsizeU, cursor)
 		}
+		cmdsize := int(cmdsizeU)
 		switch {
 		case cmd == 0x40 && cmdsize >= 32:
 			addr := binary.LittleEndian.Uint64(hwx[cursor+0x10:])
@@ -150,11 +167,8 @@ func parseHWXSurfaceSpecs(hwx []byte) ([]hwxSurfaceSpec, error) {
 				shortOff := int(binary.LittleEndian.Uint32(hwx[cursor+0x7c:]))
 				if shortOff >= 0 && shortOff < cmdsize {
 					rest := hwx[cursor+shortOff : cursor+cmdsize]
-					if nul := bytes.IndexByte(rest, 0); nul > 0 {
-						shortName := string(rest[:nul])
-						if span := n * batchStride; span > 0 {
-							tensorSpans[shortName] = span
-						}
+					if nul := bytes.IndexByte(rest, 0); nul > 0 && n > 0 && batchStride > 0 && batchStride <= math.MaxUint64/n {
+						tensorSpans[string(rest[:nul])] = n * batchStride
 					}
 				}
 			}
@@ -179,15 +193,19 @@ func parseHWXSurfaceSpecs(hwx []byte) ([]hwxSurfaceSpec, error) {
 			if segname == "__FVMLIB" {
 				vmsize := binary.LittleEndian.Uint64(hwx[cursor+0x20:])
 				initprot := binary.LittleEndian.Uint32(hwx[cursor+0x3c:])
-				nsects := int(binary.LittleEndian.Uint32(hwx[cursor+0x40:]))
-				if cmdsize < 72+nsects*80 {
-					return nil, fmt.Errorf("__FVMLIB segment cmdsize %d too small for %d sections", cmdsize, nsects)
+				nsectsU := binary.LittleEndian.Uint32(hwx[cursor+0x40:])
+				if uint64(nsectsU) > uint64(cmdsize-72)/80 {
+					return nil, fmt.Errorf("__FVMLIB segment cmdsize %d too small for %d sections", cmdsize, nsectsU)
 				}
+				nsects := int(nsectsU)
 				for si := 0; si < nsects; si++ {
 					soff := cursor + 72 + si*80
 					sectName, err := readFixedASCIIZero(hwx, soff, 16)
 					if err != nil {
 						return nil, err
+					}
+					if initprot != 1 && initprot != 2 {
+						return nil, fmt.Errorf("HWX surface %d has invalid direction %d", len(specs), initprot)
 					}
 					saddr := binary.LittleEndian.Uint64(hwx[soff+0x20:])
 					sectSize := binary.LittleEndian.Uint64(hwx[soff+0x28:])
@@ -208,22 +226,29 @@ func parseHWXSurfaceSpecs(hwx []byte) ([]hwxSurfaceSpec, error) {
 					if logical == 0 {
 						logical = vmsize
 					}
+					if logical == 0 || logical > uint64(math.MaxInt) {
+						return nil, fmt.Errorf("HWX surface %d has invalid logical size %d", surfIdx, logical)
+					}
 					alloc := vmsize
 					if logical > alloc {
 						alloc = logical
 					}
+					allocAligned, okAlign := alignUpU64(alloc, ane.PageSize16K)
+					if !okAlign || allocAligned == 0 || allocAligned > uint64(math.MaxInt) {
+						return nil, fmt.Errorf("HWX surface %d alloc size %d overflows int", surfIdx, alloc)
+					}
 					specs = append(specs, hwxSurfaceSpec{
 						dir:         initprot,
 						logicalSize: int(logical),
-						allocSize:   AlignUp(int(alloc), ane.PageSize16K),
+						allocSize:   int(allocAligned),
 					})
 				}
 			}
 		}
 		cursor += cmdsize
 	}
-	if len(specs) < 2 || len(specs) > ane.MaxSurfacesAll {
-		return nil, fmt.Errorf("HWX surface count %d out of range", len(specs))
+	if len(specs) < 2 || len(specs) > ane.MaxSurfaces {
+		return nil, fmt.Errorf("HWX surface count %d out of range [2, %d]", len(specs), ane.MaxSurfaces)
 	}
 	return specs, nil
 }
@@ -330,7 +355,10 @@ func inspectSingleStageChain(path string, wantIn, wantOut []int) (*singleStageCh
 				if sl.From != "input" || sl.Index < 0 || sl.Index >= len(wantIn) {
 					return nil, nil
 				}
-				if sl.Bytes != wantIn[sl.Index] || sl.DstOffset < 0 || sl.DstOffset+sl.Bytes > inSizes[k] {
+				if sl.Bytes != wantIn[sl.Index] || sl.DstOffset < 0 || sl.DstOffset > inSizes[k]-sl.Bytes {
+					return nil, nil
+				}
+				if inPacked[sl.Index] {
 					return nil, nil
 				}
 				inPacked[sl.Index] = true
@@ -462,7 +490,7 @@ func prepareAndCheckChainExternal(
 // when InPlace execution is requested. Returns gracefully with supported=false when
 // unavailable or unsupported.
 func probeExternalSupport(tr ane.Transport, manifest *ModelManifest, opts EngineOptions) (supported bool, devPath string, chip uint32, err error) {
-	if !opts.InPlace || len(manifest.DecodeChunks) == 0 {
+	if !opts.InPlace || opts.DisableExternalSurfaces || len(manifest.DecodeChunks) == 0 {
 		return false, "", 0, nil
 	}
 	if _, ok := tr.(ane.ExternalSurfaceTransport); !ok {
@@ -1296,10 +1324,11 @@ func (e *Engine) packDecodeStepInputsDirect(tokenID int32, pos int) error {
 
 // writeDecodeNewKVFromSlices copies newly computed K/V rows from each decode chunk's
 // direct output slices into the persistent KV cache at slot pos. When a chunk enforces
-// FP16 input preconditions, each new row is read ONCE into cached Go-heap scratch and
-// validated before scattering into e.kCache/e.vCache (poisoned rows record an error in
-// e.kvInvalidErr[layer] without writing invalid bytes, blocking subsequent ExecSync calls
-// until Reset()).
+// FP16 input preconditions, each new row is read ONCE into cached Go-heap scratch,
+// validated, and written unconditionally into e.kCache/e.vCache (preserving exact byte
+// parity with non-external decode for any subsequent PrefillStep or standard fallback);
+// poisoned rows also record the first error in e.kvInvalidErr[layer], blocking
+// subsequent external ExecSync calls until Reset().
 func (e *Engine) writeDecodeNewKVFromSlices(pos int) {
 	P := e.manifest.CtxLen - 1
 	if pos >= P {
@@ -1324,9 +1353,8 @@ func (e *Engine) writeDecodeNewKVFromSlices(pos int) {
 				if e.kvInvalidErr[layer] == nil {
 					e.kvInvalidErr[layer] = err
 				}
-			} else {
-				writeKVDecodeSlotCompact(e.kCache[layer], e.kvRowScratch, pos, numKVHeads, P, headDim)
 			}
+			writeKVDecodeSlotCompact(e.kCache[layer], e.kvRowScratch, pos, numKVHeads, P, headDim)
 
 			copyKVDecodeRowCompact(e.kvRowScratch, dc.vNewSlices[k], numKVHeads, headDim)
 			e.fp16Buf1[0] = e.kvRowScratch
@@ -1334,9 +1362,8 @@ func (e *Engine) writeDecodeNewKVFromSlices(pos int) {
 				if e.kvInvalidErr[layer] == nil {
 					e.kvInvalidErr[layer] = err
 				}
-			} else {
-				writeKVDecodeSlotCompact(e.vCache[layer], e.kvRowScratch, pos, numKVHeads, P, headDim)
 			}
+			writeKVDecodeSlotCompact(e.vCache[layer], e.kvRowScratch, pos, numKVHeads, P, headDim)
 		}
 	}
 }

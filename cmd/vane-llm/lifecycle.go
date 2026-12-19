@@ -38,6 +38,14 @@ func isLoadENOMEM(err error) bool {
 	return isLoadCapacityErr(err) && errors.Is(err, syscall.ENOMEM)
 }
 
+// isFatalExternalDecodeErr reports whether an error from loadDecodePhaseExternal
+// should abort immediately instead of falling back to standard PrepareChain.
+// Missing ANE devices and unwrapped Mmap ENOMEM remain strictly fatal; capacity
+// errors and driver/ioctl compatibility errors (EOPNOTSUPP, EINVAL, etc.) fall back.
+func isFatalExternalDecodeErr(err error) bool {
+	return errors.Is(err, ane.ErrNoMatchingDevice) || (!isLoadCapacityErr(err) && errors.Is(err, syscall.ENOMEM))
+}
+
 // loadErrTagTransport wraps ane.Transport so H16Load capacity errors (ENOSPC/ENOMEM)
 // are tagged with loadCapacityError while Mmap errors remain unwrapped and strictly fatal.
 // It deliberately does NOT implement ane.ExternalSurfaceTransport; transports that
@@ -596,11 +604,12 @@ func (e *Engine) loadDecodeChains() error {
 		if err == nil && usedExt {
 			return nil
 		}
-		if err != nil && !isLoadCapacityErr(err) {
+		if err != nil && isFatalExternalDecodeErr(err) {
 			return err
 		}
-		// Capacity error on external setup: fall back cleanly to standard PrepareChain
-		// (which can also transition into streamDecode if needed).
+		// Disable external surfaces after fallback so subsequent phase swaps go
+		// directly to standard PrepareChain without repeated external retry+rollback.
+		e.extSupported = false
 	}
 
 	// Entering non-external decode fallback: subsequent standard DecodeLayersStep writes
@@ -729,12 +738,14 @@ func (e *Engine) ensurePrefillPhase() error {
 	if err == nil {
 		return nil
 	}
-	if !isLoadCapacityErr(err) {
+	if !e.decodeLoaded || (!isLoadCapacityErr(err) && !errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.ENOMEM)) {
 		return fmt.Errorf("load prefill phase: %w", err)
 	}
 
-	// Capacity limit hit while decode chains are resident: detach KV caches to heap,
-	// unload decode chains (and external surfaces), mark phaseSwappedPrefill, and retry.
+	// Capacity/memory limit hit while decode chains are resident (including Mmap ENOMEM
+	// caused by resident decode mappings): detach KV caches to heap, unload decode chains
+	// (and external surfaces), mark phaseSwappedPrefill, and retry once. Any error on the
+	// retry (including Mmap ENOMEM) remains fatal.
 	e.phaseSwappedPrefill = true
 	if e.decodeLoaded {
 		e.detachDecodeKVCaches(e.decodeGeom().kvCacheBytes)
@@ -1042,6 +1053,7 @@ func (e *Engine) ensureLMHeadChunkLoaded(ci int, activeHidden *[]byte) error {
 				return fmt.Errorf("evict lm_head chunk after capacity error for %s: %w", label, evErr)
 			}
 			if evicted {
+				e.streamLMHead = true
 				if e.maxResidentLMHead > 1 {
 					e.maxResidentLMHead--
 				}
