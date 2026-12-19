@@ -703,6 +703,90 @@ def computeRuntimeInputPackPlan (prog : AneProgram) : Except String Vane.Spec.Ru
           else none
       pure (Vane.Spec.packRuntimeInputPlanList rtDagInps hasConstSurf dummyNodes)
 
+/-- Check one axis ordering `(da, sa) <= (db, sb) <= (dc, sc)` for non-overlapping NE view writes
+    (mirrors `Vane.Verify.vNeViewAxisOrderOk`). -/
+private def neViewAxisOrderOk (rowW da sa db sb dc sc : Nat) : Bool :=
+  let okA := da <= 1 || rowW <= sa
+  let span1 := if da > 1 then da * sa else rowW
+  let okB := db <= 1 || span1 <= sb
+  let span2 := if db > 1 then db * sb else span1
+  let okC := dc <= 1 || span2 <= sc
+  okA && okB && okC
+
+/-- Non-overlapping destination stride predicate for NE view tasks
+    (mirrors `Vane.Verify.vNeViewDstNonOverlapping`). -/
+private def neViewDstNonOverlapping (rowW n nSt outC cSt h hSt : Nat) : Bool :=
+  neViewAxisOrderOk rowW h hSt outC cSt n nSt ||
+  neViewAxisOrderOk rowW outC cSt h hSt n nSt ||
+  neViewAxisOrderOk rowW h hSt n nSt outC cSt ||
+  neViewAxisOrderOk rowW n nSt h hSt outC cSt ||
+  neViewAxisOrderOk rowW outC cSt n nSt h hSt ||
+  neViewAxisOrderOk rowW n nSt outC cSt h hSt
+
+/-- Resolve a `ValueId` through `readSubviewOf` to `(rootVid, accumulatedByteOff)`. -/
+private def resolveReadAlias
+    (rsv : Array (ValueId × ValueId × Nat × Shape4D)) (v : ValueId) : ValueId × Nat :=
+  match rsv.find? fun e => e.1 == v with
+  | some (_, rootVid, off, _) => (rootVid, off)
+  | none => (v, 0)
+
+/-- Build a strided T-mode `ViewCopy` writing a `transpose` chunk directly into a `wConcat` parent
+    buffer of shape `fullOutSh` (at `outOff = 0`; the chunk's `2 * w0` offset is carried in
+    `subviewByteOff`). Returns `(newCopy, rawActualOutExt, rawKernelOutExt)` when all stride and
+    non-overlap invariants hold. -/
+private def tryBuildWConcatTransposeCopy
+    (inSh outChunkSh fullOutSh : Shape4D) (desc : DmaViewSpec) :
+    Option (ViewCopy × Nat × Nat) := Id.run do
+  if !desc.transposeCW || desc.d != 1 || desc.concatAxis?.isSome ||
+     desc.srcBaseOff != 0 || desc.dstBaseOff != 0 ||
+     inSh.n != 1 || outChunkSh.n != 1 || fullOutSh.n != 1 ||
+     outChunkSh.c != fullOutSh.c || outChunkSh.h != fullOutSh.h then
+    return none
+  let inDims := shape4DToDims inSh
+  let outDims := shape4DToDims outChunkSh
+  let some perm := Vane.Spec.matchTransposePerm? inDims outDims desc
+    | return none
+  if perm.size != 4 || perm[3]! == 3 then
+    return none
+  let aC := perm[3]!
+  let posOf (ax : Nat) : Nat := Id.run do
+    for i in [:4] do
+      if perm[i]! == ax then return i
+    return 0
+  let xArr := inSh.toArray
+  let rem : Array Nat := (#[0, 1, 2] : Array Nat).filter (fun a => a != aC)
+  if rem.size != 2 then return none
+  let (aN, aH) :=
+    if xArr[rem[0]!]! == 1 && xArr[rem[1]!]! > 1 && posOf rem[1]! < posOf 3 then
+      (rem[1]!, rem[0]!)
+    else
+      (rem[0]!, rem[1]!)
+  let tn := xArr[aN]!
+  let tc := xArr[aC]!
+  let th := xArr[aH]!
+  let tw := xArr[3]!
+  let pCp := desc.toViewCopy
+  if pCp.n != tn || pCp.c != tc || pCp.h != th || pCp.w != tw ||
+     pCp.d != 1 || !pCp.transposeCW then
+    return none
+  let ys := fullOutSh.dramStrides
+  let outNSt := if tn > 1 then ys[posOf aN]! else 0
+  let outPSt := if tw > 1 then ys[posOf 3]! else 0
+  let outRSt := if th > 1 then ys[posOf aH]! else 0
+  let outRowW := alignUp (2 * tc) dmaLineBytes
+  if !neViewDstNonOverlapping outRowW tn outNSt tw outPSt th outRSt then
+    return none
+  let rawActualOutExt := 2 * tc + (th - 1) * outRSt + (tw - 1) * outPSt + (tn - 1) * outNSt
+  let rawKernelOutExt := 2 * tw + (th - 1) * outRSt + (tc - 1) * outPSt + (tn - 1) * outNSt
+  let newCp : ViewCopy := {
+    pCp with
+    outOff := 0
+    outNStride := outNSt
+    outPlaneStride := outPSt
+    outRowStride := outRSt
+  }
+  return some (newCp, rawActualOutExt, rawKernelOutExt)
+
 /-- Run L3 bufferization, zero-copy subview resolution, exact live-interval analysis,
     `Vane.Alloc.allocate` L2 rolling/ping-pong slot packing, selective L2↔DRAM BAR 3 spilling,
     and ABI v3 single-output-surface multi-output packing on a value-semantic `AneProgram`,
@@ -803,99 +887,324 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     for (ov, _) in g.nodes[ni]!.outputs do
       prodNodeOf := prodNodeOf.push (ov, ni)
 
-  -- Detect zero-copy aliasable `concat(axis=1)` joins (e.g., SOK channel split, matmul m>16 join)
-  -- and zero-copy aliasable contiguous C-axis `slice` views!
+  -- Detect zero-copy aliasable `concat(axis=1)` joins (e.g., SOK channel split, matmul m>16 join),
+  -- zero-copy `concat(axis=3)` direct-write T-mode transpose chunks, zero-copy byte-identical
+  -- `reshape`/`matmul_pack` aliases, and generalized zero-copy contiguous C-axis `slice` views!
   let mut skippedNodes : Array Bool := Array.replicate g.nodes.size false
   -- Producer node `ni` redirected to write a subview `(parentOutVid, byteOffset, parentOutPlacement)`
   let mut prodSubviewOf : Array (Option (ValueId × Nat × Option EdgePlacementMode)) := Array.replicate g.nodes.size none
-  -- Slice output ValueId redirected to `(parentInVid, byteOffset, sliceShape)`
+  -- Optional `(ViewCopy, minDramBytes)` override for a producer node redirected into a `wConcat` parent
+  let mut prodViewOverride : Array (Option (ViewCopy × Nat)) := Array.replicate g.nodes.size none
+  -- Read-subview output ValueId redirected to `(rootVid, byteOffset, viewShape)`
   let mut readSubviewOf : Array (ValueId × ValueId × Nat × Shape4D) := #[]
   let mut sharedParents : Array ValueId := #[]
+  -- ValueIds guaranteed to contain `neNorm`-normalized fp16 values
+  let mut normedVids : Array ValueId := #[]
+  for (vid, words) in prog.staticConsts do
+    if Vane.Spec.staticWordsNeNorm (some words) then
+      normedVids := normedVids.push vid
+
+  -- Lookup physical input surface placement `(isSurf, rootSurfOff, surfH, surfW)` for a root ValueId
+  let rootSurfInfo (rootVid : ValueId) : Except String (Bool × Nat × Nat × Nat) := do
+    if !rtPlan.isPacked then
+      if rtInputs.any fun e => e.1 == rootVid then
+        let rSh ← getSh rootVid "readSubview root"
+        return (true, 0, rSh.h, rSh.w)
+    else
+      for rtIdx in rtPlan.dedicatedRtIdxs do
+        if rtInputs[rtIdx]!.1 == rootVid then
+          let rSh ← getSh rootVid "readSubview root"
+          return (true, 0, rSh.h, rSh.w)
+      if let some sl := rtPlan.packedSlots.find? fun s => s.inp.id == rootVid then
+        return (true, sl.byteOff, packedInShape.h, packedInShape.w)
+    if hasConstSurf then
+      if let some (_, slotOff) := stSlots.find? fun p => p.1.id == rootVid then
+        return (true, slotOff, constSurfShape.h, constSurfShape.w)
+    return (false, 0, 0, 0)
+
+  -- Check whether `outVid` (node `ni`) can safely alias `(rootVid, totalOff)` via `readSubviewOf`
+  -- across every downstream consumer (respecting all `Vane.Verify` surface & DMA bounds).
+  let readSubviewConsumersOk (ni : Nat) (outVid rootVid : ValueId) (totalOff : Nat) (outSh : Shape4D) :
+      Except String Bool := do
+    if rtPlan.unpackedInputIds.contains rootVid then
+      return false
+    if g.outputs.size == 1 && g.outputs[0]! == rootVid then
+      return false
+    if let some pIdx := lookupAssoc prodNodeOf rootVid then
+      let pMeta := prog.getNodeMeta pIdx
+      if pMeta.outPlacement == some .l2 || pMeta.resWin.fullH > 0 || pMeta.resWin.fullW > 0 ||
+         pMeta.stripOutputIdx?.isSome then
+        return false
+    let (isSurf, rootSurfOff, surfH, surfW) ← rootSurfInfo rootVid
+    let effOff := rootSurfOff + totalOff
+    if effOff % dmaLineBytes != 0 then
+      return false
+    let mut hasAnyConsumer := g.outputs.size >= 2 && g.outputs.contains outVid
+    for cj in [ni + 1 : g.nodes.size] do
+      let cNd := g.nodes[cj]!
+      if cNd.inputs.contains outVid then
+        hasAnyConsumer := true
+        let cMeta := prog.getNodeMeta cj
+        if cNd.inputs[0]? == some outVid && (cMeta.src1Win.fullH > 0 || cMeta.src1Win.fullW > 0) then
+          return false
+        if cNd.inputs[1]? == some outVid && (cMeta.src2Win.fullH > 0 || cMeta.src2Win.fullW > 0) then
+          return false
+        match cNd.op with
+        | .neConv _ kw _ sw .. =>
+          if isSurf then
+            let geomOk :=
+              if kw == 1 || (kw == 3 && sw == 1) then outSh.h <= surfH && outSh.w <= surfW
+              else outSh.h == surfH && outSh.w == surfW
+            let bleedOk := outSh.c <= 1 || effOff % outSh.planeStride == 0
+            if !geomOk || !bleedOk then return false
+        | .pe (.unary _) _ | .pe (.binary _ _) _ | .neAct (.act _) _ _ =>
+          if isSurf && outSh.c > 1 && effOff % outSh.planeStride != 0 then
+            return false
+        | .pe (.pool ..) _ | .pe (.reduce ..) _ | .neAct (.nePool ..) _ _ | .neAct (.channelReduce ..) _ _ =>
+          if isSurf && (effOff != 0 || outSh.h != surfH || outSh.w != surfW) then
+            return false
+        | .neMatmul _ _ _ nCols .. =>
+          if cNd.inputs[1]? == some outVid && isSurf && (surfH != 1 || surfW != nCols) then
+            return false
+        | .dmaView .. => pure ()
+    return hasAnyConsumer
 
   for ni in [:g.nodes.size] do
     let nd := g.nodes[ni]!
+    let outVid := nd.outputs[0]!.1
     match nd.op with
     | .dmaView desc lbl =>
-      if desc.aliasable then
-        match desc.concatAxis? with
-        | some 1 =>
-          -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
-          -- and is produced by an op that supports writing at an explicit `outByteOffset`
-          -- (`neConv 1x1`, `neMatmul` for `matmul_join`, `neConv 3x3` when writing to scratch,
-          -- or `pe` unary/binary ops).
-          let mut canAlias : Bool := nd.inputs.size >= 2
-          let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
-          let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
-          let outVid := nd.outputs[0]!.1
-          let isOutSurf := g.outputs.contains outVid
-          let catPlace := (prog.getNodeMeta ni).outPlacement
-          let outSh ← getSh outVid nd.name
-          let outPlaneSt := outSh.planeStride
-          let mut cCursor : Nat := 0
-          for si in [:nd.inputs.size] do
-            let iv := nd.inputs[si]!
-            if getUses iv != 1 then
-              canAlias := false
-            match lookupAssoc prodNodeOf iv with
-            | none => canAlias := false
-            | some pIdx =>
-              let pNd := g.nodes[pIdx]!
-              let pSh ← getSh iv pNd.name
-              match pNd.op with
-              | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ 1 1 false =>
+      if desc.aliasable && desc.concatAxis? == some 1 then
+        -- Zero-copy concat(axis=1) if every input has a single consumer (this concat)
+        -- and is produced by an op that supports writing at an explicit `outByteOffset`
+        -- (`neConv 1x1`, `neMatmul` for `matmul_join`, `neConv 3x3` when writing to scratch,
+        -- or `pe` unary/binary ops).
+        let mut canAlias : Bool := nd.inputs.size >= 2
+        let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
+        let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
+        let isOutSurf := g.outputs.contains outVid
+        let catPlace := (prog.getNodeMeta ni).outPlacement
+        let outSh ← getSh outVid nd.name
+        let outPlaneSt := outSh.planeStride
+        let mut cCursor : Nat := 0
+        for si in [:nd.inputs.size] do
+          let iv := nd.inputs[si]!
+          if getUses iv != 1 then
+            canAlias := false
+          match lookupAssoc prodNodeOf iv with
+          | none => canAlias := false
+          | some pIdx =>
+            let pNd := g.nodes[pIdx]!
+            let pSh ← getSh iv pNd.name
+            match pNd.op with
+            | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ 1 1 false =>
+              offsets := offsets.push (cCursor * outPlaneSt)
+              prodIdxs := prodIdxs.push pIdx
+              cCursor := cCursor + pSh.c
+            | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
+              if isOutSurf then canAlias := false
+              else
                 offsets := offsets.push (cCursor * outPlaneSt)
                 prodIdxs := prodIdxs.push pIdx
                 cCursor := cCursor + pSh.c
-              | .neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ =>
-                if isOutSurf then canAlias := false
-                else
-                  offsets := offsets.push (cCursor * outPlaneSt)
-                  prodIdxs := prodIdxs.push pIdx
-                  cCursor := cCursor + pSh.c
-              | .neMatmul _ _ _ n _ _ _ m0 _ =>
-                if lbl == "matmul_join" then
-                  let rowBN := alignUp (2 * n) dmaLineBytes
-                  offsets := offsets.push (m0 * rowBN)
-                  prodIdxs := prodIdxs.push pIdx
-                  cCursor := cCursor + pSh.c
-                else
-                  canAlias := false
-              | .pe (.unary _) _ | .pe (.binary _ _) _ =>
-                if pSh.n == 1 && outSh.n == 1 then
-                  offsets := offsets.push (cCursor * outPlaneSt)
-                  prodIdxs := prodIdxs.push pIdx
-                  cCursor := cCursor + pSh.c
-                else
-                  canAlias := false
-              | _ => canAlias := false
-          if canAlias then
+            | .neMatmul _ _ _ n _ _ _ m0 _ =>
+              if lbl == "matmul_join" then
+                let rowBN := alignUp (2 * n) dmaLineBytes
+                offsets := offsets.push (m0 * rowBN)
+                prodIdxs := prodIdxs.push pIdx
+                cCursor := cCursor + pSh.c
+              else
+                canAlias := false
+            | .pe (.unary _) _ | .pe (.binary _ _) _ =>
+              if pSh.n == 1 && outSh.n == 1 then
+                offsets := offsets.push (cCursor * outPlaneSt)
+                prodIdxs := prodIdxs.push pIdx
+                cCursor := cCursor + pSh.c
+              else
+                canAlias := false
+            | _ => canAlias := false
+        if canAlias then
+          skippedNodes := skippedNodes.set! ni true
+          sharedParents := sharedParents.push outVid
+          for k in [:prodIdxs.size] do
+            prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!, catPlace))
+      else if desc.concatAxis? == some 3 && (lbl == "concat" || lbl == "const_cat") &&
+              nd.inputs.size >= 2 && !desc.transposeCW && desc.batchN == 1 then
+        -- Zero-copy `wConcat` (axis=3, 32-aligned `w0`) direct-write aliasing for T-mode `transpose`
+        -- chunks, guarded by exact `Vane.Verify` `ane_hx_dma_tile` kernel and actual destination bounds.
+        let catMeta := prog.getNodeMeta ni
+        let outSh ← getSh outVid nd.name
+        let isOutSurf := g.outputs.contains outVid
+        let isGuaranteedDirectOutSurf := g.outputs.size == 1 && g.outputs[0]! == outVid
+        let mut canAlias : Bool :=
+          outSh.n == 1 && catMeta.outPlacement != some .l2 &&
+          catMeta.resWin.fullH == 0 && catMeta.resWin.fullW == 0 && catMeta.stripOutputIdx?.isNone
+        let mut offsets : Array Nat := Array.mkEmpty nd.inputs.size
+        let mut prodIdxs : Array Nat := Array.mkEmpty nd.inputs.size
+        let mut copies : Array ViewCopy := Array.mkEmpty nd.inputs.size
+        let mut minDrams : Array Nat := Array.mkEmpty nd.inputs.size
+        let mut wCursor : Nat := 0
+        let mut maxProdIdx : Nat := 0
+        for si in [:nd.inputs.size] do
+          if !canAlias then break
+          let iv := nd.inputs[si]!
+          if getUses iv != 1 || wCursor % 32 != 0 then
+            canAlias := false
+          else
+            match lookupAssoc prodNodeOf iv with
+            | none => canAlias := false
+            | some pIdx =>
+              let pMeta := prog.getNodeMeta pIdx
+              if skippedNodes[pIdx]! || prodSubviewOf[pIdx]!.isSome || prodIdxs.contains pIdx ||
+                 pMeta.outPlacement == some .l2 || pMeta.resWin.fullH > 0 || pMeta.resWin.fullW > 0 ||
+                 pMeta.stripOutputIdx?.isSome then
+                canAlias := false
+              else
+                let pNd := g.nodes[pIdx]!
+                let pSh ← getSh iv pNd.name
+                match pNd.op with
+                | .dmaView pDesc "transpose" =>
+                  match tryBuildWConcatTransposeCopy pDesc.inShape pSh outSh pDesc with
+                  | some (newCp, rawActExt, rawKernExt) =>
+                    let subOff := 2 * wCursor
+                    let alignedActEnd := alignUp (subOff + rawActExt) dmaLineBytes
+                    let alignedKernEnd := alignUp (subOff + rawKernExt) dmaLineBytes
+                    let covOk := isGuaranteedDirectOutSurf ||
+                      (match classifyStridedWriteCoverage newCp.n newCp.d newCp.w newCp.h newCp.c 0
+                          newCp.outNStride newCp.outDStride newCp.outPlaneStride newCp.outRowStride with
+                       | .sparse => false
+                       | _ => true)
+                    let boundsOk :=
+                      covOk &&
+                      alignedActEnd <= outSh.span &&
+                      (if isOutSurf then alignedKernEnd <= outSh.span else alignedKernEnd <= maxSegmentVmSize)
+                    if boundsOk then
+                      offsets := offsets.push subOff
+                      prodIdxs := prodIdxs.push pIdx
+                      copies := copies.push newCp
+                      minDrams := minDrams.push (max outSh.span alignedKernEnd)
+                      wCursor := wCursor + pSh.w
+                      maxProdIdx := max maxProdIdx pIdx
+                    else
+                      canAlias := false
+                  | none => canAlias := false
+                | _ => canAlias := false
+        if canAlias && wCursor == outSh.w then
+          let singleOutTailOk :=
+            if g.outputs.size == 1 && g.outputs[0]! == outVid then
+              ni == g.nodes.size - 1 &&
+              (Array.range (ni - (maxProdIdx + 1))).all fun k => skippedNodes[maxProdIdx + 1 + k]!
+            else true
+          if singleOutTailOk then
             skippedNodes := skippedNodes.set! ni true
             sharedParents := sharedParents.push outVid
             for k in [:prodIdxs.size] do
-              prodSubviewOf := prodSubviewOf.set! prodIdxs[k]! (some (outVid, offsets[k]!, catPlace))
-        | none =>
-          -- Zero-copy contiguous C-axis slice if NOT a graph output, input is a graph input surface,
-          -- and ALL consumers are `neConv 1x1 s=(1,1)`!
-          let outVid := nd.outputs[0]!.1
-          let inVid := nd.inputs[0]!
-          let inIsInputSurf :=
-            if !rtPlan.isPacked then rtInputs.any fun e => e.1 == inVid
-            else rtPlan.dedicatedRtIdxs.any fun idx => rtInputs[idx]!.1 == inVid
-          if !g.outputs.contains outVid && inIsInputSurf && desc.srcBaseOff % dmaLineBytes == 0 then
-            let mut allConsumersConv1x1 := true
-            let mut hasAnyConsumer := false
-            for cj in [ni + 1 : g.nodes.size] do
-              let cNd := g.nodes[cj]!
-              if cNd.inputs.contains outVid then
-                hasAnyConsumer := true
-                match cNd.op with
-                | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ 1 1 false => pure ()
-                | _ => allConsumersConv1x1 := false
-            if hasAnyConsumer && allConsumersConv1x1 then
+              let pk := prodIdxs[k]!
+              prodSubviewOf := prodSubviewOf.set! pk (some (outVid, offsets[k]!, catMeta.outPlacement))
+              prodViewOverride := prodViewOverride.set! pk (some (copies[k]!, minDrams[k]!))
+      else if desc.concatAxis?.isNone && (lbl == "reshape" || lbl == "matmul_pack") &&
+              nd.inputs.size == 1 && !desc.transposeCW && desc.batchN == 1 && desc.d == 1 &&
+              desc.srcBaseOff == 0 && desc.dstBaseOff == 0 then
+        -- Zero-copy byte-identical `reshape` / `matmul_pack` aliasing (`inSh.w == outSh.w`, `n == 1`)
+        let inVid := nd.inputs[0]!
+        let inSh ← getSh inVid nd.name
+        let outSh ← getSh outVid nd.name
+        let applyNorm := lbl == "matmul_pack"
+        let srcNorm := normedVids.contains inVid
+        if inSh == desc.inShape && outSh == desc.outShape &&
+           inSh.n == 1 && outSh.n == 1 && inSh.w == outSh.w &&
+           inSh.c * inSh.h == outSh.c * outSh.h && (!applyNorm || srcNorm) then
+          if !g.outputs.contains outVid || g.outputs.size >= 2 then
+            let (rootVid, rootOff) := resolveReadAlias readSubviewOf inVid
+            if ← readSubviewConsumersOk ni outVid rootVid rootOff outSh then
               skippedNodes := skippedNodes.set! ni true
-              readSubviewOf := readSubviewOf.push (outVid, inVid, desc.srcBaseOff, desc.outShape)
-        | _ => pure ()
+              readSubviewOf := readSubviewOf.push (outVid, rootVid, rootOff, outSh)
+              if (lookupAssoc prodNodeOf rootVid).isSome && !sharedParents.contains rootVid then
+                sharedParents := sharedParents.push rootVid
+          else if g.outputs.size == 1 && g.outputs[0]! == outVid &&
+                  prog.stripCount == 1 && prog.stripHeight == 0 && ni == g.nodes.size - 1 &&
+                  getUses inVid == 1 && !g.outputs.contains inVid &&
+                  (resolveReadAlias readSubviewOf inVid).1 == inVid &&
+                  !(readSubviewOf.any fun e => e.2.1 == inVid) then
+            -- Single-output graph-output `reshape`: redirect producer(s) directly to output surface
+            let outPlace := (prog.getNodeMeta ni).outPlacement
+            match lookupAssoc prodNodeOf inVid with
+            | none => pure ()
+            | some pIdx =>
+              if !skippedNodes[pIdx]! then
+                let pMeta := prog.getNodeMeta pIdx
+                let pOk :=
+                  prodSubviewOf[pIdx]!.isNone && pMeta.outPlacement != some .l2 &&
+                  pMeta.resWin.fullH == 0 && pMeta.resWin.fullW == 0 && pMeta.stripOutputIdx?.isNone &&
+                  (match g.nodes[pIdx]!.op with
+                    | .neMatmul .. => outSh.h == 1
+                    | .dmaView d _ => d.minDramBytes <= outSh.span
+                    | _ => true) &&
+                  (match prodViewOverride[pIdx]! with | some (_, minD) => minD <= outSh.span | none => true) &&
+                  (Array.range (ni - (pIdx + 1))).all fun k => skippedNodes[pIdx + 1 + k]!
+                if pOk then
+                  prodSubviewOf := prodSubviewOf.set! pIdx (some (outVid, 0, outPlace))
+                  skippedNodes := skippedNodes.set! ni true
+              else
+                let mut childProds : Array (Nat × Nat) := #[]
+                let mut maxChild : Nat := 0
+                let mut allOk := true
+                for k in [:pIdx] do
+                  if let some (pv, off, _) := prodSubviewOf[k]! then
+                    if pv == inVid then
+                      let cOk :=
+                        (match g.nodes[k]!.op with
+                          | .neMatmul .. => outSh.h == 1
+                          | .dmaView d _ => d.minDramBytes <= outSh.span
+                          | _ => true) &&
+                        (match prodViewOverride[k]! with | some (_, minD) => minD <= outSh.span | none => true)
+                      if !cOk then allOk := false
+                      childProds := childProds.push (k, off)
+                      maxChild := max maxChild k
+                if allOk && !childProds.isEmpty &&
+                   ((Array.range (ni - (maxChild + 1))).all fun k => skippedNodes[maxChild + 1 + k]!) then
+                  for (k, off) in childProds do
+                    prodSubviewOf := prodSubviewOf.set! k (some (outVid, off, outPlace))
+                  skippedNodes := skippedNodes.set! ni true
+      else if desc.concatAxis?.isNone && lbl == "slice" &&
+              nd.inputs.size == 1 && !desc.transposeCW && desc.batchN == 1 && desc.d == 1 &&
+              desc.inShape.n == 1 && desc.outShape.n == 1 && desc.dstBaseOff == 0 then
+        -- Generalized zero-copy contiguous C-axis `slice` aliasing from DRAM scratch or input surface
+        let inVid := nd.inputs[0]!
+        let inSh ← getSh inVid nd.name
+        let outSh ← getSh outVid nd.name
+        let plane := inSh.planeStride
+        let row := inSh.rowStride
+        let cp := desc.toViewCopy
+        let isContigCSlice :=
+          desc.aliasable &&
+          inSh == desc.inShape && outSh == desc.outShape &&
+          inSh.h == outSh.h && inSh.w == outSh.w &&
+          plane > 0 && desc.srcBaseOff % plane == 0 &&
+          (desc.srcBaseOff / plane) + outSh.c <= inSh.c &&
+          (if outSh.c == 1 then cp.inPlaneStride == 0 || cp.inPlaneStride == plane else cp.inPlaneStride == plane) &&
+          (if outSh.h == 1 then cp.inRowStride == 0 || cp.inRowStride == row else cp.inRowStride == row)
+        let isContigHSlice :=
+          inSh == desc.inShape && outSh == desc.outShape &&
+          inSh.c == 1 && outSh.c == 1 && outSh.h < inSh.h && inSh.w == outSh.w &&
+          row > 0 && desc.srcBaseOff % row == 0 &&
+          (desc.srcBaseOff / row) + outSh.h <= inSh.h &&
+          (if outSh.h == 1 then cp.inRowStride == 0 || cp.inRowStride == row else cp.inRowStride == row)
+        if (isContigCSlice || isContigHSlice) && (!g.outputs.contains outVid || g.outputs.size >= 2) then
+          let (rootVid, rootOff) := resolveReadAlias readSubviewOf inVid
+          let totalOff := rootOff + desc.srcBaseOff
+          if ← readSubviewConsumersOk ni outVid rootVid totalOff outSh then
+            skippedNodes := skippedNodes.set! ni true
+            readSubviewOf := readSubviewOf.push (outVid, rootVid, totalOff, outSh)
+            if (lookupAssoc prodNodeOf rootVid).isSome && !sharedParents.contains rootVid then
+              sharedParents := sharedParents.push rootVid
     | _ => pure ()
+
+    if skippedNodes[ni]! then
+      if nd.inputs.all (fun iv => normedVids.contains iv) then
+        normedVids := normedVids.push outVid
+    else
+      normedVids := normedVids.push outVid
 
   -- Expand remaining `g.nodes` into flat `PrepTask`s (expanding non-aliased `concat` into `m` `dmaView` copy tasks)
   let mut prepTasks : Array PrepTask := #[]
@@ -924,10 +1233,13 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     | .dmaView desc lbl =>
       match desc.concatAxis? with
       | some ax =>
-        -- Non-aliased concat: expand into `nd.inputs.size` `dmaView` copy tasks writing into shared `outVid`
+        -- Non-aliased concat: expand into `nd.inputs.size` `dmaView` copy tasks writing into shared parent
+        let (effParentVid, effBaseOff, effOutPlace) := match prodSubviewOf[ni]! with
+          | some (pv, off, catPlace) => (pv, off, catPlace)
+          | none => (outVid, 0, ndMeta.outPlacement)
         let inShapes := desc.concatInShapes
         let vp ← planConcat inShapes ax
-        sharedParents := sharedParents.push outVid
+        sharedParents := sharedParents.push effParentVid
         for ci in [:vp.copies.size] do
           let cp := vp.copies[ci]!
           let cpZeroOut : ViewCopy := { cp with outOff := 0 }
@@ -940,9 +1252,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             inputs := #[nd.inputs[ci]!]
             outVid := slVid
             outShape := slSh
-            parentVid? := some outVid
-            subviewByteOff := cp.outOff
-            outPlacement := ndMeta.outPlacement
+            parentVid? := some effParentVid
+            subviewByteOff := effBaseOff + cp.outOff
+            outPlacement := effOutPlace
             src1Win := s1Win
             resWin := rWin
             stripOutputIdx? := ndMeta.stripOutputIdx?
@@ -952,6 +1264,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         let (pVid?, subOff, effOutPlace) := match prodSubviewOf[ni]! with
           | some (pv, off, catPlace) => (some pv, off, catPlace)
           | none => (none, 0, ndMeta.outPlacement)
+        let (effCopy, effMinDram) := match prodViewOverride[ni]! with
+          | some (cpOv, minD) => (cpOv, max desc.minDramBytes minD)
+          | none => (desc.toViewCopy, desc.minDramBytes)
         prepTasks := prepTasks.push {
           name := nd.name
           logicalId := logicalId
@@ -961,13 +1276,13 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           outShape := outSh
           parentVid? := pVid?
           subviewByteOff := subOff
-          minDramBytes := desc.minDramBytes
+          minDramBytes := effMinDram
           outPlacement := effOutPlace
           src1Win := s1Win
           src2Win := s2Win
           resWin := rWin
           stripOutputIdx? := ndMeta.stripOutputIdx?
-          explicitViewCopy? := some desc.toViewCopy
+          explicitViewCopy? := some effCopy
         }
     | _ =>
       let (pVid?, subOff, effOutPlace) := match prodSubviewOf[ni]! with
@@ -1045,14 +1360,18 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
       let isInput := g.inputs.any fun e => e.1 == ov
       let isDupOut := (g.outputs.filter (· == ov)).size > 1
       let hasDownstream := (Array.range origTaskCount).any fun ti =>
-        origTasks[ti]!.inputs.any fun iv => iv == ov || writerOutVids.contains iv
+        origTasks[ti]!.inputs.any fun iv =>
+          let (rootIv, _) := resolveReadAlias readSubviewOf iv
+          iv == ov || rootIv == ov || writerOutVids.contains iv || writerOutVids.contains rootIv
+      let hasOutAlias := (Array.range g.outputs.size).any fun oj =>
+        oj != oi && (resolveReadAlias readSubviewOf g.outputs[oj]!).1 == ov
       let isStripped := writerIdxs.any fun ti => origTasks[ti]!.resWin.fullH > 0
       let allWritersDirectCapable := !writerIdxs.isEmpty && writerIdxs.all fun ti =>
         match origTasks[ti]!.op with
         | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ 1 1 false => true
         | .dmaView .. => true
         | _ => false
-      let canWriteDirect := isHomogeneousPack && !isInput && !isDupOut && !hasDownstream && allWritersDirectCapable
+      let canWriteDirect := isHomogeneousPack && !isInput && !isDupOut && !hasDownstream && !hasOutAlias && allWritersDirectCapable
       if canWriteDirect then
         for ti in writerIdxs do
           let pt := origTasks[ti]!
@@ -1529,8 +1848,9 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         for j in [runStart + 1 : n] do
           if !isRotNeConv j then break
           let ptj := prepTasks[j]!
-          -- Split the run on any RAW dependency (L2 or DRAM) on an earlier task in this run.
-          if runOutVids.contains ptj.inputs[0]! then break
+          -- Split the run on any RAW dependency (L2 or DRAM, including read-subview aliases) on an earlier task in this run.
+          let (rootIn0, _) := resolveReadAlias readSubviewOf ptj.inputs[0]!
+          if runOutVids.contains ptj.inputs[0]! || runOutVids.contains rootIn0 then break
           runOutVids := runOutVids.push ptj.outVid
           if let some pv := ptj.parentVid? then
             runOutVids := runOutVids.push pv
@@ -1828,7 +2148,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     -- Resolve output BufferId (single HWX output surface, subview into packed output surface, or intermediate L2/DRAM)
     let outBid ← match taskOutSurfIdx[ti]! with
       | some _ =>
-        if pt.subviewByteOff > 0 || pt.resWin.fullH > 0 || pt.resWin.fullW > 0 then
+        if pt.subviewByteOff > 0 || pt.resWin.fullH > 0 || pt.resWin.fullW > 0 || pt.outShape != hwxOutShape then
           let subBid := buffers.size
           buffers := buffers.push (.subview outSurfBufId pt.subviewByteOff pt.outShape pt.resWin)
           pure subBid

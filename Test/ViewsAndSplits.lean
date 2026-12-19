@@ -236,7 +236,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
           { id := "c0", inputs := #["rs"], op := .conv1x1 16 8 (mkM5aW1x1 16 8 3) none .relu }
         ]
       }
-      matrixVerify tgt g1.hwx g1.sections { total := 4, neConv := 1, neAct := 0, peOp := 0, neView := 3 }
+      matrixVerify tgt g1.hwx g1.sections { total := 2, neConv := 1, neAct := 0, peOp := 0, neView := 1 }
 
       let gH ← Vane.Graph.compileGraph {
         target := tgt
