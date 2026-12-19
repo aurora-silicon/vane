@@ -465,12 +465,12 @@ func (e *Engine) loadDecodePhaseExternal() (bool, error) {
 	}
 
 	if manifest.FinalNormChain != "" {
-		if plans.fnOK && (plans.decChainFN || plans.fnChainLM) {
+		if plans.fnOK && (plans.decChainFN || plans.fnBindExtOut || e.extDecodeActive) {
 			var decOut *ane.ExternalSurface
 			if plans.decChainFN && nDec > 0 {
 				decOut = e.decodeChunks[nDec-1].extOut
 			}
-			if err := e.loadFinalNormExternal(plans.fnInfo, decOut, plans.fnChainLM, plans.lmMaxInAlloc, decGeom); err != nil {
+			if err := e.loadFinalNormExternal(plans.fnInfo, decOut, plans.fnBindExtOut, plans.lmMaxInAlloc, decGeom); err != nil {
 				return true, err
 			}
 			if e.extNormedX != nil || e.extFinalNormInExt {
@@ -492,11 +492,43 @@ func (e *Engine) loadDecodePhaseExternal() (bool, error) {
 		}
 	} else if plans.decChainLM && nDec > 0 {
 		e.extLMHeadIn = e.decodeChunks[nDec-1].extOut
+		e.extDecChainLM = true
 	}
+
+	if plans.standaloneLMIn && e.extLMHeadIn == nil {
+		allocBytes := max(plans.lmMaxInAlloc, decGeom.xBytes)
+		s, err := ane.AllocateExternalSurface(e.tr, e.extDevPath, e.extChip, allocBytes, true, true)
+		if err != nil {
+			return true, fmt.Errorf("lm_head alloc shared extLMHeadIn surface: %w", err)
+		}
+		clear(s.Bytes())
+		e.extNormedX = s
+		e.extLMHeadIn = s
+		anyExtSurf = true
+	}
+
+	e.extFNChainLM = plans.fnChainLM && e.extFinalNorm && e.extNormedX != nil
 
 	useExtLM := plans.allLMOK && e.extLMHeadIn != nil
 	if useExtLM {
 		e.extLMHeadActive = true
+		e.lmAnyReqNonNaN = plans.lmReqNonNaN
+		e.lmAnyReqNeNorm = plans.lmReqNeNorm
+		e.lmHeadFP16Label = ""
+		for ci, info := range plans.lmInfos {
+			if info != nil && info.reqNeNorm {
+				e.lmHeadFP16Label = e.lmHeadChunks[ci].fp16InputLabel
+				break
+			}
+		}
+		if e.lmHeadFP16Label == "" {
+			for ci, info := range plans.lmInfos {
+				if info != nil && info.reqNonNaN {
+					e.lmHeadFP16Label = e.lmHeadChunks[ci].fp16InputLabel
+					break
+				}
+			}
+		}
 		anyExtSurf = true
 	}
 
@@ -521,6 +553,16 @@ func (e *Engine) loadDecodePhaseExternal() (bool, error) {
 				ch.outSlice = outSl
 				ch.reqNonNaN = reqNonNaN
 				ch.reqNeNorm = reqNeNorm
+				if reqNonNaN {
+					e.lmAnyReqNonNaN = true
+					if e.lmHeadFP16Label == "" {
+						e.lmHeadFP16Label = ch.fp16InputLabel
+					}
+				}
+				if reqNeNorm {
+					e.lmAnyReqNeNorm = true
+					e.lmHeadFP16Label = ch.fp16InputLabel
+				}
 			} else {
 				outBytes := SurfSpan(ch.ref.VocabCount, 1, 1)
 				label := fmt.Sprintf("lm_head_chunks[%d]", ci)
@@ -1105,5 +1147,6 @@ func (e *Engine) Close() error {
 	e.kCache = nil
 	e.vCache = nil
 	e.kvInvalidErr = nil
+	e.lmHeadReadScratch = nil
 	return firstErr
 }

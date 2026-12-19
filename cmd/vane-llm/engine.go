@@ -147,7 +147,12 @@ type Engine struct {
 	extDecodeActive    bool
 	extFinalNorm       bool
 	extFinalNormInExt  bool
+	extDecChainLM      bool
+	extFNChainLM       bool
 	extLMHeadActive    bool
+	lmAnyReqNonNaN     bool
+	lmAnyReqNeNorm     bool
+	lmHeadFP16Label    string
 	extRopeMask        *ane.ExternalSurface
 	extRopeMaskLayout  packedSurfLayout
 	extRopeCosSlice    []byte
@@ -160,6 +165,7 @@ type Engine struct {
 	finalNormReqNonNaN bool
 	finalNormReqNeNorm bool
 	extFallbackX       []byte
+	lmHeadReadScratch  []byte // reusable cached Go-heap buffer for bulk WC lm_head output readback
 
 	// Per-step timing accumulators (populated during PrefillPrompt / Generate).
 	prefillExecDur  time.Duration
@@ -481,6 +487,26 @@ func UnpackLMHeadChunk(logits []float32, chunkOut []byte, vocabStart, vocabCount
 	}
 }
 
+// unpackLMHeadChunkFromDevice streams a [1, vocabCount, 1, 1] ANE output surface from
+// Write-Combining (WC) dma-buf memory in one contiguous bulk copy into cached Go-heap
+// scratch before unpacking FP16 logits into e.logits[vocabStart : vocabStart+vocabCount].
+// This avoids vocabCount separate uncached 2-byte WC loads on ARM64.
+func (e *Engine) unpackLMHeadChunkFromDevice(chunkOut []byte, vocabStart, vocabCount int) {
+	if vocabCount <= 0 {
+		return
+	}
+	need := SurfSpan(vocabCount, 1, 1)
+	if len(chunkOut) < need {
+		need = len(chunkOut)
+	}
+	if len(e.lmHeadReadScratch) < need {
+		e.lmHeadReadScratch = make([]byte, need)
+	}
+	scratch := e.lmHeadReadScratch[:need]
+	copy(scratch, chunkOut[:need])
+	UnpackLMHeadChunk(e.logits, scratch, vocabStart, vocabCount)
+}
+
 // OpenEngine loads a model directory, validates all assets and chain surface contracts,
 // prepares persistent ANE decode chains, and pre-allocates KV-cache and step buffers.
 // Prefill chains are validated on disk and loaded lazily on first PrefillStep.
@@ -634,9 +660,13 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 		e.decodeChunks[ci] = dc
 	}
 
+	maxLMOutBytes := 0
 	e.lmHeadChunks = make([]lmHeadChunkRuntime, len(manifest.LMHeadChunks))
 	for ci, ref := range manifest.LMHeadChunks {
 		outBytes := SurfSpan(ref.VocabCount, 1, 1)
+		if outBytes > maxLMOutBytes {
+			maxLMOutBytes = outBytes
+		}
 		outBuf := make([]byte, outBytes)
 		e.lmHeadChunks[ci] = lmHeadChunkRuntime{
 			ref:            ref,
@@ -645,6 +675,9 @@ func OpenEngine(tr ane.Transport, modelPath string, opts EngineOptions) (*Engine
 			outs:           [][]byte{outBuf},
 			fp16InputLabel: fmt.Sprintf("lm_head_chunks[%d] input", ci),
 		}
+	}
+	if maxLMOutBytes > 0 {
+		e.lmHeadReadScratch = make([]byte, maxLMOutBytes)
 	}
 
 	// Fast path: external-surface zero-copy inter-chunk chaining & H16_EXEC_SYNC when supported.
