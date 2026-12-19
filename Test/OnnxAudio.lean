@@ -88,7 +88,8 @@ private def evalOnnxBytesExtendedMemoized (rawOnnx : ByteArray)
 private def checkOnnxAudio0Ulp (label : String) (rawOnnx : ByteArray)
     (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
     (outShape : List Nat)
-    (opts : CompileOnnxOpts := {}) : Except String Unit := do
+    (opts : CompileOnnxOpts := {})
+    (maxStages? : Option Nat := none) (maxTasks? : Option Nat := none) : Except String Unit := do
   if inShapes.size != inSurfs.size then
     throw s!"{label}: inShapes/inSurfs size mismatch"
   let outD ← dimsOfShape! label outShape
@@ -101,10 +102,18 @@ private def checkOnnxAudio0Ulp (label : String) (rawOnnx : ByteArray)
     let nSteps := unifiedChainStepCount chain
     if nSteps == 0 then
       throw s!"{label}/{tgt.name}: empty chain (0 stages)"
+    let mut totalTasks : Nat := 0
     for s in [:nSteps] do
       let some (hwx, info) := unifiedChainStepHwx? chain s
         | throw s!"{label}/{tgt.name}: missing step {s} HWX"
-      let _ ← verifyHwxTasksWithFootprints hwx info true
+      let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
+      totalTasks := totalTasks + fps.size
+    if let some ms := maxStages? then
+      if nSteps > ms then
+        throw s!"{label}/{tgt.name}: stage count {nSteps} exceeds budget {ms}"
+    if let some mt := maxTasks? then
+      if totalTasks > mt then
+        throw s!"{label}/{tgt.name}: task count {totalTasks} exceeds budget {mt}"
     let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
     let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
     if gotSurfs.size != 1 then
@@ -117,6 +126,22 @@ private def checkOnnxAudio0Ulp (label : String) (rawOnnx : ByteArray)
           let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
           if gv != wv then
             throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+
+private def checkOnnxAudioCompileBudget (label : String) (rawOnnx : ByteArray)
+    (maxStages : Nat) (maxTasks : Nat) (opts : CompileOnnxOpts := {}) : Except String Unit := do
+  for tgt in #[Target.h16, Target.h17] do
+    let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
+    let nSteps := unifiedChainStepCount chain
+    if nSteps == 0 || nSteps > maxStages then
+      throw s!"{label}/{tgt.name}: stage count {nSteps} out of budget 1..{maxStages}"
+    let mut totalTasks : Nat := 0
+    for s in [:nSteps] do
+      let some (hwx, info) := unifiedChainStepHwx? chain s
+        | throw s!"{label}/{tgt.name}: missing step {s} HWX"
+      let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
+      totalTasks := totalTasks + fps.size
+    if totalTasks > maxTasks then
+      throw s!"{label}/{tgt.name}: task count {totalTasks} exceeds budget {maxTasks}"
 
 private def expectAudioReject (label : String) (rawOnnx : ByteArray)
     (inSurfs : Array (Machine.Surface UInt16)) (detail : String) : Except String Unit := do
@@ -295,7 +320,8 @@ private def testPadReflect (_ : Unit) : Except String Unit := do
 -- ============================================================================
 
 private def runDilatedConv1DCase (tag : String) (inSh wSh outSh : List Nat) (withBias : Bool)
-    (attrs : Array ProtoBuilder) (seed : Nat) : Except String Unit := do
+    (attrs : Array ProtoBuilder) (seed : Nat)
+    (maxStages? : Option Nat := none) (maxTasks? : Option Nat := none) : Except String Unit := do
   let cout := outSh[1]!
   let dIn ← dimsOfShape! s!"dconv1d_{tag}" inSh
   let x := mkSurfacePattern dIn seed smallFp16Vals
@@ -308,7 +334,7 @@ private def runDilatedConv1DCase (tag : String) (inSh wSh outSh : List Nat) (wit
   let ins : Array String := if withBias then #["x", "w", "b"] else #["x", "w"]
   let nd := pbNode "Conv" "dc1d" ins #["y"] attrs
   let g := pbGraph s!"dconv1d_{tag}" #[pbVITyped "x" (toIntDims inSh)] #[pbVITyped "y" (toIntDims outSh)] inits #[nd]
-  checkOnnxAudio0Ulp s!"dconv1d_{tag}" (pbWrapModel 17 g) #[inSh] #[x] outSh
+  checkOnnxAudio0Ulp s!"dconv1d_{tag}" (pbWrapModel 17 g) #[inSh] #[x] outSh {} maxStages? maxTasks?
 
 private def testDilatedConv1D (_ : Unit) : Except String Unit := do
   -- Small general path (q = 4): win=12, k=3, d=3, p=[3, 3], with & without bias
@@ -382,7 +408,8 @@ private def testDilatedConv1D (_ : Unit) : Except String Unit := do
 -- ============================================================================
 
 private def runConvT1DAudio (tag : String) (inSh wSh outSh : List Nat) (withBias : Bool)
-    (attrs : Array ProtoBuilder) (seed : Nat) : Except String Unit := do
+    (attrs : Array ProtoBuilder) (seed : Nat)
+    (maxStages? : Option Nat := none) (maxTasks? : Option Nat := none) : Except String Unit := do
   let cout := outSh[1]!
   let dIn ← dimsOfShape! s!"convt1d_{tag}" inSh
   let x := mkSurfacePattern dIn seed smallFp16Vals
@@ -395,7 +422,7 @@ private def runConvT1DAudio (tag : String) (inSh wSh outSh : List Nat) (withBias
   let ins : Array String := if withBias then #["x", "w", "b"] else #["x", "w"]
   let nd := pbNode "ConvTranspose" "ct1d" ins #["y"] attrs
   let g := pbGraph s!"convt1d_{tag}" #[pbVITyped "x" (toIntDims inSh)] #[pbVITyped "y" (toIntDims outSh)] inits #[nd]
-  checkOnnxAudio0Ulp s!"convt1d_{tag}" (pbWrapModel 17 g) #[inSh] #[x] outSh
+  checkOnnxAudio0Ulp s!"convt1d_{tag}" (pbWrapModel 17 g) #[inSh] #[x] outSh {} maxStages? maxTasks?
 
 private def testScalableConvTranspose1D (_ : Unit) : Except String Unit := do
   -- Constant-32 blocked-flatten fast path: qConvX = 64, sx = 6 (outW = 384)
@@ -468,6 +495,98 @@ private def testIstftResBlockChain (_ : Unit) : Except String Unit := do
   checkOnnxAudio0Ulp "istft_resblock_chain" (pbWrapModel 17 g) #[inSh] #[x] outSh
 
 -- ============================================================================
+-- 6. C-as-W Contiguous 1D Lowering (0-ULP + Stage/Task Budget Assertions)
+-- ============================================================================
+
+private def testCasW1D (_ : Unit) : Except String Unit := do
+  -- (a) C-as-W Pad(reflect) with C=32 extreme FP16/subnormals ([1,0] & [3,2]) and C=128 W=160 ([1,0])
+  let dRef32 ← dimsOfShape! "casw_ref_32" [1, 32, 16]
+  let xRef32 := mkSurfacePattern dRef32 60 extremeBitFp16Vals
+  let gRef32a := pbGraph "casw_ref_c32_1_0" #[pbVITyped "x" #[1, 32, 16]] #[pbVITyped "y" #[1, 32, 17]]
+    #[pbI64RawTensor "pads" #[6] #[0, 0, 1, 0, 0, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
+  checkOnnxAudio0Ulp "casw_ref_c32_1_0" (pbWrapModel 17 gRef32a) #[[1, 32, 16]] #[xRef32] [1, 32, 17] {} (some 1) (some 16)
+
+  let gRef32b := pbGraph "casw_ref_c32_3_2" #[pbVITyped "x" #[1, 32, 16]] #[pbVITyped "y" #[1, 32, 21]]
+    #[pbI64RawTensor "pads" #[6] #[0, 0, 3, 0, 0, 2]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
+  checkOnnxAudio0Ulp "casw_ref_c32_3_2" (pbWrapModel 17 gRef32b) #[[1, 32, 16]] #[xRef32] [1, 32, 21] {} (some 1) (some 24)
+
+  let dRef128 ← dimsOfShape! "casw_ref_128" [1, 128, 160]
+  let xRef128 := mkSurfacePattern dRef128 61 extremeBitFp16Vals
+  let gRef128 := pbGraph "casw_ref_c128_w160_1_0" #[pbVITyped "x" #[1, 128, 160]] #[pbVITyped "y" #[1, 128, 161]]
+    #[pbI64RawTensor "pads" #[6] #[0, 0, 1, 0, 0, 0]]
+    #[pbNode "Pad" "p" #["x", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
+  checkOnnxAudio0Ulp "casw_ref_c128_w160_1_0" (pbWrapModel 17 gRef128) #[[1, 128, 160]] #[xRef128] [1, 128, 161] {} (some 1) (some 16)
+
+  -- (b) C-as-W Dilated Conv1D: divisible + native win % d != 0, k=3/7/11, d=3/5, C=32/128/256, dense & depthwise
+  runDilatedConv1DCase "casw_c32_w36_k3_d3" [1, 32, 36] [32, 32, 3] [1, 32, 36] true
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[3, 3]] 62 (some 1) (some 20)
+
+  runDilatedConv1DCase "casw_c32_w37_k7_d3_nondiv" [1, 32, 37] [32, 32, 7] [1, 32, 37] true
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[9, 9]] 63 (some 1) (some 24)
+
+  runDilatedConv1DCase "casw_c32_w61_k7_d5_nondiv_nobias" [1, 32, 61] [32, 32, 7] [1, 32, 61] false
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "dilations" #[5], pbAttrInts "pads" #[15, 15]] 64 (some 1) (some 24)
+
+  runDilatedConv1DCase "casw_c32_w37_k11_d3_nondiv" [1, 32, 37] [32, 32, 11] [1, 32, 37] true
+    #[pbAttrInts "kernel_shape" #[11], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[15, 15]] 65 (some 1) (some 24)
+
+  runDilatedConv1DCase "casw_c32_w37_k3_d3_dw_same" [1, 32, 37] [32, 1, 3] [1, 32, 37] true
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[3], pbAttrString "auto_pad" "SAME_UPPER", pbAttrInt "group" 32]
+    66 (some 1) (some 24)
+
+  runDilatedConv1DCase "casw_c32_w40_k3_d3_valid_nondiv" [1, 32, 40] [32, 32, 3] [1, 32, 34] false
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[3], pbAttrString "auto_pad" "VALID"] 67 (some 1) (some 24)
+
+  -- Chunked output transpose (wout = 193 > 128) + non-divisible width on C=32
+  runDilatedConv1DCase "casw_c32_w193_k7_d3_chunkw" [1, 32, 193] [32, 32, 7] [1, 32, 193] true
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[9, 9]] 68 (some 1) (some 28)
+
+  -- C=128 (single-task C transpose) + non-divisible width W=37, d=3, k=7
+  runDilatedConv1DCase "casw_c128_w37_k7_d3_nondiv" [1, 128, 37] [128, 128, 7] [1, 128, 37] true
+    #[pbAttrInts "kernel_shape" #[7], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[9, 9]] 69 (some 1) (some 24)
+
+  -- C=256 > 128 (chunked C transpose on both input and output) + non-divisible width W=13, d=3, k=3
+  runDilatedConv1DCase "casw_c256_w13_k3_d3_chunkc" [1, 256, 13] [256, 256, 3] [1, 256, 13] true
+    #[pbAttrInts "kernel_shape" #[3], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[3, 3]] 70 (some 1) (some 36)
+
+  -- (c) C-as-W Scalable ConvTranspose1D (s > 2): C=32 & C=128, s=6 & s=10, exact & trimmed outW
+  runConvT1DAudio "casw_c32_q16_s6_k12" [1, 32, 16] [32, 32, 12] [1, 32, 96] true
+    #[pbAttrInts "strides" #[6], pbAttrInts "pads" #[3, 3]] 71 (some 1) (some 20)
+
+  runConvT1DAudio "casw_c32_q16_s10_k20" [1, 32, 16] [32, 32, 20] [1, 32, 160] true
+    #[pbAttrInts "strides" #[10], pbAttrInts "pads" #[5, 5]] 72 (some 1) (some 24)
+
+  runConvT1DAudio "casw_c32_q16_s6_k11_trim" [1, 32, 16] [32, 32, 11] [1, 32, 95] true
+    #[pbAttrInts "strides" #[6], pbAttrInts "pads" #[3, 3]] 73 (some 1) (some 24)
+
+  runConvT1DAudio "casw_c128_q24_s6_k12" [1, 64, 24] [64, 128, 12] [1, 128, 144] true
+    #[pbAttrInts "strides" #[6], pbAttrInts "pads" #[3, 3]] 74 (some 1) (some 28)
+
+  -- (d) Large audio-width compile + strict HWX verify + stage/task budget checks (h16 & h17):
+  --     [1, 128, 5761] dilated Conv1D (k=7, d=3, native non-divisible width): 1 stage, <= 220 tasks
+  --     (compared to 12 stages / 2,042 tasks before C-as-W lowering).
+  let wBigD3 := pbTensorFp16Raw "w" #[128, 128, 7] (mkDetFp16Words (128 * 128 * 7) 75 smallFp16Vals)
+  let bBigD3 := pbTensorFp16Raw "b" #[128] (mkDetFp16Words 128 76 smallFp16Vals)
+  let gBigD3 := pbGraph "casw_budget_c128_w5761_k7_d3"
+    #[pbVITyped "x" #[1, 128, 5761]] #[pbVITyped "y" #[1, 128, 5761]] #[wBigD3, bBigD3]
+    #[pbNode "Conv" "dc" #["x", "w", "b"] #["y"]
+      #[pbAttrInts "kernel_shape" #[7], pbAttrInts "dilations" #[3], pbAttrInts "pads" #[9, 9]]]
+  checkOnnxAudioCompileBudget "casw_budget_c128_w5761_k7_d3" (pbWrapModel 17 gBigD3) 1 220 { partitionMode := .auto }
+
+  --     ConvTranspose1D 256->128 (s=6, k=12, W=960 -> 5760) + Pad(reflect, [1,0]) -> 5761:
+  --     <= 2 stages, <= 320 tasks (compared to 6 stages / 1,003 tasks before C-as-W lowering).
+  let wBigUp := pbTensorFp16Raw "w" #[256, 128, 12] (mkDetFp16Words (256 * 128 * 12) 77 smallFp16Vals)
+  let bBigUp := pbTensorFp16Raw "b" #[128] (mkDetFp16Words 128 78 smallFp16Vals)
+  let gBigUp := pbGraph "casw_budget_up_s6_ref"
+    #[pbVITyped "x" #[1, 256, 960]] #[pbVITyped "y" #[1, 128, 5761]]
+    #[wBigUp, bBigUp, pbI64RawTensor "pads" #[6] #[0, 0, 1, 0, 0, 0]]
+    #[pbNode "ConvTranspose" "up" #["x", "w", "b"] #["u"] #[pbAttrInts "strides" #[6], pbAttrInts "pads" #[3, 3]],
+      pbNode "Pad" "ref" #["u", "pads"] #["y"] #[pbAttrString "mode" "reflect"]]
+  checkOnnxAudioCompileBudget "casw_budget_up_s6_ref" (pbWrapModel 17 gBigUp) 2 320 { partitionMode := .auto }
+
+-- ============================================================================
 -- Suite Entry Point
 -- ============================================================================
 
@@ -477,7 +596,8 @@ public def runOnnxAudioTests (parallel : Bool := true) : IO (Array TestResult) :
     fun () => runCheck "onnx_audio_pad_reflect" testPadReflect,
     fun () => runCheck "onnx_audio_dilated_conv1d" testDilatedConv1D,
     fun () => runCheck "onnx_audio_scalable_conv_transpose_1d" testScalableConvTranspose1D,
-    fun () => runCheck "onnx_audio_istft_resblock_chain" testIstftResBlockChain
+    fun () => runCheck "onnx_audio_istft_resblock_chain" testIstftResBlockChain,
+    fun () => runCheck "onnx_audio_casw_1d" testCasW1D
   ]
 
 end OnnxAudioTests
