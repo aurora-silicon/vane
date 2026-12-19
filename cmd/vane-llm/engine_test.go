@@ -1193,11 +1193,23 @@ func TestEndToEndPrefillAndCLI(t *testing.T) {
 	rowStride := SurfRow(headDim)
 	preRow := SurfRow(prefillLen)
 
-	// Stage order: 0 = decode_chunks[0], 1 = prefill_chunks[0], 2 = lm_head_chunks[0].
+	readHWX := func(sub string) []byte {
+		b, err := os.ReadFile(filepath.Join(modelDir, sub, "stage0.hwx"))
+		if err != nil {
+			t.Fatalf("read %s/stage0.hwx: %v", sub, err)
+		}
+		return b
+	}
+	hwxDec := readHWX("dec0")
+	hwxPre := readHWX("pre0")
+	hwxLM := readHWX("lm0")
+
+	// Dispatch by HWX bytes (independent of lazy prefill load order).
 	makeTransport := func(prefillCalls, decodeCalls *int, sawPrefillKVInDecode *bool) *trackingMockTransport {
-		return newTrackingMockTransport(func(stageIdx int, inputs [][]byte, _ int) []byte {
-			switch stageIdx {
-			case 0: // decode
+		tr := newTrackingMockTransport(nil)
+		tr.hwxCompute = func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec): // decode
 				*decodeCalls++
 				// Check that KV slot 0 written by prefill (value 77.0) is present in k_cache!
 				kSlot0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[1][0:]))
@@ -1207,7 +1219,7 @@ func TestEndToEndPrefillAndCLI(t *testing.T) {
 				out := make([]byte, decTotalOut)
 				copy(out[:xDecBytes], inputs[0][:xDecBytes])
 				return out
-			case 1: // prefill
+			case bytes.Equal(hwx, hwxPre): // prefill
 				*prefillCalls++
 				out := make([]byte, preTotalOut)
 				copy(out[:xPreBytes], inputs[0][:xPreBytes])
@@ -1217,7 +1229,7 @@ func TestEndToEndPrefillAndCLI(t *testing.T) {
 				// Mark last token column (col=prefillLen-1) channel 0 with 'O' (79) so lm_head picks 'O'.
 				binary.LittleEndian.PutUint16(out[0*preRow+2*(prefillLen-1):], fp16.FromFloat32('O'))
 				return out
-			case 2: // lm_head: pick token ID equal to x[0] if 'O', else EOS (256)
+			case bytes.Equal(hwx, hwxLM): // lm_head: pick token ID equal to x[0] if 'O', else EOS (256)
 				x0 := int32(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
 				pick := int32(256)
 				if x0 == 'O' {
@@ -1233,10 +1245,11 @@ func TestEndToEndPrefillAndCLI(t *testing.T) {
 				}
 				return out
 			default:
-				t.Fatalf("unexpected stageIdx %d", stageIdx)
+				t.Fatalf("unexpected hwx len=%d", len(hwx))
 				return nil
 			}
-		})
+		}
+		return tr
 	}
 
 	// Case 1: exact multiple of prefillLen (4 tokens -> 2 prefill steps, 0 tail decode steps, then 'K' -> EOS).
@@ -2032,7 +2045,7 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 
 	// Subtest 4: Non-ENOSPC errors must never be masked by ENOSPC fallback paths and must leak 0 handles.
 	t.Run("non_enospc_passthrough", func(t *testing.T) {
-		// Case 4a: non-ENOSPC error on prefill_chunks[1] during OpenEngine propagates directly.
+		// Case 4a: non-ENOSPC error on prefill_chunks[1] during lazy ensurePrefillPhase propagates directly.
 		{
 			var ctr runCounters
 			tr := makeTransport(0, &ctr)
@@ -2046,8 +2059,18 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 				}
 				return nil
 			}
-			if _, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true}); !errors.Is(err, syscall.EIO) {
+			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine with lazy prefill: %v", err)
+			}
+			if preLoads != 0 {
+				t.Fatalf("expected 0 eager prefill loads during OpenEngine, got %d", preLoads)
+			}
+			if err := eng.ensurePrefillPhase(); !errors.Is(err, syscall.EIO) {
 				t.Fatalf("expected EIO from prefill_chunks[1] not masked as ENOSPC, got %v", err)
+			}
+			if err := eng.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
 			}
 			tr.assertZeroLeaks(t)
 		}
@@ -2112,8 +2135,9 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 		}
 	})
 
-	// Subtest 5: ENOMEM on LOAD (host RAM pressure on 16 GB machines) while eager prefill is
-	// resident falls back to phase-swapped prefill exactly like ENOSPC, with 0 leaked handles.
+	// Subtest 5: ENOMEM on LOAD (host RAM pressure on 16 GB machines) triggers lazy
+	// phase-swapped prefill, streamDecode, and/or streamLMHead with 0 leaked handles,
+	// while persistent ENOMEM that cannot fit even after all evictions surfaces as ENOMEM.
 	t.Run("enomem_falls_back_to_phase_swapped_prefill", func(t *testing.T) {
 		prompt := []int32{64, 64, 64, 64, 64}
 		assertNoPrefillResident := func(t *testing.T, tr *trackingMockTransport) {
@@ -2138,15 +2162,19 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 			}
 		}
 		cases := []struct {
-			name string
-			hook func(int, []byte) error
+			name             string
+			hook             func(int, []byte) error
+			wantOpenSwap     bool
+			wantOpenStreamLM bool
+			wantOpenStreamDC bool
 		}{
-			// prefill_chunks[0] is loaded, prefill_chunks[1] hits ENOMEM mid-eager-load.
-			{"eager_prefill_chunk_1", failOnce(hwxPre, 2)},
-			// Both prefill chunks are resident, final_norm_chain hits ENOMEM once.
-			{"final_norm_with_prefill_resident", failOnce(hwxFN, 1)},
-			// Both prefill chunks are resident, lm_head_chunks[1] hits ENOMEM once.
-			{"lm_head_1_with_prefill_resident", failOnce(hwxLM1, 1)},
+			// Prefill is lazy: OpenEngine loads only decode+final_norm+lm_head, then
+			// PrefillStep hits ENOMEM on prefill_chunks[1] and switches to phase-swapped prefill.
+			{"lazy_prefill_chunk_1", failOnce(hwxPre, 2), false, false, false},
+			// final_norm_chain hits ENOMEM once during OpenEngine -> enters streamDecode + phase-swapped prefill.
+			{"final_norm_enomem_enters_stream_decode", failOnce(hwxFN, 1), true, false, true},
+			// lm_head_chunks[1] hits ENOMEM once during OpenEngine -> enters streamLMHead + phase-swapped prefill.
+			{"lm_head_1_enomem_enters_stream_lm_head", failOnce(hwxLM1, 1), true, true, false},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2157,15 +2185,21 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 				if err != nil {
 					t.Fatalf("OpenEngine after ENOMEM: %v", err)
 				}
-				if !eng.phaseSwappedPrefill || eng.prefillLoaded || eng.streamLMHead {
-					t.Fatalf("expected phaseSwappedPrefill=true prefillLoaded=false streamLMHead=false; got %v, %v, %v",
-						eng.phaseSwappedPrefill, eng.prefillLoaded, eng.streamLMHead)
+				if eng.phaseSwappedPrefill != tc.wantOpenSwap || eng.prefillLoaded || eng.streamLMHead != tc.wantOpenStreamLM || eng.streamDecode != tc.wantOpenStreamDC {
+					t.Fatalf("after OpenEngine: got phaseSwappedPrefill=%v prefillLoaded=%v streamLMHead=%v streamDecode=%v; want %v, false, %v, %v",
+						eng.phaseSwappedPrefill, eng.prefillLoaded, eng.streamLMHead, eng.streamDecode,
+						tc.wantOpenSwap, tc.wantOpenStreamLM, tc.wantOpenStreamDC)
 				}
 				assertNoPrefillResident(t, tr)
 				res, err := eng.Generate(prompt, GenerateConfig{MaxTokens: 8, Sample: SampleParams{Temp: 0}}, nil)
 				if err != nil {
 					t.Fatalf("Generate after ENOMEM fallback: %v", err)
 				}
+				if !eng.phaseSwappedPrefill || eng.prefillLoaded {
+					t.Fatalf("after Generate: expected phaseSwappedPrefill=true prefillLoaded=false; got %v, %v",
+						eng.phaseSwappedPrefill, eng.prefillLoaded)
+				}
+				assertNoPrefillResident(t, tr)
 				if res.Text != "ABCD" || !ctr.sawKV || ctr.prefillCalls != 4 {
 					t.Fatalf("phase-swapped run mismatch: text=%q sawKV=%v prefillCalls=%d", res.Text, ctr.sawKV, ctr.prefillCalls)
 				}
@@ -2176,7 +2210,7 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 			})
 		}
 
-		// ENOMEM that persists after prefill is dropped surfaces as ENOMEM with 0 leaks.
+		// ENOMEM that persists after all evictions surfaces as ENOMEM with 0 leaks.
 		t.Run("persistent_enomem_propagates", func(t *testing.T) {
 			var ctr runCounters
 			tr := makeTransport(0, &ctr)
@@ -2192,10 +2226,10 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 			tr.assertZeroLeaks(t)
 		})
 
-		// Persistent ENOMEM on lm_head_chunks[1] (ci > 0) is retried once after prefill is
-		// dropped, then returned as ENOMEM. Only ENOSPC switches lm_head to on-demand streaming,
-		// so OpenEngine must fail instead of succeeding in streaming mode, with 0 leaks.
-		t.Run("persistent_enomem_on_lm_head_1_does_not_stream", func(t *testing.T) {
+		// Persistent ENOMEM on lm_head_chunks[1] (ci > 0) enters streamLMHead at OpenEngine,
+		// then during Generate exhausts lm_head and streamDecode evictions before propagating
+		// ENOMEM (not ENOSPC) cleanly with 0 leaks.
+		t.Run("persistent_enomem_on_lm_head_1_propagates_after_stream_fallback", func(t *testing.T) {
 			var ctr runCounters
 			tr := makeTransport(0, &ctr)
 			lm1Loads := 0
@@ -2207,14 +2241,28 @@ func TestENOSPCPhaseSwapAndStreamLMHead(t *testing.T) {
 				return nil
 			}
 			eng, err := OpenEngine(tr, modelDir, EngineOptions{InPlace: true})
-			if eng != nil {
-				t.Fatalf("OpenEngine returned an engine (streamLMHead=%v) despite persistent ENOMEM on lm_head_chunks[1]", eng.streamLMHead)
+			if err != nil {
+				t.Fatalf("OpenEngine should enter streamLMHead on lm_head_chunks[1] LOAD ENOMEM: %v", err)
 			}
+			if !eng.streamLMHead || !eng.phaseSwappedPrefill {
+				t.Fatalf("expected streamLMHead=true phaseSwappedPrefill=true, got %v, %v",
+					eng.streamLMHead, eng.phaseSwappedPrefill)
+			}
+			if lm1Loads != 1 {
+				t.Fatalf("expected 1 lm_head_chunks[1] LOAD attempt during OpenEngine, got %d", lm1Loads)
+			}
+			_, err = eng.Generate(prompt, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
 			if !errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.ENOSPC) {
 				t.Fatalf("expected ENOMEM (not ENOSPC) when lm_head_chunks[1] never fits, got %v", err)
 			}
-			if lm1Loads != 2 {
-				t.Fatalf("expected lm_head_chunks[1] LOAD with prefill resident and once more after dropping prefill (2), got %d", lm1Loads)
+			if !eng.streamDecode {
+				t.Fatalf("expected persistent lm_head_chunks[1] LOAD ENOMEM to also attempt streamDecode fallback before failing")
+			}
+			if lm1Loads <= 2 {
+				t.Fatalf("expected multiple lm_head_chunks[1] retry attempts across lm_head + streamDecode evictions, got %d", lm1Loads)
+			}
+			if err := eng.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
 			}
 			tr.assertZeroLeaks(t)
 		})

@@ -145,6 +145,7 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	topP := fs.Float64("top-p", 0.95, "Nucleus (top-p) sampling threshold")
 	seed := fs.Int64("seed", 42, "Deterministic PRNG seed for stochastic sampling")
 	inPlace := fs.Bool("in-place", true, "Use mmap in-place ANE surface execution")
+	streamDecode := fs.Bool("stream-decode", false, "Allow on-demand decode chunk streaming when decode chunks exceed ANE aperture or memory")
 	device := fs.String("device", "", "Explicit /dev/accel/accel* device path (empty auto-discovers)")
 	dumpLogits := fs.String("dump-logits", "", "Optional output path for final float32 little-endian logits")
 	asJSON := fs.Bool("json", false, "Emit structured JSON summary to stdout instead of streaming text")
@@ -210,8 +211,9 @@ func runCLI(args []string, tr ane.Transport, stdout, stderr io.Writer) int {
 	}
 
 	eng, err := OpenEngine(tr, *modelDir, EngineOptions{
-		Device:  *device,
-		InPlace: *inPlace,
+		Device:       *device,
+		InPlace:      *inPlace,
+		StreamDecode: *streamDecode,
 	})
 	if err != nil {
 		if errors.Is(err, ane.ErrNoMatchingDevice) {
