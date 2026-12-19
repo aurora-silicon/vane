@@ -4717,7 +4717,62 @@ private theorem init_dag_progState_packed
     · exact liveStateMatch_staticSlots xs hIdNd hInPos hConstSpan hStLoc
         (readBuf_inputSurf_of_mem (outs := st0.outputs) hInNdList hConstPairMem) v reg d normed hmSt
 
-private theorem init_dag_progState
+theorem initDagLoc_inputSurf {inputsNormed : Bool}
+    {ins : List ValidatedSurface} {inps : List DagAneInput} {nodes : List DagAneNode}
+    {loc : LiveLocMap} (h : initDagLoc inputsNormed ins inps nodes = .ok loc) :
+    ∀ v reg d n, (v, reg, d, n) ∈ loc → ∃ addr span, reg.target = .inputSurf addr span := by
+  unfold initDagLoc at h
+  refine eguard h fun _ h1 => ?_
+  cases hP : (packRuntimeInputPlan inps nodes).isPacked with
+  | false =>
+    simp only [hP, Bool.not_false, ↓reduceIte] at h1
+    cases hSt : (inps.filter (·.isStatic)).isEmpty with
+    | true =>
+      simp only [hSt, ↓reduceIte] at h1
+      intro v reg d n hm
+      obtain ⟨s, _, rfl, _⟩ := (initRuntimeDagLoc_props h1).2.2 v reg d n hm
+      exact ⟨s.sect.addr, s.span.toNat, rfl⟩
+    | false =>
+      simp only [hSt, Bool.false_eq_true, ↓reduceIte] at h1
+      refine eguardBeq h1 fun _ h2 => ereqSome h2 fun constSurf _ h3 =>
+        eguardBeq h3 fun _ h4 => ebind2 h4 fun rtLoc stLoc hRt hStL hPure => ?_
+      cases hPure
+      intro v reg d n hm
+      rcases List.mem_append.mp hm with hmR | hmS
+      · obtain ⟨s, _, rfl, _⟩ := (initRuntimeDagLoc_props hRt).2.2 v reg d n hmR
+        exact ⟨s.sect.addr, s.span.toNat, rfl⟩
+      · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, rfl, _⟩ := initStaticDagLoc_props hStL v reg d n hmS
+        exact ⟨constSurf.sect.addr, constSurf.span.toNat, rfl⟩
+  | true =>
+    simp only [hP, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h1
+    refine eguardBeq h1 fun _ h2 => ereqSome h2 fun packedSurf _ h3 =>
+      eguardBeq h3 fun _ h4 => ebind2 h4 fun dedLoc packLoc hDed hPack h5 => ?_
+    cases hSt : (inps.filter (·.isStatic)).isEmpty with
+    | true =>
+      simp only [hSt, ↓reduceIte] at h5; cases h5
+      intro v reg d n hm
+      rcases List.mem_append.mp hm with hmD | hmP
+      · obtain ⟨_, _, hProp⟩ := initDedicatedRuntimeDagLoc_props hDed
+        obtain ⟨_, _, _, _, _, rfl, _⟩ := hProp v reg d n hmD
+        exact ⟨_, _, rfl⟩
+      · obtain ⟨_, _, _, _, _, _, rfl, _⟩ := initPackedRuntimeDagLoc_props hPack v reg d n hmP
+        exact ⟨packedSurf.sect.addr, packedSurf.span.toNat, rfl⟩
+    | false =>
+      simp only [hSt, Bool.false_eq_true, ↓reduceIte] at h5
+      refine ereqSome h5 fun constSurf _ h6 => eguardBeq h6 fun _ h7 => ebind h7 fun stLoc hStL hPure => ?_
+      cases hPure
+      intro v reg d n hm
+      rcases List.mem_append.mp hm with hmDP | hmS
+      · rcases List.mem_append.mp hmDP with hmD | hmP
+        · obtain ⟨_, _, hProp⟩ := initDedicatedRuntimeDagLoc_props hDed
+          obtain ⟨_, _, _, _, _, rfl, _⟩ := hProp v reg d n hmD
+          exact ⟨_, _, rfl⟩
+        · obtain ⟨_, _, _, _, _, _, rfl, _⟩ := initPackedRuntimeDagLoc_props hPack v reg d n hmP
+          exact ⟨packedSurf.sect.addr, packedSurf.span.toNat, rfl⟩
+      · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, rfl, _⟩ := initStaticDagLoc_props hStL v reg d n hmS
+        exact ⟨constSurf.sect.addr, constSurf.span.toNat, rfl⟩
+
+theorem init_dag_progState
     {info : HwxInfo} {out0 : ValidatedSurface} {inputs : Array DagAneInput}
     {nodes : List DagAneNode} {inputsNormed : Bool} {loc0 : LiveLocMap}
     (xs : (i : Fin (runtimeDagInputs inputs).size) → Tensor UInt16 (runtimeDagInputs inputs)[i].dims)

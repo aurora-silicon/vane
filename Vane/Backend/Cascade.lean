@@ -924,43 +924,82 @@ def unrollRollingHaloCascade (prog : AneProgram) (hOut : Nat) : Except String An
 -- W/Sequence Stripping for `H = 1, W = seq_len` Blocks (`stripAxis = 3`)
 -- ============================================================================
 
+/-- `true` iff `u` is NOT an IEEE-754 binary16 NaN bit pattern (exponent `0x1f`, non-zero fraction). -/
+@[expose] def f16NotNaN (u : UInt16) : Bool :=
+  !((u &&& 0x7c00) == 0x7c00 && (u &&& 0x03ff) != 0)
+
 /-- Check whether an `AneProgram` is a pointwise `H = 1, W = seq_len` block eligible for
-    64B-aligned W/sequence stripping (`stripW % 32 == 0`). -/
+    64B-aligned W/sequence stripping (`stripW % 32 == 0`), including `[1, C, 1, 1]` / `[1, 1, 1, 1]`
+    broadcast operands and bundled static constants. -/
 def checkWStripEligible (prog : AneProgram) : Except String (Nat × Nat) := do
-  if !prog.staticConsts.isEmpty then
-    throw "W-strip ineligible: static constant inputs are not supported by W-strip fusion"
-  if prog.graph.inputs.size > 3 then
-    throw "W-strip ineligible: packed runtime inputs (> 3) are not supported by W-strip fusion"
   let g := prog.graph
+  let isStaticVid (v : ValueId) : Bool := prog.staticConsts.any fun p => p.1 == v
+  let mut rtCount : Nat := 0
+  let mut hasStatic : Bool := false
+  for (iv, _, _) in g.inputs do
+    if isStaticVid iv then
+      hasStatic := true
+    else
+      if hasStatic then
+        throw "W-strip ineligible: runtime inputs must precede static constant inputs"
+      rtCount := rtCount + 1
+  let availRt := if hasStatic then 2 else 3
+  if rtCount > availRt then
+    throw "W-strip ineligible: packed runtime inputs are not supported by W-strip fusion"
   let m := g.nodes.size
   if m == 0 then
     throw "W-strip ineligible: graph has 0 nodes"
+  if g.outputs.isEmpty then
+    throw "W-strip ineligible: graph has 0 outputs"
   for i in [:g.outputs.size] do
     for j in [i + 1 : g.outputs.size] do
       if g.outputs[i]! == g.outputs[j]! then
         throw "W-strip ineligible: duplicate graph output ValueIds"
   let shMap ← buildShapeMap g
-  let in0Sh ← lookupShape shMap g.inputs[0]!.1 "in0"
-  if in0Sh.h != 1 || in0Sh.w <= 32 then
-    throw s!"W-strip ineligible: requires H=1 and W>32, got {in0Sh.h}x{in0Sh.w}"
-  let wFull := in0Sh.w
+  let out0Sh ← lookupShape shMap g.outputs[0]! "out0"
+  if out0Sh.h != 1 || out0Sh.w <= 32 then
+    throw s!"W-strip ineligible: requires H=1 and W>32, got {out0Sh.h}x{out0Sh.w}"
+  let wFull := out0Sh.w
+  for oi in [:g.outputs.size] do
+    let osh ← lookupShape shMap g.outputs[oi]! s!"output[{oi}]"
+    if osh.h != 1 || osh.w != wFull then
+      throw s!"W-strip ineligible: output[{oi}] shape ({osh.h}x{osh.w}) != (1x{wFull})"
+  let mut hasFullWInput : Bool := false
   for (iv, nm, _) in g.inputs do
     let s ← lookupShape shMap iv nm
-    if s.h != 1 || s.w != wFull then
-      throw s!"W-strip ineligible: input '{nm}' shape ({s.h}x{s.w}) != (1x{wFull})"
+    if s.h != 1 || (s.w != wFull && s.w != 1) then
+      throw s!"W-strip ineligible: input '{nm}' shape ({s.h}x{s.w}) must be (1x{wFull}) or (1x1)"
+    if s.w == wFull then
+      hasFullWInput := true
+      if isStaticVid iv then
+        let some (_, words) := prog.staticConsts.find? fun p => p.1 == iv
+          | throw s!"W-strip ineligible: static input '{nm}' missing payload"
+        if !words.all f16NotNaN then
+          throw s!"W-strip ineligible: full-width static input '{nm}' contains NaN"
+  if !hasFullWInput then
+    throw "W-strip ineligible: graph has no full-width (1xW) input"
   for nd in g.nodes do
     let outSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
-    if outSh.h != 1 || outSh.w != wFull then
-      throw s!"W-strip ineligible: node '{nd.name}' output shape ({outSh.h}x{outSh.w}) != (1x{wFull})"
+    if outSh.h != 1 || (outSh.w != wFull && outSh.w != 1) then
+      throw s!"W-strip ineligible: node '{nd.name}' output shape ({outSh.h}x{outSh.w}) must be (1x{wFull}) or (1x1)"
     match nd.op with
-    | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ 1 1 false => pure ()
-    | .pe (.unary _) _ => pure ()
+    | .neConv 1 1 1 1 .same _ _ _ _ _ _ _ _ _ 1 1 false =>
+      let inSh ← lookupShape shMap nd.inputs[0]! nd.name
+      if inSh.h != 1 || inSh.w != outSh.w then
+        throw s!"W-strip ineligible: neConv '{nd.name}' input shape ({inSh.h}x{inSh.w}) != output (1x{outSh.w})"
+    | .pe (.unary _) _ =>
+      let inSh ← lookupShape shMap nd.inputs[0]! nd.name
+      if inSh.h != 1 || inSh.w != outSh.w then
+        throw s!"W-strip ineligible: unary '{nd.name}' input shape ({inSh.h}x{inSh.w}) != output (1x{outSh.w})"
     | .pe (.binary _ _) _ =>
       let s1 ← lookupShape shMap nd.inputs[0]! nd.name
       let s2 ← lookupShape shMap nd.inputs[1]! nd.name
-      if s1.h != 1 || s1.w != wFull || s2.h != 1 || s2.w != wFull then
-        throw s!"W-strip ineligible: node '{nd.name}' broadcast pe2 not supported"
-    | .neAct (.act _) _ _ => pure ()
+      if s1.h != 1 || (s1.w != wFull && s1.w != 1) || s2.h != 1 || (s2.w != wFull && s2.w != 1) then
+        throw s!"W-strip ineligible: binary '{nd.name}' operand shapes ({s1.h}x{s1.w}, {s2.h}x{s2.w}) must be 1x{wFull} or 1x1"
+    | .neAct (.act _) _ _ =>
+      let inSh ← lookupShape shMap nd.inputs[0]! nd.name
+      if inSh.h != 1 || inSh.w != outSh.w then
+        throw s!"W-strip ineligible: neAct '{nd.name}' input shape ({inSh.h}x{inSh.w}) != output (1x{outSh.w})"
     | _ =>
       throw s!"W-strip ineligible: op on node '{nd.name}' not pointwise along W"
   let anyKern := g.nodes.any fun nd => nd.op.usesKernel
@@ -968,8 +1007,10 @@ def checkWStripEligible (prog : AneProgram) : Except String (Nat × Nat) := do
   pure (wFull, maxTasks)
 
 /-- Unroll a pointwise `H = 1, W = seq_len` block into interleaved 64B-aligned W strips
-    using `dmaView` input slices (`Surface -> L2`) and output stitches (`L2 -> Surface`)
-    so all intermediate compute layers stay 100% L2-resident (`scratchBytes == 0`)! -/
+    using `dmaView` input slices (`Surface -> L2`) for full-width (`w == wFull`) inputs,
+    direct surface reads for `[1, C, 1, 1]` / `[1, 1, 1, 1]` broadcast & static constant
+    inputs, and output stitches (`L2 -> Surface`), keeping all strip-local compute layers
+    100% L2-resident (`scratchBytes == 0`)! -/
 def unrollWStripCascade (prog : AneProgram) (stripW : Nat) : Except String AneProgram := do
   let (wFull, maxTasks) ← checkWStripEligible prog
   if stripW == 0 || stripW % 32 != 0 then
@@ -979,12 +1020,19 @@ def unrollWStripCascade (prog : AneProgram) (stripW : Nat) : Except String AnePr
   let sCount := ceilDiv wFull stripW
   if sCount <= 1 then
     return prog
-  -- Each strip emits: (#inputs slice views) + m compute nodes + (#outputs stitch views)
-  let tasksPerStrip := g.inputs.size + m + g.outputs.size
+  let shMap ← buildShapeMap g
+  let mut inIsFullW : Array Bool := Array.mkEmpty g.inputs.size
+  let mut numSlicedInps : Nat := 0
+  for (inVid, inNm, _) in g.inputs do
+    let inSh ← lookupShape shMap inVid inNm
+    let isFull := inSh.w == wFull
+    inIsFullW := inIsFullW.push isFull
+    if isFull then numSlicedInps := numSlicedInps + 1
+  -- Each strip emits: (#full-width sliced inputs) + m compute nodes + (#outputs stitch views)
+  let tasksPerStrip := numSlicedInps + m + g.outputs.size
   if sCount * tasksPerStrip > maxTasks then
     throw s!"W-strip width {stripW} expands to {sCount * tasksPerStrip} tasks, exceeding limit {maxTasks}"
 
-  let shMap ← buildShapeMap g
   let pm := buildProducerMap g
   let mut nextVid : ValueId := g.inputs.foldl (fun acc e => max acc (e.1 + 1)) 0
   let mut newNodes : Array (IRNode AneOp) := Array.mkEmpty (sCount * tasksPerStrip)
@@ -994,29 +1042,33 @@ def unrollWStripCascade (prog : AneProgram) (stripW : Nat) : Except String AnePr
   for s in [:sCount] do
     let (w0, w1) := stripOutBand wFull stripW s
     let curW := w1 - w0
-    -- 1. Slice each graph input along W [w0, w1) via dmaView (Surface -> L2!)
+    -- 1. Slice each full-width graph input along W [w0, w1) via dmaView (Surface -> L2!);
+    --    W-broadcast (w == 1) runtime/static inputs stay directly on their input surface!
     let mut slicedInVids : Array ValueId := Array.mkEmpty g.inputs.size
     for ii in [:g.inputs.size] do
       let (inVid, inNm, _) := g.inputs[ii]!
-      let inSh ← lookupShape shMap inVid inNm
-      let vpSlice ← planSlice inSh #[0, 0, 0, w0] #[1, inSh.c, 1, w1] #[1, 1, 1, 1]
-      let sv := nextVid; nextVid := nextVid + 1
-      newNodes := newNodes.push {
-        name := s!"{inNm}_wslice_s{s}"
-        op := .dmaView (dmaViewSpecFromPlan inSh vpSlice) "w_slice"
-        inputs := #[inVid]
-        outputs := #[(sv, shape4DToTensorType vpSlice.outShape)]
-      }
-      newMeta := newMeta.push { logicalId := inNm, outPlacement := some .l2 }
-      slicedInVids := slicedInVids.push sv
+      if inIsFullW[ii]! then
+        let inSh ← lookupShape shMap inVid inNm
+        let vpSlice ← planSlice inSh #[0, 0, 0, w0] #[1, inSh.c, 1, w1] #[1, 1, 1, 1]
+        let sv := nextVid; nextVid := nextVid + 1
+        newNodes := newNodes.push {
+          name := s!"{inNm}_wslice_s{s}"
+          op := .dmaView (dmaViewSpecFromPlan inSh vpSlice) "w_slice"
+          inputs := #[inVid]
+          outputs := #[(sv, shape4DToTensorType vpSlice.outShape)]
+        }
+        newMeta := newMeta.push { logicalId := inNm, outPlacement := some .l2 }
+        slicedInVids := slicedInVids.push sv
+      else
+        slicedInVids := slicedInVids.push inVid
 
-    -- 2. Emit all m compute layers on width `curW` in L2
+    -- 2. Emit all m compute layers on strip width `curW` (preserving `w == 1` broadcast nodes) in L2
     let mut stripVidMap : Array ValueId := Array.replicate m 0
     for l in [:m] do
       let nd := g.nodes[l]!
       let origMeta := prog.getNodeMeta l
       let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
-      let stripOutSh : Shape4D := { origOutSh with w := curW }
+      let stripOutSh : Shape4D := if origOutSh.w == wFull then { origOutSh with w := curW } else origOutSh
       let newInps : Array ValueId := nd.inputs.map fun iv =>
         match lookupProd pm iv with
         | some (.inl ii) => slicedInVids[ii]!
@@ -1080,6 +1132,49 @@ def unrollWStripCascade (prog : AneProgram) (stripW : Nat) : Except String AnePr
     stripHeight := stripW
     stripAxis := 3
   }
+
+/-- Choose `(minW, bestW)` for W-strip cascading: `minW` is the smallest 32-aligned width within
+    the hardware task limit, and `bestW ∈ [minW, wFull)` is the largest 32-aligned width whose
+    estimated strip L2 footprint (including `w_slice` L2 buffers) fits inside 2 MiB L2. -/
+def chooseAutoWStripBounds (prog : AneProgram) (wFull maxTasks : Nat) : Option (Nat × Nat) :=
+  match buildShapeMap prog.graph with
+  | .error _ => none
+  | .ok shMap => Id.run do
+    let mut numSliced : Nat := 0
+    for (inVid, _, _) in prog.graph.inputs do
+      if let some (_, s) := shMap.find? (fun p => p.1 == inVid) then
+        if s.w == wFull then
+          numSliced := numSliced + 1
+    let tasksPerStrip := numSliced + prog.graph.nodes.size + prog.graph.outputs.size
+    let maxStrips := maxTasks / max 1 tasksPerStrip
+    if maxStrips <= 1 then
+      return none
+    let minW := alignUp (ceilDiv wFull maxStrips) 32
+    if minW >= wFull then
+      return none
+    let fitsAt (curW : Nat) : Bool := Id.run do
+      let wShMap := shMap.map fun (v, s) => (v, if s.w == wFull then { s with w := curW } else s)
+      let mut wSliceL2 : Nat := 0
+      for (inVid, _, _) in prog.graph.inputs do
+        if let some (_, origS) := shMap.find? (fun p => p.1 == inVid) then
+          if origS.w == wFull then
+            wSliceL2 := wSliceL2 + l2ResidentBytes4D { origS with w := curW }
+      return estimateGraphL2Bytes prog.graph wShMap none + wSliceL2 <= l2CapacityBytes
+    if !fitsAt minW then
+      return some (minW, minW)
+    let mut lo := minW / 32
+    let mut hi := (wFull - 1) / 32
+    let mut best := lo
+    for _ in [:20] do
+      if lo > hi then break
+      let mid := (lo + hi) / 2
+      if fitsAt (mid * 32) then
+        best := mid
+        lo := mid + 1
+      else
+        if mid == 0 then break
+        hi := mid - 1
+    return some (minW, best * 32)
 
 -- ============================================================================
 -- Top-Level L2 Rolling Cascade Pass Driver
@@ -1155,27 +1250,9 @@ def cascadePass (prog : AneProgram) (cfg : CascadeConfig := {}) : Except String 
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks (accounting for `w_slice` L2 buffers!)
       if cfg.allowSequenceWStrip then
         if let .ok (wFull, maxTasks) := checkWStripEligible prog then
-          let tasksPerStrip := prog.graph.inputs.size + prog.graph.nodes.size + prog.graph.outputs.size
-          let maxStrips := maxTasks / max 1 tasksPerStrip
-          if maxStrips > 1 then
-            let minW := alignUp (ceilDiv wFull maxStrips) 32
-            let mut bestW : Option Nat := none
-            let mut curW := minW
-            for _ in [:32] do
-              if curW >= wFull then break
-              let wShMap := shMap.map fun (v, s) => (v, { s with w := curW })
-              let mut wSliceL2 : Nat := 0
-              for (inVid, _, _) in prog.graph.inputs do
-                if let some (_, s) := wShMap.find? (fun p => p.1 == inVid) then
-                  wSliceL2 := wSliceL2 + l2ResidentBytes4D s
-              if estimateGraphL2Bytes prog.graph wShMap none + wSliceL2 <= l2CapacityBytes then
-                bestW := some curW
-                curW := curW + 32
-              else
-                break
-            if let some sw := bestW then
-              if let .ok wStripped := unrollWStripCascade prog sw then
-                return wStripped
+          if let some (_, sw) := chooseAutoWStripBounds prog wFull maxTasks then
+            if let .ok wStripped := unrollWStripCascade prog sw then
+              return wStripped
     -- Otherwise leave unstripped so L3 MemoryPlan applies selective L2<->DRAM BAR 3 spilling!
     pure prog
 

@@ -199,6 +199,57 @@ private theorem tryAuto2DStripPlan_sync
   | none => rw [hCh] at h; cases h
   | some p => rw [hCh] at h; exact tryAuto2DStripLoop_sync 16 p.2 a mp c h
 
+private theorem tryAutoWStripLoop_sync
+    {aneSplit : AneProgram} {wFull minW : Nat} :
+    ∀ (fuel curW : Nat) (a : AneProgram) (mp : Vane.Machine.MachineProgram) (c : CompiledMachineProgram),
+      tryAutoWStripLoop aneSplit wFull minW fuel curW = some (a, mp, c) →
+      syncAndEmit mp = .ok c
+  | 0, _, _, _, _, h => by simp [tryAutoWStripLoop] at h
+  | fuel + 1, curW, a, mp, c, h => by
+    unfold tryAutoWStripLoop at h
+    split at h
+    · cases h
+    · dsimp only at h
+      split at h
+      · rename_i res hAtt
+        cases h
+        obtain ⟨_, _, hRest0⟩ := except_bind_ok hAtt
+        refine except_ite_prop_branch_ok hRest0 (fun hErr => by cases hErr) (fun hRest1 => ?_)
+        obtain ⟨mp', _, hRest2⟩ := except_bind_ok hRest1
+        obtain ⟨_, hRest3⟩ := except_ite_throw_ok hRest2
+        obtain ⟨cm', hSync, hPure⟩ := except_bind_ok hRest3
+        cases hPure; exact hSync
+      · split at h
+        · split at h
+          · cases h
+          · split at h
+            · cases h
+            · exact tryAutoWStripLoop_sync fuel _ a mp c h
+        · split at h
+          · generalize hnw : max minW (if curW * 3 / 4 / 32 * 32 < curW then curW * 3 / 4 / 32 * 32 else curW - 32) = nextW at h
+            split at h
+            · cases h
+            · exact tryAutoWStripLoop_sync fuel nextW a mp c h
+          · cases h
+
+private theorem tryAutoWStripPlan_sync
+    {aneSplit : AneProgram}
+    {a : AneProgram} {mp : Vane.Machine.MachineProgram} {c : CompiledMachineProgram}
+    (h : tryAutoWStripPlan aneSplit = some (a, mp, c)) :
+    syncAndEmit mp = .ok c := by
+  unfold tryAutoWStripPlan at h
+  cases hEl : Vane.Backend.Cascade.checkWStripEligible aneSplit with
+  | error _ => rw [hEl] at h; cases h
+  | ok p =>
+    rcases p with ⟨wFull, maxTasks⟩
+    rw [hEl] at h; dsimp only at h
+    cases hCh : Vane.Backend.Cascade.chooseAutoWStripBounds aneSplit wFull maxTasks with
+    | none => rw [hCh] at h; cases h
+    | some b =>
+      rcases b with ⟨minW, startW⟩
+      rw [hCh] at h; dsimp only at h
+      exact tryAutoWStripLoop_sync 16 startW a mp c h
+
 /-- Single shared elimination of `compileAneProgram aneIn stripMode allowW = .ok (aneOut, cm)`:
     unfolds `compileAneProgram` once across `.off`, `.fixed`, and `.auto` to produce
     `a`, `mp`, and `c` with `syncAndEmit mp = .ok c` and `finalizeAneCompile aneIn a c = .ok (aneOut, cm)`. -/
@@ -322,22 +373,16 @@ theorem compileAneProgram_elim
       | error _ =>
         rw [hElig] at hA; dsimp only at hA; clear hElig
         refine except_ite_branch_ok hA (fun hA => ?_) hFallback
-        cases hW : Vane.Backend.Cascade.cascadePass aneSplit { stripMode := .auto, allowSequenceWStrip := true } with
-        | error _ => rw [hW] at hA; exact hFallback hA
-        | ok wCasc =>
-          rw [hW] at hA; dsimp only at hA; clear hW
-          refine except_ite_prop_branch_ok hA (fun hA => ?_) hFallback
-          cases hMp : Vane.Backend.MemoryPlan.planMemory wCasc with
-          | error _ => rw [hMp] at hA; exact hFallback hA
-          | ok mp =>
-            rw [hMp] at hA; dsimp only at hA; clear hMp
-            cases hSync : syncAndEmit mp with
-            | error _ => rw [hSync] at hA; exact hFallback hA
-            | ok c =>
-              rw [hSync] at hA; dsimp only at hA
-              cases hFin : finalizeAneCompile aneIn wCasc c with
-              | error _ => rw [hFin] at hA; exact hFallback hA
-              | ok _ => rw [hFin] at hA; cases hA; exact ⟨wCasc, mp, c, hSync, hFin⟩
+        cases hW : tryAutoWStripPlan aneSplit with
+        | none => rw [hW] at hA; exact hFallback hA
+        | some tupW =>
+          rcases tupW with ⟨wCasc, mpW, cmW⟩
+          rw [hW] at hA; dsimp only at hA
+          cases hFin : finalizeAneCompile aneIn wCasc cmW with
+          | error _ => rw [hFin] at hA; exact hFallback hA
+          | ok _ =>
+            rw [hFin] at hA; cases hA
+            exact ⟨wCasc, mpW, cmW, tryAutoWStripPlan_sync hW, hFin⟩
     clear_value unstrippedMpRes jpAuto
     cases unstrippedMpRes with
     | error _ => exact hAuto h
