@@ -42,7 +42,7 @@
   <text x="450" y="172" fill="#f0f6fc" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">4. Machine Spec Anchored to Silicon</text>
   <rect x="758" y="159" width="72" height="17" rx="8.5" fill="#0d2922" stroke="#10b981" stroke-width="0.9" />
   <text x="794" y="171" text-anchor="middle" fill="#34d399" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">H16 · H17</text>
-  <text x="450" y="192" fill="#8b949e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Bit-exact simulator matches Linux accel/ane across M4 &amp; M5 Air.</text>
+  <text x="450" y="192" fill="#8b949e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Bit-exact simulator matches Linux accel/ane across H16 &amp; H17 Macs.</text>
   <rect x="450" y="204" width="378" height="25" rx="5" fill="#0d1117" stroke="#262c36" stroke-width="1" />
   <text x="460" y="220.5" fill="#f0f6fc" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">vane-runner run-chain · EVIDENCE.md pinned to Machine.lean</text>
 </svg>
