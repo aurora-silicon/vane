@@ -538,7 +538,12 @@ func (e *Engine) closeDecodeExternalSurfaces(firstErr *error) {
 	e.extLMHeadIn = nil
 	e.extFinalNorm = false
 	e.extFinalNormInExt = false
+	e.extDecChainLM = false
+	e.extFNChainLM = false
 	e.extLMHeadActive = false
+	e.lmAnyReqNonNaN = false
+	e.lmAnyReqNeNorm = false
+	e.lmHeadFP16Label = ""
 	e.finalNormInSlice = nil
 	e.finalNormOutSlice = nil
 	e.finalNormReqNonNaN = false
@@ -593,11 +598,15 @@ type decodeExternalPlans struct {
 	fnOK            bool
 	lmInfos         []*singleStageChainInfo
 	allLMOK         bool
+	lmReqNonNaN     bool   // true iff any lm_head chunk requires non-NaN inputs
+	lmReqNeNorm     bool   // true iff any lm_head chunk requires non-(-0.0) inputs
 	decChainNext    []bool // decChainNext[ci] = true iff dec[ci] output binds zero-copy to dec[ci+1] input x
 	decOutAllocNeed []int  // minimum backing allocation size required by consumer of dec[ci] output
-	decChainFN      bool   // dec[N-1] output binds zero-copy to final_norm input x
-	decChainLM      bool   // dec[N-1] output binds zero-copy directly to lm_head input x (no final_norm)
-	fnChainLM       bool   // final_norm output binds zero-copy to lm_head input x via extNormedX
+	decChainFN      bool   // dec[N-1] output binds zero-copy + fence-chains to final_norm input x
+	decChainLM      bool   // dec[N-1] output binds zero-copy + fence-chains directly to lm_head input x (no final_norm)
+	fnChainLM       bool   // final_norm output binds zero-copy + fence-chains directly to lm_head input x via extNormedX
+	fnBindExtOut    bool   // final_norm output binds shared extNormedX (= extLMHeadIn); safe even when fnChainLM is false due to lm FP16 guard
+	standaloneLMIn  bool   // allocate standalone shared extNormedX as extLMHeadIn when neither final_norm nor dec[N-1] binds it
 	lmMaxInAlloc    int    // max backing allocation size for input[0] across all lm_head chunks
 	anyPlannedExt   bool   // true iff at least one ExternalSurface will actually be bound
 }
@@ -636,7 +645,6 @@ func (e *Engine) inspectDecodeExternalPlans() decodeExternalPlans {
 		}
 	}
 
-	anyLMReqFP16 := false
 	for ci, ref := range m.LMHeadChunks {
 		outBytes := SurfSpan(ref.VocabCount, 1, 1)
 		info, err := inspectSingleStageChain(m.ResolvePath(ref.Chain), []int{decGeom.xBytes}, []int{outBytes})
@@ -652,11 +660,15 @@ func (e *Engine) inspectDecodeExternalPlans() decodeExternalPlans {
 		if info.inAllocSizes[xPhys] > plans.lmMaxInAlloc {
 			plans.lmMaxInAlloc = info.inAllocSizes[xPhys]
 		}
-		if info.requiresFP16Validation() {
-			anyLMReqFP16 = true
+		if info.reqNonNaN {
+			plans.lmReqNonNaN = true
+		}
+		if info.reqNeNorm {
+			plans.lmReqNeNorm = true
 		}
 		plans.lmInfos[ci] = info
 	}
+	anyLMReqFP16 := plans.lmReqNonNaN || plans.lmReqNeNorm
 
 	// Never allow uninspected ANE-to-ANE zero-copy fence chaining into a downstream stage
 	// that requires FP16 NaN / -0.0 input preconditions (soundness guard).
@@ -687,11 +699,26 @@ func (e *Engine) inspectDecodeExternalPlans() decodeExternalPlans {
 		}
 	}
 
-	if m.FinalNormChain != "" && plans.fnOK && plans.allLMOK && !anyLMReqFP16 {
-		plans.fnChainLM = true
+	if m.FinalNormChain != "" && plans.fnOK && plans.allLMOK {
+		// final_norm may still write its output into shared extNormedX (= extLMHeadIn)
+		// when lm_head enforces FP16 preconditions: fnChainLM stays false so final_norm
+		// completes synchronously and CPU validates cached xBufB ONCE before launching
+		// all N lm_head chunks in one unbroken H16_EXEC_SYNC fence chain.
+		plans.fnBindExtOut = true
+		if !anyLMReqFP16 {
+			plans.fnChainLM = true
+		}
 	}
 
-	if plans.fnChainLM || plans.decChainFN || plans.decChainLM {
+	// Even when neither final_norm nor decode_chunks[N-1] binds extLMHeadIn directly
+	// (e.g. no final_norm with guarded lm_head, or multi-stage final_norm with 1-stage
+	// lm_head), all lm_head chunks read the exact same hidden vector, so allocate one
+	// shared extLMHeadIn surface to run all N chunks in a single fence chain.
+	if plans.allLMOK && !plans.fnBindExtOut && !plans.decChainLM {
+		plans.standaloneLMIn = true
+	}
+
+	if plans.fnBindExtOut || plans.standaloneLMIn || plans.decChainFN || plans.decChainLM {
 		plans.anyPlannedExt = true
 	}
 	if !plans.anyPlannedExt && plans.allDecOK {
@@ -1133,6 +1160,9 @@ func (e *Engine) isDeviceOutputSlice(buf []byte) bool {
 	if sameBacking(buf, e.finalNormOutSlice) {
 		return true
 	}
+	if e.extNormedX != nil && sameBacking(buf, e.extNormedX.Bytes()) {
+		return true
+	}
 	if e.extLMHeadIn != nil && sameBacking(buf, e.extLMHeadIn.Bytes()) {
 		return true
 	}
@@ -1529,7 +1559,7 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 			} else if needCopy {
 				copy(e.finalNormInSlice, xHidden)
 			}
-			wantOutFence := allLMResident && nLM > 0
+			wantOutFence := allLMResident && nLM > 0 && e.extFNChainLM
 			if execErr := e.execSyncStep(e.finalNormChain, &fence, wantOutFence); execErr != nil {
 				return nil, fmt.Errorf("final_norm_chain exec_sync: %w", execErr)
 			}
@@ -1538,7 +1568,7 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 				notifySynced()
 			}
 			xHidden = e.finalNormOutSlice
-			inputAlreadyInPlace = e.extLMHeadActive
+			inputAlreadyInPlace = e.extLMHeadActive && e.extLMHeadIn != nil && sameBacking(e.finalNormOutSlice, e.extLMHeadIn.Bytes())
 		} else {
 			if fence >= 0 {
 				if werr := e.drainAndCloseFence(&fence); werr != nil {
@@ -1548,6 +1578,10 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 			notifySynced()
 			if loadErr := e.ensureFinalNormLoaded(&xHidden); loadErr != nil {
 				return nil, loadErr
+			}
+			if e.isDeviceOutputSlice(xHidden) {
+				copy(e.xBufA, xHidden)
+				xHidden = e.xBufA
 			}
 			dst := e.xBufB
 			if len(xHidden) > 0 && &xHidden[0] == &e.xBufB[0] {
@@ -1564,33 +1598,102 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		}
 	}
 
+	// Validate the single shared lm_head hidden input ONCE against the union of FP16
+	// preconditions across all lm_head_chunks (in cached Go heap — zero WC
+	// element-by-element readback) BEFORE copying into extLMHeadIn or submitting any
+	// lm_head ExecSync.
 	var lmCachedX []byte
 	if !inputAlreadyInPlace && len(xHidden) > 0 && !e.isDeviceOutputSlice(xHidden) {
 		lmCachedX = xHidden
 	}
-	validateLMHeadInput := func(ch *lmHeadChunkRuntime) error {
-		if !ch.reqNonNaN && !ch.reqNeNorm {
+	var lmValidatedNonNaN, lmValidatedNeNorm bool
+	ensureLMCachedX := func() []byte {
+		if lmCachedX != nil {
+			return lmCachedX
+		}
+		if !inputAlreadyInPlace && len(xHidden) > 0 {
+			copy(e.xBufB, xHidden)
+			lmCachedX = e.xBufB
+			return lmCachedX
+		}
+		if e.extLMHeadIn != nil {
+			xBytes := SurfSpan(e.manifest.HiddenSize, 1, 1)
+			copy(e.xBufB, e.extLMHeadIn.Bytes()[:xBytes])
+			lmCachedX = e.xBufB
+			return lmCachedX
+		}
+		return nil
+	}
+	validateLMHeadInputUnion := func() error {
+		reqNonNaN := e.lmAnyReqNonNaN
+		reqNeNorm := e.lmAnyReqNeNorm
+		label := e.lmHeadFP16Label
+		for ci := 0; ci < nLM; ci++ {
+			ch := &e.lmHeadChunks[ci]
+			if ch.reqNonNaN {
+				reqNonNaN = true
+				if label == "" {
+					label = ch.fp16InputLabel
+				}
+			}
+			if ch.reqNeNorm {
+				reqNeNorm = true
+				label = ch.fp16InputLabel
+			}
+		}
+		if !reqNonNaN && !reqNeNorm {
 			return nil
 		}
-		if lmCachedX == nil {
-			if !inputAlreadyInPlace && len(xHidden) > 0 {
-				copy(e.xBufB, xHidden)
-			} else {
-				copy(e.xBufB, e.extLMHeadIn.Bytes()[:SurfSpan(e.manifest.HiddenSize, 1, 1)])
-			}
-			lmCachedX = e.xBufB
+		buf := ensureLMCachedX()
+		if len(buf) == 0 {
+			return nil
 		}
-		e.fp16Buf1[0] = lmCachedX
-		return ane.ValidateFP16Inputs(e.fp16Buf1[:], ch.reqNonNaN, ch.reqNeNorm, ch.fp16InputLabel)
+		e.fp16Buf1[0] = buf
+		if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], reqNonNaN, reqNeNorm, label); err != nil {
+			return err
+		}
+		if reqNonNaN || reqNeNorm {
+			lmValidatedNonNaN = true
+		}
+		if reqNeNorm {
+			lmValidatedNeNorm = true
+		}
+		return nil
+	}
+	validateLMHeadChunkIfNeeded := func(ch *lmHeadChunkRuntime) error {
+		needNonNaN := ch.reqNonNaN && !lmValidatedNonNaN
+		needNeNorm := ch.reqNeNorm && !lmValidatedNeNorm
+		if !needNonNaN && !needNeNorm {
+			return nil
+		}
+		buf := ensureLMCachedX()
+		if len(buf) == 0 {
+			return nil
+		}
+		e.fp16Buf1[0] = buf
+		if err := ane.ValidateFP16Inputs(e.fp16Buf1[:], ch.reqNonNaN, ch.reqNeNorm, ch.fp16InputLabel); err != nil {
+			return err
+		}
+		if ch.reqNonNaN || ch.reqNeNorm {
+			lmValidatedNonNaN = true
+		}
+		if ch.reqNeNorm {
+			lmValidatedNeNorm = true
+		}
+		return nil
 	}
 
 	if allLMResident {
-		for ci := 0; ci < nLM; ci++ {
-			if valErr := validateLMHeadInput(&e.lmHeadChunks[ci]); valErr != nil {
-				return nil, valErr
-			}
+		if valErr := validateLMHeadInputUnion(); valErr != nil {
+			return nil, valErr
 		}
 		if !inputAlreadyInPlace && e.extLMHeadIn != nil {
+			if fence >= 0 {
+				if werr := e.drainAndCloseFence(&fence); werr != nil {
+					return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
+				}
+				notifySynced()
+			}
 			src := xHidden
 			if lmCachedX != nil {
 				src = lmCachedX
@@ -1612,24 +1715,42 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		notifySynced()
 		for ci := 0; ci < nLM; ci++ {
 			ch := &e.lmHeadChunks[ci]
-			UnpackLMHeadChunk(e.logits, ch.outSlice, ch.ref.VocabStart, ch.ref.VocabCount)
+			e.unpackLMHeadChunkFromDevice(ch.outSlice, ch.ref.VocabStart, ch.ref.VocabCount)
 		}
 		return e.logits, nil
 	}
 
 	// Streaming lm_head (still uses extLMHeadIn + OutputSlice(0) when extLMHeadActive!)
 	// or non-external lm_head path.
-	if e.extLMHeadActive && !inputAlreadyInPlace && e.extLMHeadIn != nil {
+	if e.extLMHeadActive && e.extLMHeadIn != nil {
 		if fence >= 0 {
 			if werr := e.drainAndCloseFence(&fence); werr != nil {
 				return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
 			}
 			notifySynced()
 		}
-		inBuf := e.extLMHeadIn.Bytes()[:len(xHidden)]
-		if len(xHidden) > 0 && !sameBacking(xHidden, inBuf) {
-			copy(inBuf, xHidden)
+		if valErr := validateLMHeadInputUnion(); valErr != nil {
+			return nil, valErr
 		}
+		if !inputAlreadyInPlace {
+			src := xHidden
+			if lmCachedX != nil {
+				src = lmCachedX
+			}
+			inBuf := e.extLMHeadIn.Bytes()[:len(src)]
+			if len(src) > 0 && !sameBacking(src, inBuf) {
+				copy(inBuf, src)
+			}
+		}
+	} else if e.isDeviceOutputSlice(xHidden) {
+		if fence >= 0 {
+			if werr := e.drainAndCloseFence(&fence); werr != nil {
+				return nil, fmt.Errorf("wait for in-flight stages: %w", werr)
+			}
+			notifySynced()
+		}
+		copy(e.xBufB, xHidden)
+		xHidden = e.xBufB
 	}
 	reverse := e.streamLMHead && e.lmHeadReverse
 	for step := 0; step < nLM; step++ {
@@ -1651,7 +1772,7 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 		ch := &e.lmHeadChunks[ci]
 		tExec := time.Now()
 		if ch.extBoundIn {
-			if valErr := validateLMHeadInput(ch); valErr != nil {
+			if valErr := validateLMHeadChunkIfNeeded(ch); valErr != nil {
 				return nil, valErr
 			}
 			if execErr := e.execSyncStep(ch.chain, &fence, false); execErr != nil {
@@ -1659,7 +1780,7 @@ func (e *Engine) execLogitsWithFence(inFence int32, xHidden []byte, inputAlready
 			}
 			e.lmHeadExecDur += time.Since(tExec)
 			notifySynced()
-			UnpackLMHeadChunk(e.logits, ch.outSlice, ch.ref.VocabStart, ch.ref.VocabCount)
+			e.unpackLMHeadChunkFromDevice(ch.outSlice, ch.ref.VocabStart, ch.ref.VocabCount)
 		} else {
 			if fence >= 0 {
 				if werr := e.drainAndCloseFence(&fence); werr != nil {
@@ -1707,7 +1828,7 @@ func (e *Engine) decodeTokenToLogits(tokenID int32) ([]float32, error) {
 
 	// Can decode_chunks[N-1] chain directly via fence into final_norm or resident lm_head?
 	canChainToLogits := (e.manifest.FinalNormChain != "" && e.extFinalNormInExt) ||
-		(e.manifest.FinalNormChain == "" && e.extLMHeadActive && !e.streamLMHead)
+		(e.manifest.FinalNormChain == "" && e.extDecChainLM && !e.streamLMHead)
 
 	tLayers := time.Now()
 	pos := e.pos

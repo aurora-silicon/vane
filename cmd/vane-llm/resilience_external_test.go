@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -4807,4 +4808,721 @@ func TestLMHeadEvictionSetsStreamLMHeadAndEnablesPingPong(t *testing.T) {
 
 	_ = eng.Close()
 	tr.assertZeroLeaks(t)
+}
+
+func TestExternalLMHeadGuardedFP16ResidentAndFenceChaining(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 2
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+	xAligned := AlignUp(xBytes, 64)
+	kvNewAligned := AlignUp(kvNewBytes, 64)
+	decOutLen := xAligned + 2*numLayers*kvNewAligned
+
+	lmCounts := []int{80, 88, 92} // 80 + 88 + 92 = 260 (3 distinct resident lm_head chunks)
+	lmStarts := []int{0, 80, 168}
+
+	buildModel := func(t *testing.T, withFinalNorm, fnReqNonNaN, fnReqNeNorm bool, lmReqNonNaN, lmReqNeNorm []bool) (string, []byte, []byte, [][]byte) {
+		t.Helper()
+		dir := t.TempDir()
+		buildByteLevelTokenizerFile(t, filepath.Join(dir, "tokenizer.json"))
+		embedVals := make([]uint16, vocabSize*D)
+		for id := 0; id < vocabSize; id++ {
+			embedVals[id*D] = fp16.FromFloat32(float32(id))
+			embedVals[id*D+1] = fp16.FromFloat32(1.0)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		writeDedicatedXMultiLayerChunkChain(t, filepath.Join(dir, "dec0"), numLayers, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+		hwxDec, err := os.ReadFile(filepath.Join(dir, "dec0", "stage0.hwx"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var hwxFN []byte
+		if withFinalNorm {
+			fnChain := writeUnaryChain(t, filepath.Join(dir, "final_norm"), xBytes, xBytes)
+			if fnReqNonNaN || fnReqNeNorm {
+				setChainFP16Preconditions(t, fnChain, fnReqNonNaN, fnReqNeNorm)
+			}
+			hwxFN, err = os.ReadFile(filepath.Join(dir, "final_norm", "stage0.hwx"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		lmRefs := make([]any, 0, len(lmCounts))
+		hwxLMs := make([][]byte, 0, len(lmCounts))
+		for i, cnt := range lmCounts {
+			name := fmt.Sprintf("lm%d", i)
+			p := writeUnaryChain(t, filepath.Join(dir, name), xBytes, SurfSpan(cnt, 1, 1))
+			if lmReqNonNaN[i] || lmReqNeNorm[i] {
+				setChainFP16Preconditions(t, p, lmReqNonNaN[i], lmReqNeNorm[i])
+			}
+			b, err := os.ReadFile(filepath.Join(dir, name, "stage0.hwx"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hwxLMs = append(hwxLMs, b)
+			lmRefs = append(lmRefs, map[string]any{
+				"chain":       name + "/chain.json",
+				"vocab_start": lmStarts[i],
+				"vocab_count": cnt,
+			})
+		}
+
+		m := map[string]any{
+			"version": 1, "arch": "qwen2", "hidden_size": D, "num_layers": numLayers, "num_heads": 1,
+			"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+			"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+			"tokenizer_path": "tokenizer.json",
+			"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+			"lm_head_chunks": lmRefs,
+		}
+		if withFinalNorm {
+			m["final_norm_chain"] = "final_norm/chain.json"
+		}
+		rawModel, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "model.json"), rawModel, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir, hwxDec, hwxFN, hwxLMs
+	}
+
+	makeCompute := func(hwxDec, hwxFN []byte, hwxLMs [][]byte, fnEmitBits *uint16) func([]byte, [][]byte) []byte {
+		return func(hwx []byte, inputs [][]byte) []byte {
+			switch {
+			case bytes.Equal(hwx, hwxDec):
+				out := make([]byte, decOutLen)
+				copy(out[:xBytes], inputs[0][:xBytes])
+				x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+				binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+1.0))
+				return out
+			case len(hwxFN) > 0 && bytes.Equal(hwx, hwxFN):
+				out := make([]byte, xBytes)
+				copy(out, inputs[0][:xBytes])
+				if fnEmitBits != nil && *fnEmitBits != 0 {
+					binary.LittleEndian.PutUint16(out[0:], *fnEmitBits)
+				}
+				return out
+			default:
+				for i, lmHWX := range hwxLMs {
+					if bytes.Equal(hwx, lmHWX) {
+						x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+						pick := int(x0)
+						if pick < 65 || pick > 68 {
+							pick = 256
+						}
+						out := make([]byte, SurfSpan(lmCounts[i], 1, 1))
+						for v := 0; v < lmCounts[i]; v++ {
+							val := float32(-2.0) + float32((lmStarts[i]+v)%7)*0.125
+							if lmStarts[i]+v == pick {
+								val = 7.5
+							}
+							binary.LittleEndian.PutUint16(out[v*RowAlignBytes:], fp16.FromFloat32(val))
+						}
+						return out
+					}
+				}
+				t.Fatalf("unexpected hwx")
+				return nil
+			}
+		}
+	}
+
+	type syncRec struct {
+		stage    string
+		inFence  int32
+		outFence bool
+	}
+
+	classifyStage := func(hwx, hwxDec, hwxFN []byte, hwxLMs [][]byte) string {
+		if bytes.Equal(hwx, hwxDec) {
+			return "dec0"
+		}
+		if len(hwxFN) > 0 && bytes.Equal(hwx, hwxFN) {
+			return "fn"
+		}
+		for i, lmHWX := range hwxLMs {
+			if bytes.Equal(hwx, lmHWX) {
+				return fmt.Sprintf("lm%d", i)
+			}
+		}
+		return "unknown"
+	}
+
+	// Subtest 1: Qwen2.5-0.5B profile (final_norm + all lm_head chunks have requires_non_nan_inputs=true).
+	t.Run("qwen2_final_norm_and_lm_head_non_nan_fence_chain_and_guards", func(t *testing.T) {
+		dir, hwxDec, hwxFN, hwxLMs := buildModel(t, true, true, false, []bool{true, true, true}, []bool{false, false, false})
+
+		var fnEmit uint16
+		trRef := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		trRef.hwxCompute = makeCompute(hwxDec, hwxFN, hwxLMs, nil)
+		engRef, err := OpenEngine(trRef, dir, EngineOptions{InPlace: true, DisableExternalSurfaces: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ref: %v", err)
+		}
+		resRef, err := engRef.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate ref: %v", err)
+		}
+		refLogits := append([]float32(nil), engRef.LastLogits()...)
+		_ = engRef.Close()
+		trRef.assertZeroLeaks(t)
+
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = makeCompute(hwxDec, hwxFN, hwxLMs, &fnEmit)
+		var recs []syncRec
+		tr.execSyncHook = func(_ int, hwx []byte, inFence int32, outFence bool) error {
+			recs = append(recs, syncRec{stage: classifyStage(hwx, hwxDec, hwxFN, hwxLMs), inFence: inFence, outFence: outFence})
+			return nil
+		}
+		eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine ext: %v", err)
+		}
+		plans := eng.inspectDecodeExternalPlans()
+		if plans.decChainFN || plans.fnChainLM || !plans.fnBindExtOut {
+			t.Fatalf("unexpected plans: decChainFN=%v fnChainLM=%v fnBindExtOut=%v",
+				plans.decChainFN, plans.fnChainLM, plans.fnBindExtOut)
+		}
+		if !eng.extEnabled || !eng.extDecodeActive || !eng.extFinalNorm || eng.extFinalNormInExt || eng.extFNChainLM || !eng.extLMHeadActive {
+			t.Fatalf("unexpected ext flags: enabled=%v dec=%v fn=%v fnInExt=%v fnChainLM=%v lm=%v",
+				eng.extEnabled, eng.extDecodeActive, eng.extFinalNorm, eng.extFinalNormInExt, eng.extFNChainLM, eng.extLMHeadActive)
+		}
+
+		// Valid run: bit-exact parity + unbroken fence chain across lm0 -> lm1 -> lm2,
+		// with final_norm finishing synchronously (outFence=false) before lm0.
+		resExt, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+		if err != nil {
+			t.Fatalf("Generate ext: %v", err)
+		}
+		if !resExt.ExternalSurfaces || !reflect.DeepEqual(resExt.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(eng.LastLogits(), refLogits) {
+			t.Fatalf("external mismatch vs reference: ext=%v tokens=%v want=%v",
+				resExt.ExternalSurfaces, resExt.GeneratedTokens, resRef.GeneratedTokens)
+		}
+
+		// Check single decodeTokenToLogits fence sequence directly.
+		eng.Reset()
+		recs = nil
+		if _, err := eng.decodeTokenToLogits(64); err != nil {
+			t.Fatalf("decodeTokenToLogits: %v", err)
+		}
+		if len(recs) != 5 {
+			t.Fatalf("expected 5 ExecSync calls (dec0, fn, lm0, lm1, lm2), got %+v", recs)
+		}
+		if recs[0].stage != "dec0" || recs[0].outFence {
+			t.Fatalf("dec0 must not fence-chain into guarded final_norm: %+v", recs[0])
+		}
+		if recs[1].stage != "fn" || recs[1].inFence >= 0 || recs[1].outFence {
+			t.Fatalf("final_norm must run synchronously before guarded lm_head: %+v", recs[1])
+		}
+		if recs[2].stage != "lm0" || recs[2].inFence >= 0 || !recs[2].outFence {
+			t.Fatalf("lm0 must start lm_head fence chain (inFence=-1, outFence=true): %+v", recs[2])
+		}
+		if recs[3].stage != "lm1" || recs[3].inFence < 0 || !recs[3].outFence {
+			t.Fatalf("lm1 must continue lm_head fence chain (inFence>=0, outFence=true): %+v", recs[3])
+		}
+		if recs[4].stage != "lm2" || recs[4].inFence < 0 || recs[4].outFence {
+			t.Fatalf("lm2 must terminate lm_head fence chain (inFence>=0, outFence=false): %+v", recs[4])
+		}
+
+		// Poisoned final_norm output (NaN): rejected BEFORE lm0 ExecSync (0 lm_head calls!).
+		posBefore := eng.pos
+		recs = nil
+		fnEmit = 0x7e00
+		if _, err := eng.decodeTokenToLogits(64); err == nil || !strings.Contains(err.Error(), "FP16 NaN") {
+			t.Fatalf("expected FP16 NaN rejection on final_norm output, got %v", err)
+		}
+		if eng.pos != posBefore {
+			t.Fatalf("expected pos unchanged (%d) on lm_head validation failure, got %d", posBefore, eng.pos)
+		}
+		for _, r := range recs {
+			if strings.HasPrefix(r.stage, "lm") {
+				t.Fatalf("expected 0 lm_head ExecSync calls on poisoned final_norm output, saw %+v", recs)
+			}
+		}
+
+		// Only requires_non_nan_inputs=true (requires_ne_norm_inputs=false): -0.0 must be accepted!
+		fnEmit = fp16.NegZero
+		if _, err := eng.decodeTokenToLogits(64); err != nil {
+			t.Fatalf("expected -0.0 allowed when only requires_non_nan_inputs=true, got %v", err)
+		}
+
+		// Direct ComputeLogits with NaN rejected before final_norm & lm_head.
+		fnEmit = 0
+		recs = nil
+		badNaN := make([]byte, xBytes)
+		binary.LittleEndian.PutUint16(badNaN[0:], 0x7e00)
+		if _, err := eng.ComputeLogits(badNaN); err == nil || !strings.Contains(err.Error(), "FP16 NaN") {
+			t.Fatalf("expected ComputeLogits to reject NaN, got %v", err)
+		}
+		if len(recs) != 0 {
+			t.Fatalf("expected 0 ExecSync calls on poisoned ComputeLogits input, got %+v", recs)
+		}
+
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest 2: Unguarded final_norm + heterogeneous guarded lm_head (lm2 sets requires_ne_norm_inputs=true).
+	// Verifies dec0 -> final_norm STILL fence-chains, final_norm -> lm0 does NOT fence-chain,
+	// and both NaN and -0.0 emitted by final_norm (or passed via ComputeLogits) are rejected with 0 lm ExecSyncs.
+	t.Run("unguarded_final_norm_into_ne_norm_lm_head", func(t *testing.T) {
+		dir, hwxDec, hwxFN, hwxLMs := buildModel(t, true, false, false, []bool{false, true, false}, []bool{false, false, true})
+
+		var fnEmit uint16
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = makeCompute(hwxDec, hwxFN, hwxLMs, &fnEmit)
+		var recs []syncRec
+		tr.execSyncHook = func(_ int, hwx []byte, inFence int32, outFence bool) error {
+			recs = append(recs, syncRec{stage: classifyStage(hwx, hwxDec, hwxFN, hwxLMs), inFence: inFence, outFence: outFence})
+			return nil
+		}
+		eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		if !eng.extFinalNorm || !eng.extFinalNormInExt || eng.extFNChainLM || !eng.extLMHeadActive {
+			t.Fatalf("expected dec->fn chained, fn->lm unchained, extLMHeadActive=true; got fn=%v fnInExt=%v fnChainLM=%v lm=%v",
+				eng.extFinalNorm, eng.extFinalNormInExt, eng.extFNChainLM, eng.extLMHeadActive)
+		}
+
+		// Valid run: dec0 -> fn fence-chained, then lm0 -> lm1 -> lm2 fence-chained.
+		if _, err := eng.decodeTokenToLogits(64); err != nil {
+			t.Fatalf("decodeTokenToLogits valid: %v", err)
+		}
+		if len(recs) != 5 || !recs[0].outFence || recs[1].inFence < 0 || recs[1].outFence || recs[2].inFence >= 0 || !recs[2].outFence || recs[3].inFence < 0 || !recs[3].outFence || recs[4].inFence < 0 || recs[4].outFence {
+			t.Fatalf("unexpected fence sequence for dec->fn | lm0->lm1->lm2: %+v", recs)
+		}
+
+		// Poison final_norm output with -0.0 and NaN -> 0 lm_head ExecSyncs, 0 leaked fences!
+		for _, tc := range []struct {
+			name string
+			bits uint16
+			want string
+		}{
+			{"neg_zero", fp16.NegZero, "-0.0"},
+			{"nan", 0x7e00, "FP16 NaN"},
+		} {
+			recs = nil
+			fnEmit = tc.bits
+			if _, err := eng.decodeTokenToLogits(64); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.want, err)
+			}
+			for _, r := range recs {
+				if strings.HasPrefix(r.stage, "lm") {
+					t.Fatalf("%s: expected 0 lm_head ExecSync calls, saw %+v", tc.name, recs)
+				}
+			}
+			if tr.OpenFencesCount() != 0 {
+				t.Fatalf("%s: leaked %d fence(s)", tc.name, tr.OpenFencesCount())
+			}
+
+			// ComputeLogits with poisoned input also rejected before lm0 (final_norm passes it through).
+			recs = nil
+			fnEmit = 0
+			bad := make([]byte, xBytes)
+			binary.LittleEndian.PutUint16(bad[0:], tc.bits)
+			if _, err := eng.ComputeLogits(bad); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s ComputeLogits: expected %q, got %v", tc.name, tc.want, err)
+			}
+			for _, r := range recs {
+				if strings.HasPrefix(r.stage, "lm") {
+					t.Fatalf("%s ComputeLogits: expected 0 lm_head ExecSync calls, saw %+v", tc.name, recs)
+				}
+			}
+		}
+
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+
+	// Subtest 3: No final_norm + guarded lm_head (standaloneLMIn=true, decChainLM=false, extLMHeadActive=true).
+	// Verifies validate-before-copy into extLMHeadIn and unbroken fence chain across lm0 -> lm1 -> lm2.
+	t.Run("no_final_norm_standalone_ext_lm_head_validates_before_copy", func(t *testing.T) {
+		dir, hwxDec, _, hwxLMs := buildModel(t, false, false, false, []bool{true, true, true}, []bool{true, true, true})
+
+		tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+		tr.hwxCompute = makeCompute(hwxDec, nil, hwxLMs, nil)
+		var recs []syncRec
+		tr.execSyncHook = func(_ int, hwx []byte, inFence int32, outFence bool) error {
+			recs = append(recs, syncRec{stage: classifyStage(hwx, hwxDec, nil, hwxLMs), inFence: inFence, outFence: outFence})
+			return nil
+		}
+		eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+		if err != nil {
+			t.Fatalf("OpenEngine: %v", err)
+		}
+		plans := eng.inspectDecodeExternalPlans()
+		if plans.decChainLM || !plans.standaloneLMIn {
+			t.Fatalf("expected decChainLM=false standaloneLMIn=true, got %v/%v", plans.decChainLM, plans.standaloneLMIn)
+		}
+		if !eng.extLMHeadActive || eng.extDecChainLM || eng.extLMHeadIn == nil {
+			t.Fatalf("expected extLMHeadActive=true extDecChainLM=false extLMHeadIn!=nil")
+		}
+
+		// Fill extLMHeadIn with a sentinel and verify poisoned ComputeLogits does NOT overwrite it.
+		sentinel := bytes.Repeat([]byte{0x5A}, xBytes)
+		copy(eng.extLMHeadIn.Bytes()[:xBytes], sentinel)
+
+		for _, bits := range []uint16{0x7e00, fp16.NegZero} {
+			recs = nil
+			bad := make([]byte, xBytes)
+			binary.LittleEndian.PutUint16(bad[0:], bits)
+			if _, err := eng.ComputeLogits(bad); err == nil {
+				t.Fatalf("expected ComputeLogits to reject 0x%04x", bits)
+			}
+			if len(recs) != 0 {
+				t.Fatalf("expected 0 ExecSync calls for 0x%04x, got %+v", bits, recs)
+			}
+			if !bytes.Equal(eng.extLMHeadIn.Bytes()[:xBytes], sentinel) {
+				t.Fatalf("extLMHeadIn was overwritten BEFORE FP16 validation rejected 0x%04x", bits)
+			}
+		}
+
+		// Valid decodeTokenToLogits: dec0 completes synchronously (decChainLM=false),
+		// then lm0 -> lm1 -> lm2 run in one unbroken fence chain!
+		recs = nil
+		if _, err := eng.decodeTokenToLogits(64); err != nil {
+			t.Fatalf("decodeTokenToLogits: %v", err)
+		}
+		if len(recs) != 4 || recs[0].stage != "dec0" || recs[0].outFence || recs[1].stage != "lm0" || recs[1].inFence >= 0 || !recs[1].outFence || recs[2].stage != "lm1" || recs[2].inFence < 0 || !recs[2].outFence || recs[3].stage != "lm2" || recs[3].inFence < 0 || recs[3].outFence {
+			t.Fatalf("unexpected fence sequence for no-final-norm guarded lm_head: %+v", recs)
+		}
+
+		_ = eng.Close()
+		tr.assertZeroLeaks(t)
+	})
+}
+
+func TestExternalLMHeadGuardedFP16StreamingValidatesBeforeCopy(t *testing.T) {
+	const (
+		D          = 2
+		numLayers  = 1
+		numKVHeads = 1
+		headDim    = 4
+		vocabSize  = 260
+		ctxLen     = 8
+		P          = ctxLen - 1
+	)
+
+	xBytes := SurfSpan(D, 1, 1)
+	ropeBytes := SurfSpan(headDim/2, 1, 1)
+	maskBytes := SurfRow(ctxLen)
+	kvCacheBytes := SurfSpan(numKVHeads, P, headDim)
+	kvNewBytes := SurfSpan(numKVHeads, 1, headDim)
+	xAligned := AlignUp(xBytes, 64)
+	kvNewAligned := AlignUp(kvNewBytes, 64)
+	decOutLen := xAligned + 2*numLayers*kvNewAligned
+	lmCounts := []int{80, 88, 92}
+	lmStarts := []int{0, 80, 168}
+
+	runCase := func(t *testing.T, name string, withFinalNorm bool) {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			buildByteLevelTokenizerFile(t, filepath.Join(dir, "tokenizer.json"))
+			embedVals := make([]uint16, vocabSize*D)
+			for id := 0; id < vocabSize; id++ {
+				embedVals[id*D] = fp16.FromFloat32(float32(id))
+			}
+			if err := os.WriteFile(filepath.Join(dir, "embed.bin"), fp16.EncodeLE(embedVals), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			writeDedicatedXMultiLayerChunkChain(t, filepath.Join(dir, "dec0"), numLayers, xBytes, ropeBytes, maskBytes, kvCacheBytes, kvNewBytes)
+			hwxDec, _ := os.ReadFile(filepath.Join(dir, "dec0", "stage0.hwx"))
+
+			var hwxFN []byte
+			if withFinalNorm {
+				writeUnaryChain(t, filepath.Join(dir, "final_norm"), xBytes, xBytes)
+				hwxFN, _ = os.ReadFile(filepath.Join(dir, "final_norm", "stage0.hwx"))
+			}
+
+			lmRefs := make([]any, 0, len(lmCounts))
+			hwxLMs := make([][]byte, 0, len(lmCounts))
+			for i, cnt := range lmCounts {
+				sub := fmt.Sprintf("lm%d", i)
+				p := writeUnaryChain(t, filepath.Join(dir, sub), xBytes, SurfSpan(cnt, 1, 1))
+				// Put requires_ne_norm_inputs on chunk 2 (which is NOT loaded during OpenEngine when streaming!)
+				// to verify inspectDecodeExternalPlans captures preconditions across all streaming chunks.
+				setChainFP16Preconditions(t, p, true, i == 2)
+				b, _ := os.ReadFile(filepath.Join(dir, sub, "stage0.hwx"))
+				hwxLMs = append(hwxLMs, b)
+				lmRefs = append(lmRefs, map[string]any{"chain": sub + "/chain.json", "vocab_start": lmStarts[i], "vocab_count": cnt})
+			}
+
+			m := map[string]any{
+				"version": 1, "arch": "qwen2", "hidden_size": D, "num_layers": numLayers, "num_heads": 1,
+				"num_kv_heads": numKVHeads, "head_dim": headDim, "vocab_size": vocabSize, "ctx_len": ctxLen,
+				"rope_theta": 1000000.0, "eos_token_ids": []int32{256}, "embed_path": "embed.bin",
+				"tokenizer_path": "tokenizer.json",
+				"decode_chunks":  []any{map[string]any{"chain": "dec0/chain.json", "layer_start": 0, "layer_count": numLayers}},
+				"lm_head_chunks": lmRefs,
+			}
+			if withFinalNorm {
+				m["final_norm_chain"] = "final_norm/chain.json"
+			}
+			rawModel, _ := json.Marshal(m)
+			if err := os.WriteFile(filepath.Join(dir, "model.json"), rawModel, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var fnEmit uint16
+			compute := func(hwx []byte, inputs [][]byte) []byte {
+				switch {
+				case bytes.Equal(hwx, hwxDec):
+					out := make([]byte, decOutLen)
+					x0 := fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:]))
+					binary.LittleEndian.PutUint16(out[0:], fp16.FromFloat32(x0+1.0))
+					return out
+				case len(hwxFN) > 0 && bytes.Equal(hwx, hwxFN):
+					out := make([]byte, xBytes)
+					copy(out, inputs[0][:xBytes])
+					if fnEmit != 0 {
+						binary.LittleEndian.PutUint16(out[0:], fnEmit)
+					}
+					return out
+				default:
+					for i, lmHWX := range hwxLMs {
+						if bytes.Equal(hwx, lmHWX) {
+							x0 := int(fp16.ToFloat32(binary.LittleEndian.Uint16(inputs[0][0:])))
+							pick := x0
+							if pick < 65 || pick > 67 {
+								pick = 256
+							}
+							out := make([]byte, SurfSpan(lmCounts[i], 1, 1))
+							for v := 0; v < lmCounts[i]; v++ {
+								val := float32(-1.5)
+								if lmStarts[i]+v == pick {
+									val = 8.0
+								}
+								binary.LittleEndian.PutUint16(out[v*RowAlignBytes:], fp16.FromFloat32(val))
+							}
+							return out
+						}
+					}
+					t.Fatalf("unexpected hwx")
+					return nil
+				}
+			}
+
+			// Reference non-external run.
+			trRef := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+			trRef.hwxCompute = compute
+			engRef, err := OpenEngine(trRef, dir, EngineOptions{InPlace: true, DisableExternalSurfaces: true})
+			if err != nil {
+				t.Fatalf("OpenEngine ref: %v", err)
+			}
+			resRef, err := engRef.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+			if err != nil {
+				t.Fatalf("Generate ref: %v", err)
+			}
+			refLogits := append([]float32(nil), engRef.LastLogits()...)
+			_ = engRef.Close()
+			trRef.assertZeroLeaks(t)
+
+			// Cap loaded programs so only dec0 (+ optional fn) + lm0 fit -> streamLMHead=true, extLMHeadActive=true!
+			tr := newExtTrackingMockTransport(ane.CapH16ExternalSurfaces)
+			tr.hwxCompute = compute
+			tr.maxLoadedPrograms = 2
+			if withFinalNorm {
+				tr.maxLoadedPrograms = 3
+			}
+			tr.loadCapacityErr = syscall.ENOSPC
+
+			eng, err := OpenEngine(tr, dir, EngineOptions{InPlace: true})
+			if err != nil {
+				t.Fatalf("OpenEngine ext streaming: %v", err)
+			}
+			if !eng.streamLMHead || !eng.extLMHeadActive || eng.extLMHeadIn == nil || eng.extFNChainLM {
+				t.Fatalf("expected streamLMHead=true extLMHeadActive=true extLMHeadIn!=nil extFNChainLM=false, got %v/%v/%v/%v",
+					eng.streamLMHead, eng.extLMHeadActive, eng.extLMHeadIn != nil, eng.extFNChainLM)
+			}
+			if !eng.lmAnyReqNonNaN || !eng.lmAnyReqNeNorm {
+				t.Fatalf("expected lmAnyReqNonNaN=true lmAnyReqNeNorm=true (from unloaded chunk 2!), got %v/%v",
+					eng.lmAnyReqNonNaN, eng.lmAnyReqNeNorm)
+			}
+
+			lmExecs := 0
+			lmLoads := 0
+			tr.execSyncHook = func(_ int, hwx []byte, _ int32, _ bool) error {
+				for _, lmHWX := range hwxLMs {
+					if bytes.Equal(hwx, lmHWX) {
+						lmExecs++
+					}
+				}
+				return nil
+			}
+			tr.loadHook = func(_ int, hwx []byte, _ bool) error {
+				for _, lmHWX := range hwxLMs {
+					if bytes.Equal(hwx, lmHWX) {
+						lmLoads++
+					}
+				}
+				return nil
+			}
+
+			// Poisoned inputs must be rejected BEFORE any streaming lm_head reload or ExecSync,
+			// and (without final_norm) BEFORE copying into extLMHeadIn!
+			sentinel := bytes.Repeat([]byte{0x42}, xBytes)
+			for _, tc := range []struct {
+				name string
+				bits uint16
+			}{
+				{"nan", 0x7e00},
+				{"neg_zero", fp16.NegZero},
+			} {
+				lmExecs = 0
+				lmLoads = 0
+				copy(eng.extLMHeadIn.Bytes()[:xBytes], sentinel)
+				bad := make([]byte, xBytes)
+				binary.LittleEndian.PutUint16(bad[0:], tc.bits)
+				if _, err := eng.ComputeLogits(bad); err == nil {
+					t.Fatalf("%s: expected ComputeLogits rejection", tc.name)
+				}
+				if lmExecs != 0 || lmLoads != 0 {
+					t.Fatalf("%s: expected 0 lm_head ExecSyncs and 0 streaming reloads, got execs=%d loads=%d", tc.name, lmExecs, lmLoads)
+				}
+				if !withFinalNorm && !bytes.Equal(eng.extLMHeadIn.Bytes()[:xBytes], sentinel) {
+					t.Fatalf("%s: extLMHeadIn was modified BEFORE FP16 validation rejected poisoned input", tc.name)
+				}
+				if withFinalNorm {
+					lmExecs = 0
+					lmLoads = 0
+					fnEmit = tc.bits
+					if _, err := eng.decodeTokenToLogits(64); err == nil {
+						t.Fatalf("%s: expected decodeTokenToLogits rejection on poisoned final_norm output", tc.name)
+					}
+					if lmExecs != 0 || lmLoads != 0 {
+						t.Fatalf("%s: expected 0 lm_head ExecSyncs and 0 reloads on poisoned final_norm output, got execs=%d loads=%d", tc.name, lmExecs, lmLoads)
+					}
+					fnEmit = 0
+				}
+			}
+
+			// Valid streaming generation matches reference bit-exact.
+			resExt, err := eng.Generate([]int32{64}, GenerateConfig{MaxTokens: 4, Sample: SampleParams{Temp: 0}}, nil)
+			if err != nil {
+				t.Fatalf("Generate ext streaming: %v", err)
+			}
+			if !resExt.ExternalSurfaces || !reflect.DeepEqual(resExt.GeneratedTokens, resRef.GeneratedTokens) || !reflect.DeepEqual(eng.LastLogits(), refLogits) {
+				t.Fatalf("streaming external mismatch vs ref: ext=%v tokens=%v want=%v",
+					resExt.ExternalSurfaces, resExt.GeneratedTokens, resRef.GeneratedTokens)
+			}
+
+			_ = eng.Close()
+			tr.assertZeroLeaks(t)
+		})
+	}
+
+	runCase(t, "without_final_norm", false)
+	runCase(t, "with_final_norm", true)
+}
+
+func TestUnpackLMHeadChunkBulkReadScratchBitExact(t *testing.T) {
+	// Representative Qwen2.5-0.5B-like heterogeneous chunk sizes (aligned 32768 + odd tail 20864
+	// plus tiny/unaligned chunks like 1, 7, 13, 127) exercising all IEEE-754 binary16 classes.
+	chunkSizes := []int{1, 7, 13, 127, 513, 32768, 20864}
+	totalVocab := 0
+	for _, n := range chunkSizes {
+		totalVocab += n
+	}
+
+	specialBits := []uint16{
+		fp16.PosZero, // +0.0
+		fp16.NegZero, // -0.0
+		0x0001,       // smallest positive subnormal
+		0x8001,       // smallest negative subnormal
+		0x03ff,       // largest positive subnormal
+		0x0400,       // smallest positive normal
+		0x3c00,       // 1.0
+		0xbc00,       // -1.0
+		0x7bff,       // max finite fp16
+		0xfbff,       // -max finite fp16
+		0x7c00,       // +Inf
+		0xfc00,       // -Inf
+		0x7e00,       // quiet NaN
+		0x7c01,       // signaling NaN
+	}
+
+	eng := &Engine{
+		logits:            make([]float32, totalVocab+2), // +2 guard sentinels around output range
+		lmHeadReadScratch: make([]byte, SurfSpan(32768, 1, 1)),
+	}
+	wantLogits := make([]float32, totalVocab+2)
+	const sentinel float32 = -1234.5
+	eng.logits[0] = sentinel
+	eng.logits[totalVocab+1] = sentinel
+	wantLogits[0] = sentinel
+	wantLogits[totalVocab+1] = sentinel
+
+	scratchPtrBefore := &eng.lmHeadReadScratch[0]
+	scratchCapBefore := cap(eng.lmHeadReadScratch)
+
+	vocabOffset := 1
+	for ci, count := range chunkSizes {
+		raw := make([]byte, SurfSpan(count, 1, 1))
+		// Populate padding bytes with non-zero noise to ensure unpacking ignores alignment padding.
+		for i := range raw {
+			raw[i] = 0xCC
+		}
+		for v := 0; v < count; v++ {
+			var bits uint16
+			if v < len(specialBits) {
+				bits = specialBits[v]
+			} else {
+				bits = uint16((ci*4099 + v*257) & 0xffff)
+			}
+			binary.LittleEndian.PutUint16(raw[v*RowAlignBytes:], bits)
+		}
+
+		UnpackLMHeadChunk(wantLogits, raw, vocabOffset, count)
+		eng.unpackLMHeadChunkFromDevice(raw, vocabOffset, count)
+		vocabOffset += count
+	}
+
+	if &eng.lmHeadReadScratch[0] != scratchPtrBefore || cap(eng.lmHeadReadScratch) != scratchCapBefore {
+		t.Fatalf("expected lmHeadReadScratch to be reused without reallocation")
+	}
+
+	for i := range wantLogits {
+		gotBits := math.Float32bits(eng.logits[i])
+		wantBits := math.Float32bits(wantLogits[i])
+		if gotBits != wantBits {
+			t.Fatalf("logit[%d] bit mismatch: got 0x%08x (%v), want 0x%08x (%v)",
+				i, gotBits, eng.logits[i], wantBits, wantLogits[i])
+		}
+	}
+
+	// Verify dynamic scratch growth when lmHeadReadScratch starts nil/smaller than chunk.
+	smallEng := &Engine{logits: make([]float32, 19)}
+	raw19 := make([]byte, SurfSpan(19, 1, 1))
+	for v := 0; v < 19; v++ {
+		binary.LittleEndian.PutUint16(raw19[v*RowAlignBytes:], fp16.FromFloat32(float32(v)-9.5))
+	}
+	smallEng.unpackLMHeadChunkFromDevice(raw19, 0, 19)
+	want19 := make([]float32, 19)
+	UnpackLMHeadChunk(want19, raw19, 0, 19)
+	for i := range want19 {
+		if math.Float32bits(smallEng.logits[i]) != math.Float32bits(want19[i]) {
+			t.Fatalf("dynamic scratch logit[%d] mismatch: got %v, want %v", i, smallEng.logits[i], want19[i])
+		}
+	}
 }
