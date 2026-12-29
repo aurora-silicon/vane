@@ -1357,7 +1357,17 @@ def unpackCodeLSBAt (width : Nat) (bytes : ByteArray) (baseOff i : Nat) : UInt8 
           ((bytes[bIdx].toNat >>> r) &&& 1) <<< k'
         else 0
       go k' (acc ||| bit)
-  (go width 0).toUInt8
+  -- Byte and nibble codes never cross a byte boundary. Preserve the
+  -- bit reader's zero extension even for a truncated buffer.
+  if width = 8 then
+    if h : baseOff + i < bytes.size then bytes[baseOff + i] else 0
+  else if width = 4 then
+    let j := baseOff + i / 2
+    if h : j < bytes.size then
+      if i % 2 = 0 then bytes[j] &&& (0x0f : UInt8) else bytes[j] >>> (4 : UInt8)
+    else 0
+  else
+    (go width 0).toUInt8
 
 /-- Shared bit-exact fp16 NE convolution pixel evaluator (pre-post-op) in hardware
     `(ci, convPhaseTapSlots)` accumulation order, shared by `stepNeConv`, `DagAneDesc`, and `CoreFp16Sem`.

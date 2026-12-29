@@ -1,6 +1,7 @@
 module
 
 public import Vane.Quant
+public import Vane.Spec.Machine
 import Vane.Proofs.Binary
 import Vane.Proofs.WordLayout
 
@@ -491,5 +492,69 @@ theorem packQuantChunk_lut_size_eq_expected
     perLaneScale biasInKernel hasZeroPoint blocks (lutBytes ++ encodeQuantTable format palette)
     (128 + quantTableBytes format.wKind format.wWidth)
     (by rw [ByteArray.size_append, hLut, encodeQuantTable_size format palette])
+
+open Vane.Spec.Machine
+
+private theorem unpackCodeLSBAt_go_extract (w : Nat) (bytes : ByteArray) (base i k acc : Nat) :
+    unpackCodeLSBAt.go w bytes base i k acc =
+      unpackCodeLSB.go w (bytes.extract base bytes.size) i k acc := by
+  induction k generalizing acc with
+  | zero => rfl
+  | succ k ih =>
+    rw [unpackCodeLSBAt.go, unpackCodeLSB.go, ih]
+    by_cases h : base + (i * w + k) / 8 < bytes.size
+    · have h' : (i * w + k) / 8 < (bytes.extract base bytes.size).size := by
+        rw [ByteArray.size_extract, Nat.min_self]; omega
+      simp only [h, h', ↓reduceDIte, ByteArray.getElem_extract]
+    · have h' : ¬ (i * w + k) / 8 < (bytes.extract base bytes.size).size := by
+        rw [ByteArray.size_extract, Nat.min_self]; omega
+      simp only [h, h', ↓reduceDIte]
+
+/-- The machine decoder agrees with the original bit loop for every offset and
+    code index, including reads past the end of a truncated kernel chunk. -/
+theorem unpackCodeLSBAt_eq_go (w : Nat) (bytes : ByteArray) (base i : Nat) :
+    unpackCodeLSBAt w bytes base i = (unpackCodeLSBAt.go w bytes base i w 0).toUInt8 := by
+  by_cases fast : w = 8 ∨ w = 4
+  · apply UInt8.toNat_inj.mp
+    apply Nat.eq_of_testBit_eq
+    intro r
+    by_cases hr : r < 8
+    · rw [unpackCodeLSBAt_go_extract, show ∀ n : Nat, n.toUInt8.toNat = n % 2 ^ 8 from fun _ => rfl,
+        Nat.testBit_mod_two_pow, testBit_unpackCodeLSB_go, Nat.zero_testBit,
+        Bool.false_or, decide_eq_true hr, Bool.true_and]
+      rcases fast with rfl | rfl
+      · have hb : base + i < bytes.size ↔ i < (bytes.extract base bytes.size).size := by
+          rw [ByteArray.size_extract, Nat.min_self]; omega
+        simp only [unpackCodeLSBAt, ↓reduceIte, decide_eq_true hr, Bool.true_and,
+          show (i * 8 + r) / 8 = i by omega, show (i * 8 + r) % 8 = r by omega]
+        by_cases h : base + i < bytes.size
+        · simp only [h, hb.mp h, ↓reduceDIte, ByteArray.getElem_extract]
+        · simp only [h, mt hb.mpr h, ↓reduceDIte, UInt8.toNat_zero, Nat.zero_testBit]
+      · have hb : base + i / 2 < bytes.size ↔ i / 2 < (bytes.extract base bytes.size).size := by
+          rw [ByteArray.size_extract, Nat.min_self]; omega
+        simp only [unpackCodeLSBAt, show ¬ (4 : Nat) = 8 by decide, ↓reduceIte]
+        by_cases h : base + i / 2 < bytes.size
+        · rw [dite_eq_left h]
+          split
+          · rw [UInt8.toNat_and, Nat.testBit_and, show (15 : UInt8).toNat = 2 ^ 4 - 1 from rfl,
+              Nat.testBit_two_pow_sub_one]
+            by_cases lo : r < 4
+            · simp only [decide_eq_true lo, Bool.and_true, Bool.true_and,
+                show (i * 4 + r) / 8 = i / 2 by omega, show (i * 4 + r) % 8 = r by omega,
+                hb.mp h, ↓reduceDIte, ByteArray.getElem_extract]
+            · simp [lo]
+          · rw [UInt8.toNat_shiftRight, Nat.testBit_shiftRight, show (4 : UInt8).toNat % 8 = 4 from rfl]
+            by_cases lo : r < 4
+            · simp only [decide_eq_true lo, Bool.true_and, show (i * 4 + r) / 8 = i / 2 by omega,
+                show (i * 4 + r) % 8 = 4 + r by omega, hb.mp h, ↓reduceDIte, ByteArray.getElem_extract]
+            · rw [decide_eq_false lo, Bool.false_and]
+              exact testBit_eq_false_of_lt_two_pow (w := 8) (UInt8.toNat_lt _) (by omega)
+        · rw [dite_eq_right h, UInt8.toNat_zero, Nat.zero_testBit]
+          by_cases lo : r < 4
+          · simp only [show (i * 4 + r) / 8 = i / 2 by omega, mt hb.mpr h, ↓reduceDIte, Bool.and_false]
+          · simp [lo]
+    · exact (testBit_eq_false_of_lt_two_pow (w := 8) (UInt8.toNat_lt _) (by omega)).trans
+        (testBit_eq_false_of_lt_two_pow (w := 8) (UInt8.toNat_lt _) (by omega)).symm
+  · simp only [unpackCodeLSBAt, show w ≠ 8 by omega, show w ≠ 4 by omega, ↓reduceIte]
 
 end Vane.Proofs

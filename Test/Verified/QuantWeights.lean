@@ -126,6 +126,16 @@ private def mkQuantConvGraph (tgt : Target) (inTy outTy : TensorType)
     outputs := #[outId] }
 
 public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := #[
+  (fun () => checkOk "quant kernel reader: offset, nibble order and zero extension" (do
+    let bytes := ByteArray.mk #[0xaa, 0xf8, 0x71]
+    let read := fun w i => unpackCodeLSBAt w bytes 1 i
+    if #[read 8 0, read 8 1, read 8 2] != #[0xf8, 0x71, 0] then
+      throw "byte read crossed the buffer boundary or ignored the offset"
+    if #[read 4 0, read 4 1, read 4 2, read 4 3, read 4 4, read 4 5] != #[8, 15, 1, 7, 0, 0] then
+      throw "nibble order or zero extension mismatch"
+    pure ()
+  )),
+
   -- 1. All 9 formats (int8, uint8, int4, uint4, pal1, pal2, pal4, pal6, pal8) on H16 & H17
   (fun () => checkOk "v2-strict quant positive: all 9 formats (int8/uint8/int4/uint4/pal1/pal2/pal4/pal6/pal8), 1x1, 2D linear, 3x3 same/valid, bias/relu on H16 & H17" (do
     let mut checks : Array (Unit → Except String Unit) := #[]
