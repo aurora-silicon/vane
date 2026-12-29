@@ -169,16 +169,28 @@ def packBitsLSB (width : Nat) (codes : Array UInt8) : ByteArray :=
   ByteArray.mk (Array.ofFn (n := packedByteCount width codes.size) fun b =>
     packByteLSB width codes b.val)
 
+/-- Build a byte stream without a boxed array or an indirect call per byte. -/
+@[inline] def gatherBytes (count : Nat) (byte : Nat → UInt8) : ByteArray :=
+  count.fold (fun i _ out => out.push (byte i)) (ByteArray.emptyWithCapacity count)
+
+theorem gatherBytes_size (count : Nat) (byte : Nat → UInt8) :
+    (gatherBytes count byte).size = count := by
+  unfold gatherBytes
+  change (count.fold (fun i _ (out : ByteArray) => out.push (byte i)) ByteArray.empty).size = _
+  induction count with
+  | zero => simp
+  | succ n ih => rw [Nat.fold_succ, ByteArray.size_push, ih]
+
 /-- Gather codes in hardware order while packing. Byte and nibble formats need
     only one pass, with no intermediate array of unpacked lanes. -/
 @[inline] def packQuantCodes (width count : Nat) (code : Nat → UInt8) : ByteArray :=
   if width = 8 then
-    ByteArray.mk (Array.ofFn (n := count) fun i => code i.val)
+    gatherBytes count code
   else if width = 4 then
-    ByteArray.mk (Array.ofFn (n := packedByteCount 4 count) fun b =>
-      let i := 2 * b.val
+    gatherBytes (packedByteCount 4 count) fun b =>
+      let i := 2 * b
       let hi := if i + 1 < count then code (i + 1) else 0
-      (code i &&& (0x0f : UInt8)) ||| (hi <<< (4 : UInt8)))
+      (code i &&& (0x0f : UInt8)) ||| (hi <<< (4 : UInt8))
   else
     packBitsLSB width (Array.ofFn (n := count) fun i => code i.val)
 
@@ -650,6 +662,24 @@ def encodeQuantTable (format : QuantFormat) (palette : Array UInt16) : ByteArray
         ((entry >>> 8) &&& 0xff).toUInt8)
     padToAlign raw 64
 
+/-- The common full 16-lane block has a power-of-two stride. Bound the
+    whole block before using native indices. Partial blocks, oversized inputs
+    and padding keep the general zero-extending gather. -/
+@[inline] def packBlockCodes (width : Nat) (codes : ByteArray) (cout row o0 n : Nat) : ByteArray :=
+  if n == 16 && o0 + 16 <= cout && (o0 + 16) * row <= codes.size &&
+      codes.size <= USize.size then
+    packQuantCodes width (row * 16) fun i =>
+      let j := i.toUSize
+      let src := (o0.toUSize + j % 16) * row.toUSize + j / 16
+      if h : src.toNat < codes.size then codes[src.toNat] else 0
+  else
+    packQuantCodes width (row * n) fun i =>
+      let o := o0 + i % n
+      let src := o * row + i / n
+      if o < cout then
+        if h : src < codes.size then codes[src] else 0
+      else 0
+
 /-- Encode one output-channel block `(o0, n)` inside a quantized kernel chunk:
     `[scale row][folded bias row][zp row][LSB-packed codes (c, tap, lane) lane-fastest]`. -/
 def encodeQuantBlock
@@ -691,12 +721,7 @@ def encodeQuantBlock
     else
       ByteArray.empty
   let row := cin * taps
-  let packedCodes := packQuantCodes wWidth (row * n) fun idx =>
-    let o := o0 + idx % n
-    let src := o * row + idx / n
-    if o < cout then
-      if h : src < codes.size then codes[src] else 0
-    else 0
+  let packedCodes := packBlockCodes wWidth codes cout row o0 n
   scaleBytes ++ biasBytes ++ zpBytes ++ packedCodes
 
 /-- Build a single 64-byte-aligned quantized kernel chunk for one active NE group's blocks,

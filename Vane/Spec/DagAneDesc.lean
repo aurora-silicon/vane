@@ -523,10 +523,13 @@ def PackedInputsMatch (inps : Array DagAneInput)
     physSurfs[(runtimeDagInputs inps).size]? =
       some (packStaticConstSurface (staticDagInputs inps).toList))
 
+local instance : Repr ByteArray where
+  reprPrec bs := reprPrec bs.data
+
 /-- Spec-owned zero-`Float` quantized/palettized weight descriptor for `DagAneNode.neConvQuant`. -/
 inductive QuantConvWeights where
   | pal (wWidth : Nat) (palette : Array UInt16) (codes : Array UInt8)
-  | int (wKind : UInt32) (codes : Array UInt8) (storedScales : Array UInt16)
+  | int (wKind : UInt32) (codes : ByteArray) (storedScales : Array UInt16)
         (scalePexp : Nat) (zeroPoints? : Option (Array UInt8))
         (forcedBiasShift? : Option Nat)
   deriving Repr, BEq, DecidableEq
@@ -553,6 +556,22 @@ def QuantConvWeights.Valid (cout cin taps : Nat) : QuantConvWeights → Prop
     (∀ zps, zeroPoints? = some zps → zps.size = cout) ∧
     (∀ fbs, forcedBiasShift? = some fbs → fbs ≤ maxQuantBiasShift)
 
+/-- A signed nibble can also arrive sign-extended in its source byte. -/
+def validNibbles (codes : ByteArray) (signed : Bool) : Bool := Id.run do
+  for c in codes do
+    if c > 15 && !(signed && c >= 248) then return false
+  return true
+
+/-- Already canonical nibble tensors can be shared by all descriptor extractions. -/
+def integerCodes (q : QuantWeightSpec) : ByteArray :=
+  if q.format == .int4 && !validNibbles q.codes false then
+    gatherBytes q.codes.size (fun i => intCodeAt q.codes i &&& 0x0f)
+  else q.codes
+
+theorem integerCodes_size (q : QuantWeightSpec) : (integerCodes q).size = q.codes.size := by
+  unfold integerCodes
+  split <;> simp only [gatherBytes_size]
+
 /-- Boolean validity condition for an integer `QuantWeightSpec` (`int8`/`uint8`/`int4`/`uint4`)
     with pre-materialized exact hardware `storedScales` (pure zero-`Float`). -/
 def quantIntValidCond (q : QuantWeightSpec) (cout : Nat) : Bool :=
@@ -573,8 +592,8 @@ def quantIntValidCond (q : QuantWeightSpec) (cout : Nat) : Bool :=
       | .uint4 => zps.all (fun z => z.toNat <= 15)
       | _ => true
   let codesOk := match q.format with
-    | .int4 => q.codes.data.all (fun c => c.toNat <= 15 || c.toNat >= 248)
-    | .uint4 => q.codes.data.all (fun c => c.toNat <= 15)
+    | .int4 => validNibbles q.codes true
+    | .uint4 => validNibbles q.codes false
     | _ => true
   scalesOk && fbsOk && zpOk && codesOk
 
@@ -595,10 +614,7 @@ def extractQuantConvWeights? (q : QuantWeightSpec) (cout cin taps : Nat) :
       none
   else if q.format.isInteger then
     if quantIntValidCond q cout then
-      let normCodes := match q.format with
-        | .int4 | .uint4 => q.codes.data.map (· &&& 0x0f)
-        | _ => q.codes.data
-      some (.int q.format.wKind normCodes q.storedScales q.scalePexp q.zeroPoints q.forcedBiasShift?)
+      some (.int q.format.wKind (integerCodes q) q.storedScales q.scalePexp q.zeroPoints q.forcedBiasShift?)
     else
       none
   else
@@ -641,7 +657,7 @@ def evalNeConvQuantTensor (inDims outDims : TensorDims) (kh kw pt pl : Nat)
       act.eval (evalNeConvPixel inDims.h inDims.w cin kh kw 1 1 pt pl false
         readIn weightAt biasAt ch.val r.val col.val)
   | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
-    let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cin + ci) * taps + tp) 0
+    let codeAt (oc ci tp : Nat) : UInt8 := Vane.Spec.Machine.intCodeAt codes ((oc * cin + ci) * taps + tp)
     let zpAt (oc : Nat) : UInt8 :=
       match zeroPoints? with
       | none => 0
@@ -2971,9 +2987,7 @@ theorem extractQuantConvWeights_valid {q : QuantWeightSpec} {cout cin taps : Nat
             | int8 | uint8 | int4 | uint4 =>
               simp [QuantFormat.wKind, isIntegerWeightKind, wKindUint8, wKindInt8, wKindUint4, wKindInt4]
             | pal _ => simp [hf, QuantFormat.isInteger] at hInt
-          have hNormSz : (match q.format with | .int4 | .uint4 => q.codes.data.map (· &&& 0x0f) | _ => q.codes.data).size =
-              cout * cin * taps := by
-            cases q.format <;> simp [Array.size_map, hCodeSz]
+          have hNormSz := (integerCodes_size q).trans hCodeSz
           have hZpSz : ∀ zps, q.zeroPoints = some zps → zps.size = cout := by
             intro zps hz; simp only [hz, Bool.and_eq_true, beq_iff_eq] at hZp; exact hZp.1
           have hFbsLe : ∀ fbs, q.forcedBiasShift? = some fbs → fbs ≤ maxQuantBiasShift := by

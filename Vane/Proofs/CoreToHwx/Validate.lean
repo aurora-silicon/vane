@@ -177,6 +177,10 @@ private instance : LawfulBEq ConvActDesc where
   eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h | exact congrArg _ (beq_iff_eq.mp h)
   rfl {a} := by cases a with | lut x => exact beq_self_eq_true x | _ => rfl
 
+private instance : LawfulBEq ByteArray where
+  eq_of_beq {a b} h := ByteArray.ext (beq_iff_eq.mp (show (a.data == b.data) = true from h))
+  rfl {a} := show (a.data == a.data) = true from beq_self_eq_true _
+
 private instance : LawfulBEq QuantConvWeights where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> first

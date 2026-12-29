@@ -103,8 +103,7 @@ theorem extractQuantConvWeights?_valid {q : Vane.Quant.QuantWeightSpec} {cout ci
       have hScSzB := band_r h2; simp only [Bool.or_eq_true, beq_iff_eq] at hScSzB; exact hScSzB
     have hWK : isIntegerWeightKind q.format.wKind = true := by
       cases hf : q.format with | int8 | uint8 | int4 | uint4 => rfl | pal _ => rw [hf] at hInt; cases hInt
-    have hNormSz : (match q.format with | .int4 | .uint4 => q.codes.data.map (· &&& 0x0f) | _ => q.codes.data).size = cout * cin * taps := by
-      have hD : q.codes.data.size = cout * cin * taps := hSz; cases q.format <;> simp only [Array.size_map] <;> exact hD
+    have hNormSz := (integerCodes_size q).trans hSz
     exact ⟨hWK, hNormSz, hScSz, hScFin, of_decide_eq_true (band_r (band_l h2)),
       (fun zps hz => by rw [hz] at hZp; exact beq_iff_eq.mp (band_l hZp)),
       (fun fbs hf => by rw [hf] at hFbs; exact of_decide_eq_true hFbs)⟩

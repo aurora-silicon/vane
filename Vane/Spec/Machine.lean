@@ -1344,7 +1344,7 @@ def evalNeConvQuantIntPixel
   if relu then neRelu u else u
 
 /-- Pure LSB-first `width`-bit code unpacker reading at byte base `baseOff` inside `bytes`. -/
-def unpackCodeLSBAt (width : Nat) (bytes : ByteArray) (baseOff i : Nat) : UInt8 :=
+@[inline] def unpackCodeLSBAt (width : Nat) (bytes : ByteArray) (baseOff i : Nat) : UInt8 :=
   let rec go (k acc : Nat) : Nat :=
     match k with
     | 0 => acc
@@ -1980,12 +1980,20 @@ def neConvRegs : List Nat := [
   regKernelStage, regKernelBaseLo, regKernelBaseHi,
   regOut0, regOut1, regOut2, regOut3, regOut4, regOut5] ++ neConvChunkRegs
 
+local instance : Repr ByteArray where
+  reprPrec bs := reprPrec bs.data
+
+/-- Read a logical integer weight code with the same zero default as the
+    original array descriptor, without materializing a boxed array. -/
+@[inline] def intCodeAt (codes : ByteArray) (i : Nat) : UInt8 :=
+  if h : i < codes.size then codes[i] else 0
+
 /-- Decoded quantized or palettized NE convolution kernel payload reconstructed directly from
     `__KERN_0` and NE control registers. -/
 inductive DecodedNeConvQuant where
   | pal (wWidth : Nat) (palette : Array UInt16) (codes : Array UInt8)
   | int (wKind : UInt32) (hasZP : Bool) (biasInKernel : Bool)
-        (codes : Array UInt8) (scales : Array UInt16) (scalePexp : Nat)
+        (codes : ByteArray) (scales : Array UInt16) (scalePexp : Nat)
         (zeroPoints : Array UInt8) (biasShift : Nat)
   deriving Repr, BEq, DecidableEq
 
@@ -2047,6 +2055,11 @@ def decodeNeConvSparseBlock (kBytes : ByteArray) (pos chunkEnd expVecs : Nat) (l
   if decoded.size != 16 * expVecs then
     throw s!"{label}: sparse block decoded {decoded.size} slots != expected {16 * expVecs}"
   pure (decoded, bodyEnd)
+
+/-- Gather the flattened [input, tap] row for one output lane. Each
+    successive input or tap advances by the width of the output block. -/
+@[inline] def appendQuantRow (acc bytes : ByteArray) (width pos lane lanes count : Nat) : ByteArray :=
+  count.fold (fun j _ out => out.push (unpackCodeLSBAt width bytes pos (j * lanes + lane))) acc
 
 /-- Decode quantized/palettized NE convolution registers and `__KERN_0` chunks (dense stride-1
     `1x1` or `3x3`, `int8`/`uint8`/`int4`/`uint4`/`pal1`/`pal2`/`pal4`/`pal6`/`pal8`),
@@ -2145,7 +2158,11 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
   let kernBaseOff := (wHi.value.toNat <<< 32) ||| wLo.value.toNat
   if kernBaseOff % 64 != 0 then
     .error s!"NE conv quant: kernelBaseOff {kernBaseOff} is not 64-byte aligned"
-  let kBytes ← readSlice hwx kSec.offset.toNat kSec.size.toNat
+  -- Keep chunk limits section-relative. Resolve checked slots to absolute
+  -- offsets once so each task can read its rows from the original HWX.
+  if kSec.offset.toNat + kSec.size.toNat > hwx.size then
+    throw "NE conv quant: __KERN_0 exceeds HWX size"
+  let kBytes := hwx
   let groups := (1 : Nat) <<< f
   let rep := ((1 : Nat) <<< logNE) >>> f
   if rep == 0 || groups * rep > 16 then
@@ -2192,7 +2209,7 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
         throw s!"NE conv quant: invalid chunk slot {s} alignment/size (off={cOff}, sz={cSz})"
       if kernBaseOff + cOff + cSz > kSec.size.toNat then
         throw s!"NE conv quant: chunk slot {s} exceeds __KERN_0 size {kSec.size}"
-      slotRanges := slotRanges.set! s (some (kernBaseOff + cOff, cSz))
+      slotRanges := slotRanges.set! s (some (kSec.offset.toNat + kernBaseOff + cOff, cSz))
       activeCount := activeCount + 1
     else
       if offW?.isSome || sizeW?.isSome then
@@ -2204,9 +2221,7 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
   let taps := kh * kw
   let totalWeights := cout * cin * taps
   let tblBytes := quantTableBytes wKind wWidth
-  let mut codesArr : Array UInt8 := Array.replicate totalWeights 0
-  let mut codeSeen : Array Bool := Array.replicate totalWeights false
-  let mut weightsArr : Array UInt16 := if isPal then Array.replicate totalWeights 0x0000 else #[]
+  let mut rows : Array (Option (Nat × Nat × Nat)) := Array.replicate cout none
   let mut biasArr : Array UInt16 := Array.replicate cout 0x0000
   let mut biasSeen : Array Bool := Array.replicate cout (!biasInKernel)
   let initScale : UInt16 := if isPal || perLaneScale then 0x3c00 else scaleVal.toUInt16
@@ -2223,7 +2238,7 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
       let some (chunkStart, chunkSize) := slotRanges.getD s0 none
         | throw s!"NE conv quant: missing primary chunk slot {s0} for group {g}"
       let chunkEnd := chunkStart + chunkSize
-      if info.target.profile.replicateKernelChunkSlots then
+      if info.target.profile.replicateKernelChunkSlots && rep > 1 then
         let refSlice ← readSlice kBytes chunkStart chunkSize
         for j in [1 : rep] do
           let sj := g * rep + j
@@ -2247,47 +2262,41 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
         pos := pos + 128
       if pos + tblBytes > chunkEnd then
         throw s!"NE conv quant: table truncated in group {g}"
-      let curPal : Array UInt16 ←
-        if wKind == wKindInt4 then
-          for i in [:16] do
-            let b ← readU8 kBytes (pos + i)
-            if b != int4DecodeTable.getD i 0 then
-              throw s!"NE conv quant: int4 decode table mismatch at byte {i} in group {g}"
-          for i in [16 : tblBytes] do
-            let b ← readU8 kBytes (pos + i)
-            if b != 0 then
-              throw s!"NE conv quant: non-zero int4 table padding at byte {i} in group {g}"
-          pure #[]
-        else if wKind == wKindUint4 then
-          for i in [:16] do
-            let b ← readU8 kBytes (pos + i)
-            if b != uint4DecodeTable.getD i 0 then
-              throw s!"NE conv quant: uint4 decode table mismatch at byte {i} in group {g}"
-          for i in [16 : tblBytes] do
-            let b ← readU8 kBytes (pos + i)
-            if b != 0 then
-              throw s!"NE conv quant: non-zero uint4 table padding at byte {i} in group {g}"
-          pure #[]
-        else if isPal then
-          let numEntries := (1 : Nat) <<< wWidth
-          let mut pal : Array UInt16 := Array.mkEmpty numEntries
-          for i in [:numEntries] do
-            let h ← readU16LE kBytes (pos + 2 * i)
-            if !f16IsFinite h then
-              throw s!"NE conv quant: palette[{i}] ({toHex h.toNat}) is not finite fp16"
-            pal := pal.push h
-          for i in [2 * numEntries : tblBytes] do
-            let b ← readU8 kBytes (pos + i)
-            if b != 0 then
-              throw s!"NE conv quant: non-zero palette padding at byte {i} in group {g}"
-          match palette? with
-          | none => palette? := some pal
-          | some pal0 =>
-            if pal != pal0 then
-              throw s!"NE conv quant: palette in group {g} differs from earlier group"
-          pure pal
-        else
-          pure #[]
+      if wKind == wKindInt4 then
+        for i in [:16] do
+          let b ← readU8 kBytes (pos + i)
+          if b != int4DecodeTable.getD i 0 then
+            throw s!"NE conv quant: int4 decode table mismatch at byte {i} in group {g}"
+        for i in [16 : tblBytes] do
+          let b ← readU8 kBytes (pos + i)
+          if b != 0 then
+            throw s!"NE conv quant: non-zero int4 table padding at byte {i} in group {g}"
+      else if wKind == wKindUint4 then
+        for i in [:16] do
+          let b ← readU8 kBytes (pos + i)
+          if b != uint4DecodeTable.getD i 0 then
+            throw s!"NE conv quant: uint4 decode table mismatch at byte {i} in group {g}"
+        for i in [16 : tblBytes] do
+          let b ← readU8 kBytes (pos + i)
+          if b != 0 then
+            throw s!"NE conv quant: non-zero uint4 table padding at byte {i} in group {g}"
+      else if isPal then
+        let numEntries := (1 : Nat) <<< wWidth
+        let mut pal : Array UInt16 := Array.mkEmpty numEntries
+        for i in [:numEntries] do
+          let h ← readU16LE kBytes (pos + 2 * i)
+          if !f16IsFinite h then
+            throw s!"NE conv quant: palette[{i}] ({toHex h.toNat}) is not finite fp16"
+          pal := pal.push h
+        for i in [2 * numEntries : tblBytes] do
+          let b ← readU8 kBytes (pos + i)
+          if b != 0 then
+            throw s!"NE conv quant: non-zero palette padding at byte {i} in group {g}"
+        match palette? with
+        | none => palette? := some pal
+        | some pal0 =>
+          if pal != pal0 then
+            throw s!"NE conv quant: palette in group {g} differs from earlier group"
       pos := pos + tblBytes
       for (o0, n) in blocks do
         if o0 + n > cout then
@@ -2333,24 +2342,21 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
         let codeBytes := (codeCount * wWidth + 7) / 8
         if pos + codeBytes > chunkEnd then
           throw s!"NE conv quant: packed code block truncated in group {g}"
-        for ci in [:cin] do
-          for tp in [:taps] do
-            for k in [:n] do
-              let oc := o0 + k
-              let idx := (oc * cin + ci) * taps + tp
-              let packedIdx := (ci * taps + tp) * n + k
-              if idx >= totalWeights || codeSeen.getD idx true then
-                throw s!"NE conv quant: invalid or duplicate code index {idx}"
-              let c := unpackCodeLSBAt wWidth kBytes pos packedIdx
-              codesArr := codesArr.set! idx c
-              codeSeen := codeSeen.set! idx true
-              if isPal then
-                weightsArr := weightsArr.set! idx (curPal.getD c.toNat 0x0000)
+        -- Each lane contributes the complete contiguous [cin, taps] row
+        -- of one output. Check ownership once per row, even across groups.
+        for k in [:n] do
+          let oc := o0 + k
+          if (rows.getD oc none).isSome then
+            throw s!"NE conv quant: duplicate code row {oc}"
+          rows := rows.set! oc (some (pos, k, n))
         pos := pos + codeBytes
       if pos > chunkEnd || alignUp (pos - chunkStart) 64 != chunkSize then
         throw s!"NE conv quant: group {g} chunk size {chunkSize} does not match decoded bytes {pos - chunkStart}"
-  if !codeSeen.all id then
-    .error "NE conv quant: incomplete code coverage across kernel chunks"
+  let mut codesArr := ByteArray.emptyWithCapacity totalWeights
+  for row in rows do
+    let some (pos, k, n) := row
+      | throw "NE conv quant: incomplete code coverage across kernel chunks"
+    codesArr := appendQuantRow codesArr kBytes wWidth pos k n (cin * taps)
   if !biasSeen.all id then
     .error "NE conv quant: incomplete bias coverage across kernel chunks"
   if !scaleSeen.all id then
@@ -2361,13 +2367,14 @@ def decodeNeConvQuantKernel (hwx : ByteArray) (info : HwxInfo) (ws : Array Decod
     .error "NE conv quant: lut enabled but no LUT decoded"
   if isPal then
     let some pal := palette? | .error "NE conv quant: palette format decoded no palette table"
+    let codes := codesArr.data
     pure {
-      weights := weightsArr
+      weights := codes.map (fun c => pal.getD c.toNat 0x0000)
       bias := biasArr
       relu := isRelu
       lut? := lut?
       neScale := scaleVal.toUInt16
-      quant? := some (.pal wWidth pal codesArr)
+      quant? := some (.pal wWidth pal codes)
     }
   else
     pure {
@@ -2806,7 +2813,7 @@ def stepNeConv (hwx : ByteArray) (info : HwxInfo) (totalTasks taskId : Nat)
         some (neConvPostOp kern.relu kern.lut? kern.neScale
           (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
     | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
-      let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+      let codeAt (oc ci tp : Nat) : UInt8 := Vane.Spec.Machine.intCodeAt codes ((oc * cinW + ci) * taps + tp)
       let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
       let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
       st.writeBuf dst.target dst.port cout outH outW fun oc oy ox =>

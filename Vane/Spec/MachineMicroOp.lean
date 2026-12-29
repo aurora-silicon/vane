@@ -472,7 +472,7 @@ def evalNeConvKernelPixel (hin win cinW kh kw sy sx pt pl : Nat) (isDw : Bool)
     neConvPostOp kern.relu kern.lut? kern.neScale
       (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox)
   | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
-    let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+    let codeAt (oc ci tp : Nat) : UInt8 := Vane.Spec.Machine.intCodeAt codes ((oc * cinW + ci) * taps + tp)
     let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
     let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
     neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
