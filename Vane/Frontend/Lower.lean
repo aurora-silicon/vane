@@ -1,7 +1,7 @@
 module
 
 public import Vane.Spec.OnnxGraphSem
-public import Vane.UnifiedChain
+public import Vane.WeightTemplate
 public import Vane.IR.Rewrite
 import Vane.IR.Passes.LayoutLift
 import Vane.Spec.FrozenFusion
@@ -7419,17 +7419,13 @@ def compileOnnxViewFuel : Nat := 256
 def compileOnnxViewFuelFor (g : SSAGraph CoreOp) : Nat :=
   Nat.max 4 (Nat.min compileOnnxViewFuel (2 * g.nodes.size))
 
-/-- Compile raw self-contained static-shape FP16 `.onnx` bytes into a semantically sealed
-    `VerifiedUnifiedChain` certificate.
-
-    Pipeline (zero unproved passes):
-    `parseOnnx` → `lowerOnnxToCore` → `layoutLiftCore` → `fuseConvActBitExactCore` → `dce` →
-    `viewSimplify` → `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` →
-    (`sealUnifiedSingle` | `sealUnifiedPartitioned` | `sealUnifiedSpatialTiled`). -/
-def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
+/-- Compile a resident ONNX model with an optional untrusted packing hint.
+    Always lower the current graph and its initializers. Partitioned and
+    spatially tiled models use the ordinary compiler. -/
+def compileOnnxModel (model : OnnxModel) (opts : CompileOnnxOpts := {})
+    (hint : Option Vane.WeightTemplate.Template := none) :
     Except String VerifiedUnifiedChain := do
   checkSpatialTilePartitionConflict opts.spatialTileMode (opts.partitionMode != .off)
-  let model ← parseOnnx rawOnnx
   let g0 ← lowerOnnxToCore model opts.target
   let gLift := layoutLiftCore g0
   let g1 := (fuseConvActBitExactCore gLift).1
@@ -7445,10 +7441,15 @@ def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
     let tiled ← compileSpatialTiledAneProgram aneProg opts.spatialTileMode opts.stripMode opts.allowWStrip
     sealUnifiedSpatialTiled aneProg tiled
   else if opts.partitionMode == .off then
-    let (finalAne, cm) ← compileAneProgram aneProg opts.stripMode opts.allowWStrip
-    sealUnifiedSingle aneProg cm finalAne
+    Vane.WeightTemplate.compileSingle aneProg opts.stripMode opts.allowWStrip hint
   else
     let part ← compilePartitionedAneProgram aneProg opts.partitionMode opts.stripMode opts.allowWStrip
     sealUnifiedPartitioned aneProg part
+
+/-- Parse the serialized graph and use the same verified model compiler. -/
+def compileOnnxBytes (rawOnnx : ByteArray) (opts : CompileOnnxOpts := {}) :
+    Except String VerifiedUnifiedChain := do
+  let model ← parseOnnx rawOnnx
+  compileOnnxModel model opts
 
 end Vane.Frontend.Lower
