@@ -22,6 +22,8 @@ def x2  : Gpr := 2#5
 def x3  : Gpr := 3#5
 def x4  : Gpr := 4#5
 def x5  : Gpr := 5#5
+def x6  : Gpr := 6#5
+def x7  : Gpr := 7#5
 def x8  : Gpr := 8#5
 def x9  : Gpr := 9#5
 def x10 : Gpr := 10#5
@@ -30,6 +32,9 @@ def x12 : Gpr := 12#5
 def x13 : Gpr := 13#5
 def x14 : Gpr := 14#5
 def x15 : Gpr := 15#5
+def x16 : Gpr := 16#5
+def x17 : Gpr := 17#5
+def x18 : Gpr := 18#5
 def x19 : Gpr := 19#5
 def x20 : Gpr := 20#5
 def x21 : Gpr := 21#5
@@ -40,6 +45,8 @@ def x25 : Gpr := 25#5
 def x26 : Gpr := 26#5
 def x27 : Gpr := 27#5
 def x28 : Gpr := 28#5
+def x29 : Gpr := 29#5
+def x30 : Gpr := 30#5
 def xzr : Gpr := 31#5
 
 /-- Branch condition codes used by `_start`, matching `Arm64.CondCode.ofBits`. -/
@@ -47,7 +54,9 @@ inductive AsmCond where
   | eq  -- 0x0: Z == 1
   | ne  -- 0x1: Z == 0
   | hs  -- 0x2: C == 1 (unsigned >=)
+  | lo  -- 0x3: C == 0 (unsigned <)
   | hi  -- 0x8: C == 1 && Z == 0 (unsigned >)
+  | ls  -- 0x9: C == 0 || Z == 1 (unsigned <=)
   | lt  -- 0xb: N != V (signed <)
   | le  -- 0xd: Z == 1 || N != V (signed <=)
   deriving DecidableEq, Repr, Inhabited
@@ -57,7 +66,9 @@ def AsmCond.bits : AsmCond → BitVec 4
   | .eq => 0x0#4
   | .ne => 0x1#4
   | .hs => 0x2#4
+  | .lo => 0x3#4
   | .hi => 0x8#4
+  | .ls => 0x9#4
   | .lt => 0xb#4
   | .le => 0xd#4
 
@@ -81,6 +92,12 @@ inductive AsmInstr where
   | subReg64 (rd rn rm : Gpr)
   /-- `AND Xd, Xn, Xm` -/
   | andReg64 (rd rn rm : Gpr)
+  /-- `EOR Xd, Xn, Xm` -/
+  | eorReg64 (rd rn rm : Gpr)
+  /-- `MVN Xd, Xm` (`ORN Xd, XZR, Xm`) -/
+  | mvn64 (rd rm : Gpr)
+  /-- `MUL Xd, Xn, Xm` (`MADD Xd, Xn, Xm, XZR`) -/
+  | mul64 (rd rn rm : Gpr)
   /-- `CMP Xn, #imm12` (`SUBS XZR, Xn, #imm12`) -/
   | cmpImm64 (rn : Gpr) (imm12 : BitVec 12)
   /-- `CMP Xn, Xm` (`SUBS XZR, Xn, Xm`) -/
@@ -97,8 +114,16 @@ inductive AsmInstr where
   | ldrhImm (rt rn : Gpr) (imm12 : BitVec 12)
   /-- `STRH Wt, [Xn, #(imm12 * 2)]` (unsigned 16-bit store; `rt = xzr` stores 0) -/
   | strhImm (rt rn : Gpr) (imm12 : BitVec 12)
+  /-- `LDRB Wt, [Xn, #imm12]` (unsigned 8-bit load zero-extended to `Xt`) -/
+  | ldrbImm (rt rn : Gpr) (imm12 : BitVec 12)
+  /-- `STRB Wt, [Xn, #imm12]` (unsigned 8-bit store; `rt = xzr` stores 0) -/
+  | strbImm (rt rn : Gpr) (imm12 : BitVec 12)
   /-- `B #imm26` (PC-relative signed instruction offset) -/
   | b (imm26 : BitVec 26)
+  /-- `BL #imm26` (PC-relative signed branch-and-link to `x30`) -/
+  | bl (imm26 : BitVec 26)
+  /-- `RET` (`RET x30 = 0xd65f03c0`) -/
+  | ret
   /-- `B.<cond> #imm19` (PC-relative signed instruction offset) -/
   | bCond (cond : AsmCond) (imm19 : BitVec 19)
   /-- `CBZ Xt, #imm19` (PC-relative signed instruction offset) -/
@@ -130,6 +155,12 @@ def encodeInstr : AsmInstr → BitVec 32
     0xcb000000#32 ||| (rm.zeroExtend 32 <<< 16) ||| (rn.zeroExtend 32 <<< 5) ||| rd.zeroExtend 32
   | .andReg64 rd rn rm =>
     0x8a000000#32 ||| (rm.zeroExtend 32 <<< 16) ||| (rn.zeroExtend 32 <<< 5) ||| rd.zeroExtend 32
+  | .eorReg64 rd rn rm =>
+    0xca000000#32 ||| (rm.zeroExtend 32 <<< 16) ||| (rn.zeroExtend 32 <<< 5) ||| rd.zeroExtend 32
+  | .mvn64 rd rm =>
+    0xaa2003e0#32 ||| (rm.zeroExtend 32 <<< 16) ||| rd.zeroExtend 32
+  | .mul64 rd rn rm =>
+    0x9b007c00#32 ||| (rm.zeroExtend 32 <<< 16) ||| (rn.zeroExtend 32 <<< 5) ||| rd.zeroExtend 32
   | .cmpImm64 rn imm12 =>
     0xf100001f#32 ||| (imm12.zeroExtend 32 <<< 10) ||| (rn.zeroExtend 32 <<< 5)
   | .cmpReg64 rn rm =>
@@ -146,8 +177,16 @@ def encodeInstr : AsmInstr → BitVec 32
     0x79400000#32 ||| (imm12.zeroExtend 32 <<< 10) ||| (rn.zeroExtend 32 <<< 5) ||| rt.zeroExtend 32
   | .strhImm rt rn imm12 =>
     0x79000000#32 ||| (imm12.zeroExtend 32 <<< 10) ||| (rn.zeroExtend 32 <<< 5) ||| rt.zeroExtend 32
+  | .ldrbImm rt rn imm12 =>
+    0x39400000#32 ||| (imm12.zeroExtend 32 <<< 10) ||| (rn.zeroExtend 32 <<< 5) ||| rt.zeroExtend 32
+  | .strbImm rt rn imm12 =>
+    0x39000000#32 ||| (imm12.zeroExtend 32 <<< 10) ||| (rn.zeroExtend 32 <<< 5) ||| rt.zeroExtend 32
   | .b imm26 =>
     0x14000000#32 ||| imm26.zeroExtend 32
+  | .bl imm26 =>
+    0x94000000#32 ||| imm26.zeroExtend 32
+  | .ret =>
+    0xd65f03c0#32
   | .bCond cond imm19 =>
     0x54000000#32 ||| (imm19.zeroExtend 32 <<< 5) ||| cond.bits.zeroExtend 32
   | .cbz64 rt imm19 =>
@@ -178,6 +217,7 @@ inductive AsmItem where
   | op (ins : AsmInstr)
   | label (name : String)
   | bTo (target : String)
+  | blTo (target : String)
   | bCondTo (cond : AsmCond) (target : String)
   | cbzTo (rt : Gpr) (target : String)
   | cbnzTo (rt : Gpr) (target : String)
@@ -206,6 +246,15 @@ private def resolveItem (labels : List (String × Nat)) (idx : Nat) :
         .error s!"aarch64 assembler: B target '{tgt}' offset {diff} out of 26-bit range"
       else
         .ok (some (.b (BitVec.ofInt 26 diff)))
+  | .blTo tgt =>
+    match lookupLabel tgt labels with
+    | none => .error s!"aarch64 assembler: undefined BL target '{tgt}'"
+    | some tIdx =>
+      let diff : Int := (tIdx : Int) - (idx : Int)
+      if diff < -(1 <<< 25) || diff >= (1 <<< 25) then
+        .error s!"aarch64 assembler: BL target '{tgt}' offset {diff} out of 26-bit range"
+      else
+        .ok (some (.bl (BitVec.ofInt 26 diff)))
   | .bCondTo cond tgt =>
     match lookupLabel tgt labels with
     | none => .error s!"aarch64 assembler: undefined conditional branch target '{tgt}'"

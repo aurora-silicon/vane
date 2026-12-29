@@ -244,7 +244,9 @@ def asmCondToArm64 : AsmCond → Arm64.CondCode
   | .eq => .EQ
   | .ne => .NE
   | .hs => .CS
+  | .lo => .CC
   | .hi => .HI
+  | .ls => .LS
   | .lt => .LT
   | .le => .LE
 
@@ -263,6 +265,9 @@ def asmInstrToArm64 : AsmInstr → Arm64.Instr
   | .addRegLsl64 rd rn rm sh => .addSubShift .W64 .ADD (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL sh.toNat
   | .subReg64 rd rn rm => .addSubShift .W64 .SUB (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
   | .andReg64 rd rn rm => .logicalShift .W64 .AND (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
+  | .eorReg64 rd rn rm => .logicalShift .W64 .EOR (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
+  | .mvn64 rd rm => .logicalShift .W64 .ORN (Reg.fromZRBits rd) .xzr (Reg.fromZRBits rm) .LSL 0
+  | .mul64 rd rn rm => .dataProc3 .W64 .MADD (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .xzr
   | .cmpImm64 rn imm12 => .addSubImm .W64 .SUBS .xzr (Reg.fromSPBits rn) imm12 false
   | .cmpReg64 rn rm => .addSubShift .W64 .SUBS .xzr (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
   | .ldr64Imm rt rn imm12 => .ldr .W64 .X64 false (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64 <<< 3))
@@ -271,7 +276,11 @@ def asmInstrToArm64 : AsmInstr → Arm64.Instr
   | .str32Imm rt rn imm12 => .str .W32 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64 <<< 2))
   | .ldrhImm rt rn imm12 => .ldr .W32 .H16 false (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64 <<< 1))
   | .strhImm rt rn imm12 => .str .H16 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64 <<< 1))
+  | .ldrbImm rt rn imm12 => .ldr .W32 .B8 false (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64))
+  | .strbImm rt rn imm12 => .str .B8 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64))
   | .b imm26 => .b (imm26.signExtend 64 <<< 2)
+  | .bl imm26 => .bl (imm26.signExtend 64 <<< 2)
+  | .ret => .ret (Reg.gpr 30#5)
   | .bCond cond imm19 => .bCond (asmCondToArm64 cond) (imm19.signExtend 64 <<< 2)
   | .cbz64 rt imm19 => .cbz .W64 false (Reg.fromZRBits rt) (imm19.signExtend 64 <<< 2)
   | .cbnz64 rt imm19 => .cbz .W64 true (Reg.fromZRBits rt) (imm19.signExtend 64 <<< 2)
@@ -480,6 +489,87 @@ theorem decode_andReg64 (rd rn rm : Gpr) :
       some (.logicalShift .W64 .AND (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0) :=
   decode_logicalShift_common 0x8a000000#32 0#2 false rd rn rm rfl rfl rfl rfl rfl rfl rfl rfl rfl
 
+theorem decode_eorReg64 (rd rn rm : Gpr) :
+    Arm64.decode (encodeInstr (.eorReg64 rd rn rm)) =
+      some (.logicalShift .W64 .EOR (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0) :=
+  decode_logicalShift_common 0xca000000#32 2#2 false rd rn rm rfl rfl rfl rfl rfl rfl rfl rfl rfl
+
+theorem decode_mvn64 (rd rm : Gpr) :
+    Arm64.decode (encodeInstr (.mvn64 rd rm)) =
+      some (.logicalShift .W64 .ORN (Reg.fromZRBits rd) .xzr (Reg.fromZRBits rm) .LSL 0) := by
+  have h := decode_logicalShift_common 0xaa200000#32 1#2 true rd 31#5 rm rfl rfl rfl rfl rfl rfl rfl rfl rfl
+  have heq : encodeInstr (.mvn64 rd rm) =
+      0xaa200000#32 ||| (rm.zeroExtend 32 <<< 16) ||| ((31#5).zeroExtend 32 <<< 5) ||| rd.zeroExtend 32 := by
+    simp only [encodeInstr]
+    have hbase : (0xaa2003e0#32 : BitVec 32) = 0xaa200000#32 ||| ((31#5).zeroExtend 32 <<< 5) := rfl
+    rw [hbase]; exact bv32_or4_mid _ _ _ _
+  rw [heq]; simpa [LogicalOp.ofBits, Reg.fromZRBits] using h
+
+theorem decode_mul64 (rd rn rm : Gpr) :
+    Arm64.decode (encodeInstr (.mul64 rd rn rm)) =
+      some (.dataProc3 .W64 .MADD (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .xzr) := by
+  let w := 0x9b007c00#32 ||| (rm.zeroExtend 32 <<< 16) ||| (rn.zeroExtend 32 <<< 5) ||| rd.zeroExtend 32
+  have h7f : w &&& 0x7f000000#32 = 0x1b000000#32 := by
+    simp only [w]; exact (bv32_or3_and rfl rfl rfl).trans rfl
+  have h3f : w &&& 0x3f000000#32 = 0x1b000000#32 := submask_eq h7f rfl
+  have h1f : w &&& 0x1f000000#32 = 0x1b000000#32 := submask_eq h7f rfl
+  have h7c : w &&& 0x7c000000#32 = 0x18000000#32 := submask_eq h7f rfl
+  have h7e : w &&& 0x7e000000#32 = 0x1a000000#32 := submask_eq h7f rfl
+  have hp := notPrefix6_of_mask h7f rfl rfl rfl rfl (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hd := notDpImm_of_mask h1f rfl rfl rfl (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have h26 := and_ne_of_submask h7c (sub := 0x7c000000#32) (b := 0x14000000#32) rfl (by decide)
+  have h25a := and_ne_of_submask h7e (sub := 0x7e000000#32) (b := 0x34000000#32) rfl (by decide)
+  have h25b := and_ne_of_submask h7e (sub := 0x7e000000#32) (b := 0x36000000#32) rfl (by decide)
+  have hBcond := and_ne_of_submask h7f (sub := 0xff000010#32) (b := 0x54000000#32) rfl (by decide)
+  have hBr := and_ne_of_submask h7f (sub := 0xff9ffc1f#32) (b := 0xd61f0000#32) rfl (by decide)
+  have hLog := and_ne_of_submask h1f (sub := 0x1f000000#32) (b := 0x0a000000#32) rfl (by decide)
+  have hAddSubSh := and_ne_of_submask h1f (sub := 0x1f200000#32) (b := 0x0b000000#32) rfl (by decide)
+  have hAddSubExt := and_ne_of_submask h1f (sub := 0x1fe00000#32) (b := 0x0b200000#32) rfl (by decide)
+  have hCarry := and_ne_of_submask h1f (sub := 0x1fe0fc00#32) (b := 0x1a000000#32) rfl (by decide)
+  have hCcmp := and_ne_of_submask h3f (sub := 0x3fe00410#32) (b := 0x3a400000#32) rfl (by decide)
+  have hCsel := and_ne_of_submask h3f (sub := 0x3fe00800#32) (b := 0x1a800000#32) rfl (by decide)
+  have hDp1 := and_ne_of_submask h7f (sub := 0x7fff0000#32) (b := 0x5ac00000#32) rfl (by decide)
+  have hCrc := and_ne_of_submask h7f (sub := 0x7fe0e000#32) (b := 0x1ac04000#32) rfl (by decide)
+  have hDp2 := and_ne_of_submask h7f (sub := 0x7fe00000#32) (b := 0x1ac00000#32) rfl (by decide)
+  have hDp3 := and_eq_true_of_eq h7f
+  have hSfW : w.getLsbD 31 = true := by simp only [w, BitVec.getLsbD_or]; rfl
+  have hOp31W : w.extractLsb' 21 3 = 0#3 := by
+    simp only [w, bv32_extractLsb'_or, bv32_extractLsb'_zeroExtend_zero 21 3 rd (by omega),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 5 21 3 rn (Or.inr (by omega)),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 16 21 3 rm (Or.inr (by omega)), BitVec.or_zero]; rfl
+  have hO0W : w.getLsbD 15 = false := by
+    simp only [w, BitVec.getLsbD_or, bv32_getLsbD_zeroExtend_false 15 rd (by omega),
+      bv32_getLsbD_zeroExtend_shiftLeft_false 5 15 rn (Or.inr (by omega)),
+      bv32_getLsbD_zeroExtend_shiftLeft_false 16 15 rm (Or.inl (by omega)), Bool.or_false]; rfl
+  have hRmW : w.extractLsb' 16 5 = rm := by
+    simp only [w, bv32_extractLsb'_or, bv32_extractLsb'_zeroExtend_zero 16 5 rd (by omega),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 5 16 5 rn (Or.inr (by omega)),
+      bv32_extractLsb'_zeroExtend_shiftLeft_self 16 rm (by omega)]
+    rw [show (0x9b007c00#32).extractLsb' 16 5 = 0#5 from rfl, BitVec.zero_or, BitVec.or_zero, BitVec.or_zero]
+  have hRaW : w.extractLsb' 10 5 = 31#5 := by
+    simp only [w, bv32_extractLsb'_or, bv32_extractLsb'_zeroExtend_zero 10 5 rd (by omega),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 5 10 5 rn (Or.inr (by omega)),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 16 10 5 rm (Or.inl (by omega)), BitVec.or_zero]; rfl
+  have hRnW : w.extractLsb' 5 5 = rn := by
+    simp only [w, bv32_extractLsb'_or, bv32_extractLsb'_zeroExtend_zero 5 5 rd (by omega),
+      bv32_extractLsb'_zeroExtend_shiftLeft_self 5 rn (by omega),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 16 5 5 rm (Or.inl (by omega))]
+    rw [show (0x9b007c00#32).extractLsb' 5 5 = 0#5 from rfl, BitVec.zero_or, BitVec.zero_or, BitVec.or_zero]
+  have hRdW : w.extractLsb' 0 5 = rd := by
+    simp only [w, bv32_extractLsb'_or, bv32_extractLsb'_zeroExtend_self rd (by omega),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 5 0 5 rn (Or.inl (by omega)),
+      bv32_extractLsb'_zeroExtend_shiftLeft_zero 16 0 5 rm (Or.inl (by omega))]
+    rw [show (0x9b007c00#32).extractLsb' 0 5 = 0#5 from rfl, BitVec.zero_or, BitVec.zero_or, BitVec.zero_or]
+  change Arm64.decode w = _
+  generalize hw_eq : w = v
+  rw [hw_eq] at hp hd h26 h25a h25b hBcond hBr hLog hAddSubSh hAddSubExt hCarry hCcmp hCsel hDp1 hCrc hDp2 hDp3 hSfW hOp31W hO0W hRmW hRaW hRnW hRdW
+  unfold Arm64.decode
+  simp only [hp.nop, hp.svc, hp.brk, hp.hint, hp.udf, hp.zva, hd.adr, hd.a23, hd.b23, hd.c23,
+    hd.d23, hd.e23, h26, h25a, h25b, hBcond, hBr, hLog, hAddSubSh, hAddSubExt, hCarry, hCcmp,
+    hCsel, hDp1, hCrc, hDp2, hDp3, hSfW, hOp31W, hO0W, hRmW, hRaW, hRnW, hRdW,
+    Bool.false_and, Bool.false_eq_true, ↓reduceIte, RegWidth.ofBool, Reg.fromZRBits]
+  rfl
+
 private theorem decode_addSubShift_common (base : BitVec 32) (isSub setFlags : Bool)
     (rd rn rm : Gpr) (shift : BitVec 6)
     (hMask24 : base &&& 0x1f200000#32 = 0x0b000000#32) (hMask24b : base &&& 0x1f000000#32 = 0x0b000000#32)
@@ -674,6 +764,16 @@ theorem decode_strhImm (rt rn : Gpr) (imm12 : BitVec 12) :
       some (.str .H16 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64 <<< 1))) :=
   decode_ldstUImm_common 0x79000000#32 1 0 rt rn imm12 rfl (by decide) rfl rfl rfl rfl rfl
 
+theorem decode_ldrbImm (rt rn : Gpr) (imm12 : BitVec 12) :
+    Arm64.decode (encodeInstr (.ldrbImm rt rn imm12)) =
+      some (.ldr .W32 .B8 false (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64))) := by
+  simpa [encodeInstr, mkLoadStoreInst] using decode_ldstUImm_common 0x39400000#32 0 1 rt rn imm12 rfl (by decide) rfl rfl rfl rfl rfl
+
+theorem decode_strbImm (rt rn : Gpr) (imm12 : BitVec 12) :
+    Arm64.decode (encodeInstr (.strbImm rt rn imm12)) =
+      some (.str .B8 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64))) := by
+  simpa [encodeInstr, mkLoadStoreInst] using decode_ldstUImm_common 0x39000000#32 0 0 rt rn imm12 rfl (by decide) rfl rfl rfl rfl rfl
+
 theorem decode_b (imm26 : BitVec 26) :
     Arm64.decode (encodeInstr (.b imm26)) = some (.b (imm26.signExtend 64 <<< 2)) := by
   let w := 0x14000000#32 ||| imm26.zeroExtend 32
@@ -692,6 +792,29 @@ theorem decode_b (imm26 : BitVec 26) :
   change Arm64.decode w = _; unfold Arm64.decode
   simp only [hp.nop, hp.svc, hp.brk, hp.hint, hp.udf, hp.zva, hd.adr, hd.a23, hd.b23, hd.c23,
     hd.d23, hd.e23, hB, hBl, hImm, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+theorem decode_bl (imm26 : BitVec 26) :
+    Arm64.decode (encodeInstr (.bl imm26)) = some (.bl (imm26.signExtend 64 <<< 2)) := by
+  let w := 0x94000000#32 ||| imm26.zeroExtend 32
+  have h26 : w &&& 0xfc000000#32 = 0x94000000#32 := by
+    simp only [w]; rw [bv32_or_and_eq_left (bv32_zeroExtend_and_eq_zero _ _ rfl)]; rfl
+  have h7c : w &&& 0x7c000000#32 = 0x14000000#32 := submask_eq h26 rfl
+  have h1c : w &&& 0x1c000000#32 = 0x14000000#32 := submask_eq h26 rfl
+  have hp := notPrefix6_of_mask h26 rfl rfl rfl rfl (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hd := notDpImm_of_mask h1c rfl rfl rfl (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+  have hB := and_eq_true_of_eq h7c
+  have hBl : w.getLsbD 31 = true := by
+    simp only [w, BitVec.getLsbD_or, bv32_getLsbD_zeroExtend_false 31 imm26 (by omega), Bool.or_false]; rfl
+  have hImm : w.extractLsb' 0 26 = imm26 := by
+    simp only [w, bv32_extractLsb'_or, bv32_extractLsb'_zeroExtend_self imm26 (by omega)]
+    rw [show (0x94000000#32).extractLsb' 0 26 = 0#26 from rfl, BitVec.zero_or]
+  change Arm64.decode w = _; unfold Arm64.decode
+  simp only [hp.nop, hp.svc, hp.brk, hp.hint, hp.udf, hp.zva, hd.adr, hd.a23, hd.b23, hd.c23,
+    hd.d23, hd.e23, hB, hBl, hImm, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+
+theorem decode_ret :
+    Arm64.decode (encodeInstr .ret) = some (.ret (Reg.gpr 30#5)) := by
+  rfl
 
 theorem decode_bCond (cond : AsmCond) (imm19 : BitVec 19) :
     Arm64.decode (encodeInstr (.bCond cond imm19)) =
@@ -781,6 +904,9 @@ theorem decode_encodeInstr (i : AsmInstr) :
   · exact decode_addRegLsl64 _ _ _ _
   · exact decode_subReg64 _ _ _
   · exact decode_andReg64 _ _ _
+  · exact decode_eorReg64 _ _ _
+  · exact decode_mvn64 _ _
+  · exact decode_mul64 _ _ _
   · exact decode_cmpImm64 _ _
   · exact decode_cmpReg64 _ _
   · exact decode_ldr64Imm _ _ _
@@ -789,7 +915,11 @@ theorem decode_encodeInstr (i : AsmInstr) :
   · exact decode_str32Imm _ _ _
   · exact decode_ldrhImm _ _ _
   · exact decode_strhImm _ _ _
+  · exact decode_ldrbImm _ _ _
+  · exact decode_strbImm _ _ _
   · exact decode_b _
+  · exact decode_bl _
+  · exact decode_ret
   · exact decode_bCond _ _
   · exact decode_cbz64 _ _
   · exact decode_cbnz64 _ _
@@ -903,7 +1033,7 @@ private theorem collectLabelsAux_append (idx : Nat) (acc : List (String × Nat))
   | cons x rest ih =>
     cases x with
     | label nm => exact ih idx ((nm, idx) :: acc)
-    | op _ | bTo _ | bCondTo _ _ | cbzTo _ _ | cbnzTo _ _ =>
+    | op _ | bTo _ | blTo _ | bCondTo _ _ | cbzTo _ _ | cbnzTo _ _ =>
       simp only [List.cons_append, collectLabelsAux, countAsmOps]
       rw [show idx + (1 + countAsmOps rest) = idx + 1 + countAsmOps rest by omega]
       exact ih (idx + 1) acc
@@ -933,7 +1063,7 @@ private theorem assembleAux_append (labels : List (String × Nat)) (idx : Nat)
           simp only [hres] at hx
           exact ih idx acc hx hy
         | op _ => simp [resolveItem] at hres
-        | bTo _ | bCondTo _ _ | cbzTo _ _ | cbnzTo _ _ =>
+        | bTo _ | blTo _ | bCondTo _ _ | cbzTo _ _ | cbnzTo _ _ =>
           simp only [resolveItem] at hres
           split at hres
           · simp at hres
@@ -941,7 +1071,7 @@ private theorem assembleAux_append (labels : List (String × Nat)) (idx : Nat)
       | some ins =>
         cases x with
         | label nm => simp [resolveItem] at hres
-        | op _ | bTo _ | bCondTo _ _ | cbzTo _ _ | cbnzTo _ _ =>
+        | op _ | bTo _ | blTo _ | bCondTo _ _ | cbzTo _ _ | cbnzTo _ _ =>
           simp only [countAsmOps] at hy
           simp only [hres] at hx
           have hadd : idx + 1 + countAsmOps rest = idx + (1 + countAsmOps rest) := by omega

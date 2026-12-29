@@ -1,7 +1,6 @@
 module
 
-public import Vane.Spec.VaneServer
-import Vane.Elf.Common
+public import Vane.Spec.LlmServer
 
 public section
 
@@ -17,7 +16,6 @@ partial `read`/`write`, and `-EINTR` injection), plus FP16 surface builders, use
 namespace Test.VaneSim
 
 open Arm64
-open Vane.Elf
 open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine
@@ -32,13 +30,20 @@ abbrev FastSeg := Nat × Nat × Nat × AsmCore.Perm × Array (BitVec 8)
 
 /-- Configuration options for the `vaneServerMachine` concrete simulator. -/
 structure SimOpts where
-  target        : Vane.TaskStream.Target := .h17
-  maxReadChunk  : Option Nat := none
-  maxWriteChunk : Option Nat := none
-  fuel          : Nat := 500000
+  target          : Vane.TaskStream.Target := .h17
+  maxReadChunk    : Option Nat := none
+  maxWriteChunk   : Option Nat := none
+  fuel            : Nat := 500000
+  /-- Optional test-only hardware NaN fault injector: `(execIdx, halfwordIdx)` overwrites
+      halfword `halfwordIdx` of output surface 0 on the 0-based `execIdx`-th `H16_EXEC` call
+      with quiet FP16 NaN (`0x7e00`). Default `none` (exact `AneH17` semantics). -/
+  injectNaNAtExec : Option (Nat × Nat) := none
 
 /-- Canonical 16 KiB-aligned `SHM_SLOT` `mmap` base address (`64 GiB`, well below stack). -/
 def SHM_MMAP_BASE : BitVec 64 := 0x1000000000#64
+
+/-- Canonical 16 KiB-aligned `WEIGHTS_FD` `mmap` base address (`80 GiB`, disjoint from `SHM_SLOT`). -/
+def WEIGHTS_MMAP_BASE : BitVec 64 := 0x1400000000#64
 
 def mkFastMem (segs : Array FastSeg) (fallback : Arm64.Memory) : Arm64.Memory :=
   ⟨fun a =>
@@ -140,7 +145,8 @@ def writeExecOutputSurfacesFast (segs : Array FastSeg) :
 /-- Deterministic concrete `H16Exec` step matching `execIoctlH16ExecRel` on the canonical
     sequential `seqTrace prog.fps.size` schedule, updating writable segments in O(N). -/
 def execIoctlH16ExecDet (s : Arm64.State) (dev : VaneDeviceState) (fd argPtr : BitVec 64)
-    (segs : Array FastSeg) (fallback : Arm64.Memory) :
+    (segs : Array FastSeg) (fallback : Arm64.Memory)
+    (injectNaN? : Option Nat := none) :
     Arm64.State × VaneDeviceState × List AneEffect × Array FastSeg :=
   match dev.ane.slots fd with
   | none =>
@@ -179,7 +185,16 @@ def execIoctlH16ExecDet (s : Arm64.State) (dev : VaneDeviceState) (fd argPtr : B
             let inSurfs := inList.toArray
             let tr := seqTrace prog.fps.size
             match runProgramConcurrent prog.hwx prog.info inSurfs tr with
-            | .ok outSurfs =>
+            | .ok outSurfsRaw =>
+              let outSurfs :=
+                match injectNaN? with
+                | some hwIdx =>
+                  if h0 : 0 < outSurfsRaw.size then
+                    let s0 := outSurfsRaw[0]'h0
+                    let s0' := if hIdx : hwIdx < s0.size then s0.set hwIdx (some 0x7e00) hIdx else s0
+                    outSurfsRaw.set 0 s0' h0
+                  else outSurfsRaw
+                | none => outSurfsRaw
               match writeExecOutputSurfacesFast segs pairs outSurfs.toList with
               | some segs' =>
                 let mem' := mkFastMem segs' fallback
@@ -196,7 +211,8 @@ def execIoctlH16ExecDet (s : Arm64.State) (dev : VaneDeviceState) (fd argPtr : B
 
 /-- Deterministic concrete `SVC #0` step faithful to `vaneServerSvcRel opts.target`, supporting
     `mmap`/`munmap`, capped `read`/`write` chunks, and `-EINTR` injection. -/
-def stepSvcDet (opts : SimOpts) (s : VaneState) (segs : Array FastSeg) (fallback : Arm64.Memory) :
+def stepSvcDet (opts : SimOpts) (s : VaneState) (segs : Array FastSeg) (fallback : Arm64.Memory)
+    (execCount : Nat := 0) :
     VaneState × List VaneEffect × Array FastSeg :=
   let nr := s.cpu.readReg64 Reg.x8
   let (sRaw, effs, segsOut) : VaneState × List VaneEffect × Array FastSeg :=
@@ -230,7 +246,11 @@ def stepSvcDet (opts : SimOpts) (s : VaneState) (segs : Array FastSeg) (fallback
             let (memFlat, segs') := flattenMem segs cpu'.mem fallback
             ({ cpu := { cpu' with mem := memFlat }, dev := dev' }, evs.map VaneEffect.ane, segs')
           else if cmd == IOCTL_ANE_H16_EXEC then
-            let (cpu', dev', evs, segs') := execIoctlH16ExecDet s.cpu s.dev fd argPtr segs fallback
+            let injectNaN? : Option Nat :=
+              match opts.injectNaNAtExec with
+              | some (targetIdx, hwIdx) => if execCount == targetIdx then some hwIdx else none
+              | none => none
+            let (cpu', dev', evs, segs') := execIoctlH16ExecDet s.cpu s.dev fd argPtr segs fallback injectNaN?
             ({ cpu := cpu', dev := dev' }, evs.map VaneEffect.ane, segs')
           else
             ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.trap s.cpu.mem s.cpu.os "unmodeled ioctl cmd"),
@@ -266,6 +286,27 @@ def stepSvcDet (opts : SimOpts) (s : VaneState) (segs : Array FastSeg) (fallback
         | none =>
           ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.trap s.cpu.mem s.cpu.os "SHM_SLOT missing"),
              dev := s.dev }, [], segs)
+      else if flags == MAP_SHARED && offset == 0#64 && len > 0 && !rawFd.slt 0#32 &&
+              isWeightsFd s.cpu.os fd then
+        match s.dev.ane.weights with
+        | some wt =>
+          let size := alignUp16K len
+          if wt.fd != fd || wt.mappedBase.isSome || prot != PROT_READ || size > alignUp16K wt.size then
+            ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.trap s.cpu.mem s.cpu.os "invalid WEIGHTS_FD mmap"),
+               dev := s.dev }, [], segs)
+          else
+            let srcArr := wt.bytes.toArray
+            let arr := Array.ofFn (n := size) fun i => srcArr.getD i.val 0#8
+            let newSeg : FastSeg := (WEIGHTS_MMAP_BASE.toNat, size, size, AsmCore.Perm.ro, arr)
+            let segs' := segs.push newSeg
+            let mem' := mkFastMem segs' fallback
+            let wt' := { wt with mappedBase := some WEIGHTS_MMAP_BASE, mappedLen := size }
+            let dev' := s.dev.setAne (s.dev.ane.setWeights (some wt'))
+            ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal mem' s.cpu.os WEIGHTS_MMAP_BASE),
+               dev := dev' }, [], segs')
+        | none =>
+          ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.trap s.cpu.mem s.cpu.os "WEIGHTS_FD missing"),
+             dev := s.dev }, [], segs)
       else
         ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.trap s.cpu.mem s.cpu.os "unmodeled mmap"),
            dev := s.dev }, [], segs)
@@ -274,6 +315,17 @@ def stepSvcDet (opts : SimOpts) (s : VaneState) (segs : Array FastSeg) (fallback
       let addr := Arm64.untaggedAddr args.a0
       let len := args.a1.toNat
       let size := alignUp16K len
+      let weightsOverlap : Bool :=
+        match s.dev.ane.weights with
+        | some wt =>
+          match wt.mappedBase with
+          | some wBase => rangesOverlap addr.toNat size wBase.toNat wt.mappedLen
+          | none => false
+        | none => false
+      if weightsOverlap then
+        ({ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.trap s.cpu.mem s.cpu.os "munmap on WEIGHTS_FD not supported"),
+           dev := s.dev }, [], segs)
+      else
       match s.dev.ane.shm with
       | some shm =>
         if shm.mappedBase == some addr && size == shm.mappedLen && size > 0 then
@@ -374,7 +426,7 @@ def buildInstrCache (img : AsmCore.Process.ElfImage) : Nat × Array (Option Arm6
   | none => (0, #[])
   | some rx =>
     let arr := rx.bytes.toArray
-    let nWords := (min arr.size CFG_OFFSET) / 4
+    let nWords := (min arr.size 0x4000) / 4
     let cache := Array.ofFn (n := nWords) fun i =>
       let off := 4 * i.val
       let b0 := arr[off]!.zeroExtend 32
@@ -400,7 +452,7 @@ def runDet (opts : SimOpts) (img : AsmCore.Process.ElfImage) (s0 : VaneState) :
       if h : idx < instrCache.size then instrCache[idx]
       else baseCpuProgram.fetchMem (mkFastMem segs fallback) pc
     else baseCpuProgram.fetchMem (mkFastMem segs fallback) pc
-  let rec go (rem steps : Nat) (s : VaneState) (segs : Array FastSeg)
+  let rec go (rem steps execCount : Nat) (s : VaneState) (segs : Array FastSeg)
       (revEffs : List VaneEffect) :
       Except String (VaneState × List VaneEffect × Nat) :=
     if s.cpu.status != .Running then
@@ -413,25 +465,26 @@ def runDet (opts : SimOpts) (img : AsmCore.Process.ElfImage) (s0 : VaneState) :
         match fetchCached segs s.cpu.pc with
         | none =>
           let s' := { cpu := { s.cpu with status := .Halted }, dev := s.dev }
-          go r (steps + 1) s' segs revEffs
+          go r (steps + 1) execCount s' segs revEffs
         | some (.system false 0#16) =>
           let sWithMem := { s with cpu := { s.cpu with mem := mkFastMem segs fallback } }
-          let (s', evs, segs') := stepSvcDet opts sWithMem segs fallback
+          let (s', evs, segs') := stepSvcDet opts sWithMem segs fallback execCount
           let sBare := { s' with cpu := { s'.cpu with mem := fallback } }
-          go r (steps + 1) sBare segs' (evs.reverse ++ revEffs)
+          let didExec := evs.any fun e => match e with | .ane (.aneExec ..) => true | _ => false
+          go r (steps + 1) (if didExec then execCount + 1 else execCount) sBare segs' (evs.reverse ++ revEffs)
         | some inst =>
           match tryFastStr segs s.cpu inst with
           | some (cpu', segs') =>
-            go r (steps + 1) { cpu := cpu', dev := s.dev } segs' revEffs
+            go r (steps + 1) execCount { cpu := cpu', dev := s.dev } segs' revEffs
           | none =>
             let cpu' := Arm64.execInstPure inst { s.cpu with mem := mkFastMem segs fallback }
             match inst with
             | .str .. =>
               let (_, segs') := flattenMem segs cpu'.mem fallback
-              go r (steps + 1) { cpu := { cpu' with mem := fallback }, dev := s.dev } segs' revEffs
+              go r (steps + 1) execCount { cpu := { cpu' with mem := fallback }, dev := s.dev } segs' revEffs
             | _ =>
-              go r (steps + 1) { cpu := { cpu' with mem := fallback }, dev := s.dev } segs revEffs
-  go opts.fuel 0 s0 initSegs []
+              go r (steps + 1) execCount { cpu := { cpu' with mem := fallback }, dev := s.dev } segs revEffs
+  go opts.fuel 0 0 s0 initSegs []
 
 /-- Build initial `SHM_SLOT` backing state for `vaneServerMachine` simulation. -/
 def mkShmBacking (lay : ShmSlotLayout) (initBytes : List (BitVec 8)) : ShmSlotState :=
@@ -474,9 +527,49 @@ def runServerUnderMachine (srv : CompiledOnnxServer) (stdinBytes : List (BitVec 
   let img ← Arm64.Process.ElfImage.parse srv.elfBytes
   runServerImgUnderMachine img srv.shmSlotLayout stdinBytes shmInitBytes opts deviceFault eintrBudget
 
-/-- Verify no ANE program slots, dmabufs, or fences remain open on fds `0..31`. -/
+/-- Execute a pre-parsed LLM `VaneServer` `ElfImage` with inherited `SHM_SLOT` (`fd 3`) and
+    external weights bundle (`fd 4`) under `vaneServerMachine .h17`. -/
+def runLlmServerImgUnderMachine (img : AsmCore.Process.ElfImage) (lay : ShmSlotLayout)
+    (bundleBytes : ByteArray) (stdinBytes : List (BitVec 8))
+    (shmInitBytes : List (BitVec 8) := List.replicate lay.totalSize 0#8)
+    (opts : SimOpts := { target := .h17, fuel := 2000000 })
+    (deviceFault : Option (BitVec 64) := none) (eintrBudget : Nat := 0) :
+    Except String (VaneState × AsmCore.Process.ProcessOutcome × List VaneEffect × Nat) := do
+  let shm := mkShmBacking lay shmInitBytes
+  let wt : ExternalWeightsState := {
+    fd         := 4#64
+    size       := bundleBytes.size
+    bytes      := byteArrayToBytes bundleBytes
+    mappedBase := none
+    mappedLen  := 0
+  }
+  let srvInit : VaneServerInit := {
+    shm         := some shm
+    weights     := some wt
+    deviceFault := deviceFault
+    eintrBudget := eintrBudget
+  }
+  let s0 ← initVaneServerState img { stdin := stdinBytes } srvInit
+  let (sf, tr, steps) ← runDet opts img s0
+  match sf.cpu.status with
+  | .Exited code =>
+    let out := AsmCore.Process.ProcessOutcome.ofOsState code sf.cpu.os
+    pure (sf, out, tr, steps)
+  | other =>
+    .error s!"LLM VaneServer terminated with non-Exited status {repr other} at pc={sf.cpu.pc} after {steps} steps"
+
+/-- Parse raw LLM server ELF64 bytes and execute under `vaneServerMachine .h17`. -/
+def runLlmServerUnderMachine (srv : CompiledLlmServer) (stdinBytes : List (BitVec 8))
+    (shmInitBytes : List (BitVec 8) := List.replicate srv.shmSlotLayout.totalSize 0#8)
+    (opts : SimOpts := { target := .h17, fuel := 2000000 })
+    (deviceFault : Option (BitVec 64) := none) (eintrBudget : Nat := 0) :
+    Except String (VaneState × AsmCore.Process.ProcessOutcome × List VaneEffect × Nat) := do
+  let img ← Arm64.Process.ElfImage.parse srv.elfBytes
+  runLlmServerImgUnderMachine img srv.shmSlotLayout srv.bundleBytes stdinBytes shmInitBytes opts deviceFault eintrBudget
+
+/-- Verify no ANE program slots, dmabufs, or fences remain open on fds `0..1023`. -/
 def checkAllSlotsClosed (sf : VaneState) : Bool :=
-  (List.range 32).all fun i =>
+  (List.range 1024).all fun i =>
     let fd := BitVec.ofNat 64 i
     (sf.dev.ane.slots fd).isNone && (sf.dev.ane.dmabufs fd).isNone && (sf.dev.ane.fences fd).isNone
 
