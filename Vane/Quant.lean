@@ -169,6 +169,19 @@ def packBitsLSB (width : Nat) (codes : Array UInt8) : ByteArray :=
   ByteArray.mk (Array.ofFn (n := packedByteCount width codes.size) fun b =>
     packByteLSB width codes b.val)
 
+/-- Gather codes in hardware order while packing. Byte and nibble formats need
+    only one pass, with no intermediate array of unpacked lanes. -/
+@[inline] def packQuantCodes (width count : Nat) (code : Nat → UInt8) : ByteArray :=
+  if width = 8 then
+    ByteArray.mk (Array.ofFn (n := count) fun i => code i.val)
+  else if width = 4 then
+    ByteArray.mk (Array.ofFn (n := packedByteCount 4 count) fun b =>
+      let i := 2 * b.val
+      let hi := if i + 1 < count then code (i + 1) else 0
+      (code i &&& (0x0f : UInt8)) ||| (hi <<< (4 : UInt8)))
+  else
+    packBitsLSB width (Array.ofFn (n := count) fun i => code i.val)
+
 /-- Decode the `i`-th `width`-bit code from an LSB-first packed byte stream `bytes`. -/
 def unpackCodeLSB (width : Nat) (bytes : ByteArray) (i : Nat) : UInt8 :=
   let rec go (k : Nat) (acc : Nat) : Nat :=
@@ -677,19 +690,13 @@ def encodeQuantBlock
         else 0)
     else
       ByteArray.empty
-  let codeArr : Array UInt8 :=
-    Array.ofFn (n := cin * taps * n) fun idx =>
-      let k := idx.val % n
-      let rem := idx.val / n
-      let tp := rem % taps
-      let ci := rem / taps
-      let o := o0 + k
-      if o < cout then
-        let codeIdx := (o * cin + ci) * taps + tp
-        if codeIdx < codes.size then codes.get! codeIdx else 0
-      else
-        0
-  let packedCodes := packBitsLSB wWidth codeArr
+  let row := cin * taps
+  let packedCodes := packQuantCodes wWidth (row * n) fun idx =>
+    let o := o0 + idx % n
+    let src := o * row + idx / n
+    if o < cout then
+      if h : src < codes.size then codes[src] else 0
+    else 0
   scaleBytes ++ biasBytes ++ zpBytes ++ packedCodes
 
 /-- Build a single 64-byte-aligned quantized kernel chunk for one active NE group's blocks,

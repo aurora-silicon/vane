@@ -54,6 +54,8 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       for cnt in #[0, 1, 2, 3, 5, 7, 8, 9, 13, 16, 33] do
         let codes := Array.ofFn (n := cnt) fun i => ((i.val * 19 + 5) % 256).toUInt8
         let packed := Vane.Quant.packBitsLSB w codes
+        if Vane.Quant.packQuantCodes w cnt (fun i => codes[i]!) != packed then
+          throw s!"w={w} cnt={cnt}: gathered codes differ from generic packing"
         if packed.size != packedByteCount w cnt then
           throw s!"w={w} cnt={cnt}: packed size {packed.size} != {packedByteCount w cnt}"
         let unpacked := Vane.Quant.unpackBitsLSB w packed cnt
@@ -68,6 +70,17 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     -- c0=0b111111, c1=0b000001 -> b0 = 0x3f | (1<<6) = 0x7f, b1 = 0 | (0x0a<<4) = 0xa0, b2 = 0x02 | (0x15<<2) = 0x56
     if p6.data != #[0x7f, 0xa0, 0x56] then
       throw s!"6-bit LSB packing mismatch: got {p6.data}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "quant block: signed codes, nonzero channel offset and odd tail" (do
+    -- Skip channel 0. Three lanes per tap put a nibble pair across a tap boundary.
+    let codes := ByteArray.mk #[0, 0, 0, 0xf8, 7, 0xff, 4, 0xff, 0xf9, 3, 0, 6]
+    let pack := fun w => Vane.Quant.encodeQuantBlock w codes 4 1 3 #[] #[] none false false false 1 3
+    if (pack 8).data != #[0xf8, 4, 3, 7, 0xff, 0, 0xff, 0xf9, 6] then
+      throw "incorrect byte lane order"
+    if (pack 4).data != #[0x48, 0x73, 0x0f, 0x9f, 0x06] then
+      throw "incorrect signed nibble masking or tail padding"
     pure ()
   ))
 
