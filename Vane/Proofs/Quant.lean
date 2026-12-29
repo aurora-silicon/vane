@@ -209,6 +209,61 @@ private theorem testBit_packByteLSB (w : Nat) (codes : Array UInt8) (b r : Nat) 
       if h : (8 * b + j) / w < codes.size then codes[(8 * b + j) / w].toNat.testBit ((8 * b + j) % w) else false
     else false) hr
 
+private theorem byte_eq_of_testBit {a b : UInt8}
+    (h : ∀ r < 8, a.toNat.testBit r = b.toNat.testBit r) : a = b := by
+  apply UInt8.toNat_inj.mp
+  apply Nat.eq_of_testBit_eq
+  intro r
+  by_cases hr : r < 8
+  · exact h r hr
+  · rw [testBit_eq_false_of_lt_two_pow (w := 8) a.toNat_lt (by omega),
+        testBit_eq_false_of_lt_two_pow (w := 8) b.toNat_lt (by omega)]
+
+/-- Gathering directly into bytes preserves the generic LSB-first layout,
+    including masked signed codes and a zero high nibble for odd counts. -/
+theorem packQuantCodes_eq (w count : Nat) (code : Nat → UInt8) :
+    packQuantCodes w count code =
+      packBitsLSB w (Array.ofFn (n := count) fun i => code i.val) := by
+  unfold packQuantCodes
+  split
+  · subst w
+    apply ByteArray.ext
+    apply Array.ext
+    · simp only [packBitsLSB, Array.size_ofFn, packedByteCount]; omega
+    intro b hb _
+    have h : b < count := by simpa only [Array.size_ofFn] using hb
+    simp only [packBitsLSB, Array.getElem_ofFn]
+    apply byte_eq_of_testBit
+    intro r hr
+    rw [testBit_packByteLSB _ _ _ _ hr]
+    simp only [Array.size_ofFn, show 8 * b + r < count * 8 by omega, ↓reduceIte,
+      show (8 * b + r) / 8 = b by omega, h, ↓reduceDIte, Array.getElem_ofFn,
+      show (8 * b + r) % 8 = r by omega]
+  split
+  · subst w
+    apply ByteArray.ext
+    apply Array.ext
+    · simp only [packBitsLSB, Array.size_ofFn]
+    intro b hb _
+    simp only [Array.size_ofFn, packedByteCount] at hb
+    simp only [packBitsLSB, Array.getElem_ofFn]
+    apply byte_eq_of_testBit
+    intro r hr
+    rw [testBit_packByteLSB _ _ _ _ hr, UInt8.toNat_or, Nat.testBit_or,
+      UInt8.toNat_and, Nat.testBit_and, UInt8.toNat_shiftLeft, Nat.testBit_mod_two_pow,
+      Nat.testBit_shiftLeft, show (4 : UInt8).toNat % 8 = 4 from rfl,
+      show (15 : UInt8).toNat = 2 ^ 4 - 1 from rfl, Nat.testBit_two_pow_sub_one]
+    by_cases hlo : r < 4
+    · simp only [Array.size_ofFn, show 8 * b + r < count * 4 by omega, ↓reduceIte,
+        show (8 * b + r) / 4 = 2 * b by omega, show 2 * b < count by omega, ↓reduceDIte,
+        Array.getElem_ofFn, show (8 * b + r) % 4 = r by omega, decide_eq_true hlo,
+        decide_eq_false (show ¬ r ≥ 4 by omega), Bool.and_true, Bool.false_and, Bool.and_false, Bool.or_false]
+    · simp only [Array.size_ofFn, show (8 * b + r) / 4 = 2 * b + 1 by omega,
+        show (8 * b + r) % 4 = r - 4 by omega, decide_eq_false hlo, decide_eq_true hr,
+        decide_eq_true (show r ≥ 4 by omega), Bool.and_false, Bool.true_and, Bool.false_or]
+      split <;> simp_all [Array.getElem_ofFn, show 8 * b + r < count * 4 ↔ 2 * b + 1 < count by omega]
+  · rfl
+
 private theorem testBit_unpackCodeLSB_go (w : Nat) (bytes : ByteArray) (i : Nat) :
     ∀ (k acc m : Nat),
       (unpackCodeLSB.go w bytes i k acc).testBit m =
@@ -373,7 +428,7 @@ theorem encodeQuantBlock_size
       perLaneScale biasInKernel hasZeroPoint o0 n).size =
     quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint n := by
   unfold encodeQuantBlock quantBlockBytes
-  simp only [ByteArray.size_append, packBitsLSB_size, Array.size_ofFn]
+  simp only [ByteArray.size_append, packQuantCodes_eq, packBitsLSB_size, Array.size_ofFn]
   have hempty : ByteArray.empty.data.size = 0 := rfl
   cases perLaneScale <;> cases biasInKernel <;> cases hasZeroPoint <;>
     simp only [Bool.false_eq_true, ↓reduceIte, ByteArray.size, hempty, Array.size_ofFn,
