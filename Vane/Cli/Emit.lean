@@ -1,6 +1,6 @@
 module
 
-public import Vane.UnifiedChain
+public import Vane.Elf.Elf64Emit
 
 public section
 
@@ -206,5 +206,22 @@ def writeVerifiedUnifiedChain
     writeDagChainBundle dir chain vc.part chain.stageHwx (by simpa [hK] using hSz) verLabel emitSections
   | .spatialTile vt =>
     writeSpatialTiledBundle dir chain vt.tiled chain.stageHwx (by simpa [hK] using hSz) verLabel emitSections
+
+/-- Sole sanctioned disk writer for semantically verified standalone static `aarch64-linux`
+    ELF64 binaries (`Vane.Elf.VerifiedElf`). Writes `elf.bytes` to `path` and sets POSIX
+    executable permissions (`0o755`), returning `.ok elf.bytes.size` or `.error msg`. -/
+def writeVerifiedElf (path : System.FilePath) (elf : Vane.Elf.VerifiedElf) :
+    IO (Except String Nat) := do
+  try
+    if let some parent := path.parent then
+      if parent.toString != "" then
+        IO.FS.createDirAll parent
+    IO.FS.writeBinFile path elf.bytes
+    let rx : IO.AccessRight := { read := true, execution := true }
+    let rwx : IO.AccessRight := { read := true, write := true, execution := true }
+    IO.setAccessRights path { user := rwx, group := rx, other := rx }
+    pure (.ok elf.bytes.size)
+  catch e =>
+    pure (.error s!"failed to write verified ELF to '{path}': {e}")
 
 end Vane.Cli

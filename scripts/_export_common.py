@@ -596,6 +596,99 @@ def compile_and_validate_job(
     return job.label, len(stages), total_tasks, total_hwx_bytes, elapsed
 
 
+def compile_server_elf_job(
+    job: CompileJob,
+    vane_bin: Path,
+    target: str,
+) -> Tuple[str, int, int, int, float]:
+    """Compile one ONNX model to a verified static VaneServer ELF64 binary + .meta.json sidecar.
+
+    Writes `<job.out_dir>.elf` (mode 0755) and `<job.out_dir>.meta.json`.
+    Returns (label, num_stages, 0, elf_bytes, elapsed_s).
+    """
+    t0 = time.monotonic()
+    elf_path = Path(f"{job.out_dir}.elf")
+    meta_path = Path(f"{job.out_dir}.meta.json")
+    elf_path.parent.mkdir(parents=True, exist_ok=True)
+    if job.keep_onnx_path is not None:
+        onnx_path = job.keep_onnx_path
+        onnx_path.parent.mkdir(parents=True, exist_ok=True)
+        cleanup_onnx = False
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f"vane_{job.label.replace('/', '_')}_", suffix=".onnx")
+        os.close(fd)
+        onnx_path = Path(tmp_name)
+        cleanup_onnx = True
+
+    try:
+        onnx_path.write_bytes(job.onnx_bytes)
+        cmd = [
+            str(vane_bin),
+            "compile-server-elf",
+            "--target",
+            target,
+            "--partition",
+            "auto",
+            "--model",
+            str(onnx_path),
+            "-o",
+            str(elf_path),
+            "--json",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"vane compile-server-elf failed for {job.label}:\nSTDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}"
+            )
+    finally:
+        if cleanup_onnx and onnx_path.exists():
+            onnx_path.unlink()
+
+    if not elf_path.exists():
+        raise RuntimeError(f"{job.label}: compile-server-elf succeeded but did not produce {elf_path}")
+
+    try:
+        meta = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"vane compile-server-elf emitted invalid JSON for {job.label}: {exc}\nSTDOUT:\n{res.stdout}"
+        ) from exc
+
+    if not isinstance(meta, dict):
+        raise RuntimeError(f"{job.label}: compile-server-elf JSON must be an object, got {type(meta).__name__}")
+
+    required_keys = (
+        "target",
+        "stages",
+        "num_slots",
+        "in_offset",
+        "in_bytes",
+        "out_offset",
+        "out_bytes",
+        "slot_stride",
+        "total_size",
+        "req_non_nan",
+        "req_ne_norm",
+        "inputs",
+        "outputs",
+    )
+    for key in required_keys:
+        if key not in meta:
+            raise RuntimeError(f"{job.label}: compile-server-elf JSON missing required key {key!r}: {meta}")
+    if not isinstance(meta["inputs"], list) or len(meta["inputs"]) == 0:
+        raise RuntimeError(f"{job.label}: compile-server-elf JSON must include non-empty 'inputs': {meta}")
+    if not isinstance(meta["outputs"], list) or len(meta["outputs"]) == 0:
+        raise RuntimeError(f"{job.label}: compile-server-elf JSON must include non-empty 'outputs': {meta}")
+
+    # Strip host build directory paths from metadata sidecars.
+    meta["out"] = elf_path.name
+
+    os.chmod(elf_path, 0o755)
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    elapsed = time.monotonic() - t0
+    return job.label, int(meta["stages"]), 0, elf_path.stat().st_size, elapsed
+
+
 def detect_vane_bin(explicit: Optional[str]) -> Path:
     if explicit:
         p = Path(explicit).resolve()

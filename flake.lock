@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "arm64-semantics": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797471888,
+        "narHash": "sha256-82D2+LSoIXiHZoLB2fLD8hlRffLgHLWl9WIyfd3IFNY=",
+        "owner": "google-deepmind",
+        "repo": "code-verification",
+        "rev": "d0650dd3a2ec5f02e3fb75f21ecaca0e26ebc979",
+        "type": "github"
+      },
+      "original": {
+        "owner": "google-deepmind",
+        "repo": "code-verification",
+        "rev": "d0650dd3a2ec5f02e3fb75f21ecaca0e26ebc979",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1795234589,
@@ -18,6 +35,7 @@
     },
     "root": {
       "inputs": {
+        "arm64-semantics": "arm64-semantics",
         "nixpkgs": "nixpkgs"
       }
     }

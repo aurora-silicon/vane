@@ -2,6 +2,7 @@ name = "vane"
 version = "0.1.0"
 defaultTargets = ["Vane", "vane", "vane-test", "vane-audit"]
 moreLeanArgs = ["-DwarningAsError=true"]
+moreLinkArgs = ["-larm64_Arm64_Trusted", "-lasm_x2dcore_AsmCore"]
 
 [[lean_lib]]
 name = "Vane"

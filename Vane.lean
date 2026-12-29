@@ -57,6 +57,10 @@ public import Vane.VerifyChain
 public import Vane.VerifyTileView
 public import Vane.UnifiedChain
 public import Vane.WeightTemplate
+public import Vane.Elf.AArch64Emit
+public import Vane.Elf.Common
+public import Vane.Elf.ServerEmit
+public import Vane.Elf.Elf64Emit
 public import Vane.Graph
 public import Vane.Frontend.Onnx
 public import Vane.Frontend.Lower
@@ -75,4 +79,8 @@ public import Vane.Spec.FrozenVerifyChain
 public import Vane.Spec.FrozenVerifyTileView
 public import Vane.Spec.FrozenUnifiedChain
 public import Vane.Spec.FrozenE2E
+public import Vane.Spec.Drivers.AneH17Types
+public import Vane.Spec.Drivers.AneH17
+public import Vane.Spec.VaneMachine
+public import Vane.Spec.VaneServer
 public import Vane.Proofs

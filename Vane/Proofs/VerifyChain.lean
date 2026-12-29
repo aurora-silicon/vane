@@ -15,6 +15,7 @@ import Vane.Proofs.VerifyChain.Surface
 import Vane.Proofs.VerifyChain.StageInit
 import Vane.Proofs.VerifyChain.StageInputs
 import Vane.Proofs.VerifyChain.StageStep
+import Vane.Proofs.BackendDag.PackedInput
 
 public section
 
@@ -847,5 +848,314 @@ theorem e2e_core_to_chain_concurrent_sound
 theorem e2e_core_to_chain_concurrent_spec : Vane.Spec.S_e2e_core_to_chain_concurrent :=
   e2e_core_to_chain_concurrent_sound
 
+/-- Per-stage validation and output-slot dimension alignment extracted from a sealed `VerifiedChain`. -/
+theorem verifiedChain_stage_validated (vc : VerifiedChain) (fullDesc : MultiDagAneDesc)
+    (hFull : extractMultiDagAne? vc.prog = some fullDesc)
+    (i : Nat) (hi : i < vc.part.stages.size) :
+    let st := vc.part.stages[i]'hi
+    validateStageHwx st = .ok () ∧
+    ∃ stDesc,
+      extractMultiDagAne? st.slicedProgram = some stDesc ∧
+      ∃ hOutSz : st.outputs.size = stDesc.outputs.size,
+        (∀ oi (hoi : oi < stDesc.outputs.size),
+          shape4DToDims (st.outputs[oi]'(hOutSz.symm ▸ hoi)).shape = (stDesc.outputs[oi]'hoi).dims) ∧
+        (∀ oi, stagePackedOutOffset st.outputs oi = packedOutOffset stDesc.outputs oi) := by
+  have hFacts := validatePartitionedChain_elim vc.valid hFull
+  have hSt := hFacts.stagesOk i hi
+  rcases hSt.stDesc with ⟨stDesc, _, hStExt, _⟩
+  obtain ⟨hOutSz, hOutDims⟩ := stage_outputs_dims_match hi hFull hSt hStExt
+  refine ⟨hSt.hwxOk, stDesc, hStExt, hOutSz, fun oi hoi => (hOutDims oi hoi).2, fun oi => ?_⟩
+  exact stagePackedOutOffset_eq_packedOutOffset hOutSz (fun j => (hOutDims j.val j.isLt).2) oi
+
+/-- Whole-graph input count and 64B-aligned FP16 byte span alignment between `vc.part.inputs`
+    and `fullDesc.runtimeInputs`. -/
+theorem verifiedChain_inputs_bytes (vc : VerifiedChain) (fullDesc : MultiDagAneDesc)
+    (hFullExt : extractMultiDagAne? vc.prog = some fullDesc) :
+    ∃ hInSz : vc.part.inputs.size = fullDesc.runtimeInputs.size,
+      ∀ gi (hgi : gi < fullDesc.runtimeInputs.size),
+        (vc.part.inputs[gi]'(hInSz.symm ▸ hgi)).bytes = surfSpan (fullDesc.runtimeInputs[gi]'hgi).dims := by
+  have hVal := vc.valid
+  unfold validatePartitionedChain at hVal
+  refine eb_guard hVal fun _ h0 => eb_guard h0 fun _ h1 => ?_
+  by_cases hNE : vc.part.stages.size ≥ 1
+  · simp only [hNE, ↓reduceDIte] at h1
+    refine eb_guard_beq h1 fun hSzEq h2 => eb_ok h2 fun ⟨⟩ hInAux _ => ?_
+    have hInElim : ∀ (rem k : Nat), rem = (runtimeGraphInputs vc.prog).size - k →
+        validateChainInputsAux (runtimeGraphInputs vc.prog) vc.part k = .ok () →
+        ∀ j (hj : j < (runtimeGraphInputs vc.prog).size), k ≤ j →
+          ∃ sh, tensorTypeToShape4D ((runtimeGraphInputs vc.prog)[j]'hj).2.2
+            s!"verifyChain: input[{j}] '{((runtimeGraphInputs vc.prog)[j]'hj).2.1}'" = .ok sh ∧
+            sh.n = 1 ∧ (vc.part.inputs[j]'(hSzEq.symm ▸ hj)).bytes = alignedSurfaceBytes4D sh := by
+      intro rem; induction rem with
+      | zero => intro k hr _ j hj hk; omega
+      | succ r ih =>
+        intro k hr hk j hj hkj
+        have hkLt : k < (runtimeGraphInputs vc.prog).size := by omega
+        unfold validateChainInputsAux at hk
+        simp only [hkLt, ↓reduceDIte] at hk
+        refine eb_ok hk fun sh hSh hk1 => eb_guard_beq hk1 fun hN1 hk2 => ?_
+        have hpk : k < vc.part.inputs.size := hSzEq.symm ▸ hkLt
+        simp only [hpk, ↓reduceDIte] at hk2
+        refine eb_guard hk2 fun _ hk3 => eb_guard_beq hk3 fun hBytes hkNext => ?_
+        by_cases hjk : j = k
+        · subst hjk; exact ⟨sh, hSh, hN1, hBytes⟩
+        · exact ih (k + 1) (by omega) hkNext j hj (by omega)
+    obtain ⟨fullInps, _, _, _, hInps, _, _, hInpsArr, _, _⟩ := extractMultiDagAne_components hFullExt
+    obtain ⟨hRtLen, hRtAt⟩ := extractDagInputsWithStatic_runtime_getElem hInps
+    have hRtArr : fullDesc.runtimeInputs.toList = fullInps.filter (!·.isStatic) := by
+      unfold MultiDagAneDesc.runtimeInputs runtimeDagInputs
+      rw [hInpsArr, Array.toList_filter]
+    have hRtRaw : (runtimeGraphInputs vc.prog).toList =
+        vc.prog.graph.inputs.toList.filter (fun e => !vc.prog.staticConsts.toList.any (fun p => p.1 == e.1)) := by
+      unfold runtimeGraphInputs isStaticInputVid; simp
+    have hRtSzEq : fullDesc.runtimeInputs.size = (runtimeGraphInputs vc.prog).size := by
+      have h1 := congrArg List.length hRtArr
+      have h2 := congrArg List.length hRtRaw
+      simp only [Array.length_toList] at h1 h2; omega
+    refine ⟨hSzEq.trans hRtSzEq.symm, fun gi hgi => ?_⟩
+    have hgiRt : gi < (runtimeGraphInputs vc.prog).size := hRtSzEq ▸ hgi
+    obtain ⟨sh, hSh, hN1, hBytes⟩ := hInElim (runtimeGraphInputs vc.prog).size 0 (Nat.sub_zero _) hInAux gi hgiRt (Nat.zero_le _)
+    have hgiRaw : gi < (vc.prog.graph.inputs.toList.filter (fun e => !vc.prog.staticConsts.toList.any (fun p => p.1 == e.1))).length := by
+      rw [← hRtRaw, Array.length_toList]; exact hgiRt
+    have hParse := (hRtAt gi hgiRaw).2
+    have hRtElemEq : (fullInps.filter (!·.isStatic))[gi]'(hRtLen.symm ▸ hgiRaw) = fullDesc.runtimeInputs[gi]'hgi := by
+      have hcongr : ∀ {l1 l2 : List DagAneInput} (he : l1 = l2) (idx : Nat) (h1 : idx < l1.length) (h2 : idx < l2.length),
+          l1[idx]'h1 = l2[idx]'h2 := by intro l1 l2 he; subst he; intros; rfl
+      exact (hcongr hRtArr gi (by simp [hgi]) (hRtLen.symm ▸ hgiRaw)).symm
+    have hRawElemEq : (vc.prog.graph.inputs.toList.filter (fun e => !vc.prog.staticConsts.toList.any (fun p => p.1 == e.1)))[gi]'hgiRaw =
+        (runtimeGraphInputs vc.prog)[gi]'hgiRt := by
+      have hcongr : ∀ {l1 l2 : List (ValueId × String × TensorType)} (he : l1 = l2) (idx : Nat) (h1 : idx < l1.length) (h2 : idx < l2.length),
+          l1[idx]'h1 = l2[idx]'h2 := by intro l1 l2 he; subst he; intros; rfl
+      exact (hcongr hRtRaw gi (by simp [hgiRt]) hgiRaw).symm
+    rw [hRtElemEq, hRawElemEq] at hParse
+    have hDimsEq : shape4DToDims sh = (fullDesc.runtimeInputs[gi]'hgi).dims := by
+      unfold tensorTypeToShape4D Except.mapError Shape4D.ofArray at hSh
+      unfold parseDims4D? at hParse
+      cases hArr : ((runtimeGraphInputs vc.prog)[gi]'hgiRt).2.2.shape with
+      | mk data =>
+        rw [hArr] at hSh hParse
+        cases data with
+        | nil => simp at hParse
+        | cons a l1 =>
+          cases l1 with
+          | nil => simp at hParse
+          | cons b l2 =>
+            cases l2 with
+            | nil => simp at hParse
+            | cons c l3 =>
+              cases l3 with
+              | nil => simp at hParse
+              | cons d l4 =>
+                cases l4 with
+                | cons _ _ => simp at hParse
+                | nil =>
+                  dsimp only at hParse
+                  split at hParse
+                  · split at hParse
+                    · have hEq := Option.some.inj hParse
+                      have hSh' : ({ n := a, c := b, h := c, w := d } : Shape4D) = sh := by
+                        simpa [pure, Except.pure] using hSh
+                      subst hSh'; rw [← hEq]; cases ‹[a, b, c, d] = _›; rfl
+                    · cases hParse
+                  · cases hParse
+    rw [hBytes, ← hDimsEq]
+    unfold alignedSurfaceBytes4D surfSpan surfPlane surfRow shape4DToDims Vane.Program.dmaLineBytes
+    rw [hN1, Nat.one_mul, Nat.mul_assoc]
+  · simp only [hNE, ↓reduceDIte] at h1; cases h1
+
+/-- Deterministic per-stage execution plan (both sequential `Machine.runProgram` and universal
+    concurrent `runProgramConcurrent` across every `ConcTrace`) extracted from `VerifiedChain`. -/
+theorem verifiedChain_stages_exec_plan
+    (vc : VerifiedChain)
+    (fullDesc : MultiDagAneDesc)
+    (hFullExt : extractMultiDagAne? vc.prog = some fullDesc)
+    (xs : fullDesc.Inputs)
+    (hWNonNaN : chainHasWStrip vc.part = true →
+      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
+        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
+        isF16NaN (xs ii ch r col) = false)
+    (hNeedNorm : chainNeedsInputNeNorm vc.part = true →
+      ∀ (ii : Fin fullDesc.runtimeInputs.size) (ch : Fin fullDesc.runtimeInputs[ii].dims.c)
+        (r : Fin fullDesc.runtimeInputs[ii].dims.h) (col : Fin fullDesc.runtimeInputs[ii].dims.w),
+        neNorm (xs ii ch r col) = xs ii ch r col) :
+    ∃ (stageSummaries : (i : Fin vc.part.stages.size) → TaskVerifySummary)
+      (stageFps : (i : Fin vc.part.stages.size) → Array VerifiedTaskFootprint)
+      (stageInSurfs : (i : Fin vc.part.stages.size) → Array (Machine.Surface UInt16))
+      (stageYHwx : (i : Fin vc.part.stages.size) → Machine.Surface UInt16)
+      (finalStageOuts : Array (Array (Machine.Surface UInt16)))
+      (targetOutSurfs : Array (Machine.Surface UInt16))
+      (hOutsSz : finalStageOuts.size = vc.part.stages.size),
+      collectChainOutputs finalStageOuts vc.part.outputs = .ok targetOutSurfs ∧
+      (∀ (stageTraces : Array (List MicroOp)) (hTrSz : stageTraces.size = vc.part.stages.size),
+        (∀ s : Fin vc.part.stages.size,
+          ∃ stEnd : ConcState,
+            ConcTrace (stageFps s) initConcState (stageTraces[s.val]'(hTrSz.symm ▸ s.isLt)) stEnd ∧
+            allDone (stageFps s).size stEnd) →
+        runChainConcurrent vc.part (fullDesc.inputSurfaces xs) stageTraces = .ok targetOutSurfs) ∧
+      (∀ i : Fin vc.part.stages.size,
+        let st := vc.part.stages[i.val]'i.isLt
+        finalStageOuts[i.val]'(hOutsSz.symm ▸ i.isLt) = unpackStageOutputs st (stageYHwx i) ∧
+        validateHwx st.compiled.hwx = .ok st.compiled.info ∧
+        verifyHwxTasksWithFootprints st.compiled.hwx st.compiled.info true = .ok (stageSummaries i, stageFps i) ∧
+        validateStageHwx st = .ok () ∧
+        (∀ oi (hoi : oi < st.outputs.size), (st.outputs[oi]'hoi).shape.n = 1) ∧
+        resolveStageInputs vc.part.constantsBlob (fullDesc.inputSurfaces xs)
+          (finalStageOuts.extract 0 i.val) st.inputRefs = .ok (stageInSurfs i) ∧
+        Machine.runProgram st.compiled.hwx st.compiled.info (stageInSurfs i) = .ok #[stageYHwx i] ∧
+        (∀ (tr : List MicroOp) (stEnd : ConcState),
+          ConcTrace (stageFps i) initConcState tr stEnd →
+          allDone (stageFps i).size stEnd →
+          runProgramConcurrent st.compiled.hwx st.compiled.info (stageInSurfs i) tr = .ok #[stageYHwx i])) := by
+  have hFacts : ValidChainFacts vc.prog vc.part fullDesc := validatePartitionedChain_elim vc.valid hFullExt
+  have hFullValid := extractMultiDagAne_valid hFullExt
+  obtain ⟨stageDescs, hStageExt⟩ :
+      ∃ stageDescs : (i : Fin vc.part.stages.size) → MultiDagAneDesc,
+        ∀ i : Fin vc.part.stages.size,
+          extractMultiDagAne? vc.part.stages[i.val].slicedProgram = some (stageDescs i) :=
+    ⟨fun i => Classical.choose (hFacts.stagesOk i.val i.isLt).stDesc,
+     fun i => (Classical.choose_spec (Classical.choose_spec (hFacts.stagesOk i.val i.isLt).stDesc)).1⟩
+  have hStageBundle : ∀ i : Fin vc.part.stages.size,
+      ∃ (summary : TaskVerifySummary) (fps : Array VerifiedTaskFootprint),
+        StageConcurrentSpec vc.part.stages[i.val] (stageDescs i) (hStageExt i) summary fps :=
+    fun i => stage_concurrent_sound (hFacts.stagesOk i.val i.isLt).hwxOk (hStageExt i)
+  obtain ⟨stageSummaries, stageFps, hStageSpec⟩ :
+      ∃ (stageSummaries : (i : Fin vc.part.stages.size) → TaskVerifySummary)
+        (stageFps : (i : Fin vc.part.stages.size) → Array VerifiedTaskFootprint),
+        ∀ i : Fin vc.part.stages.size,
+          StageConcurrentSpec vc.part.stages[i.val] (stageDescs i) (hStageExt i) (stageSummaries i) (stageFps i) :=
+    ⟨fun i => Classical.choose (hStageBundle i),
+     fun i => Classical.choose (Classical.choose_spec (hStageBundle i)),
+     fun i => Classical.choose_spec (Classical.choose_spec (hStageBundle i))⟩
+  rcases hFullValid with ⟨_, ⟨_, hFullRbs⟩, _, _, hFullInNd, _, fullSEnvFinal, hFullNodesV, hFullOutSpecs⟩
+  obtain ⟨fullVEnvFinal, hFullEv, hFullShapes⟩ :=
+    evalDagNodes_valid (initMultiDagEnv_shapesMatch fullDesc xs) hFullNodesV
+  let chainCtx : ChainCtx := {
+    prog := vc.prog, part := vc.part, fullDesc := fullDesc, hFullExt := hFullExt,
+    fullSEnvFinal := fullSEnvFinal, fullVEnvFinal := fullVEnvFinal, xs := xs,
+    hFacts := hFacts, hFullInNd := hFullInNd, hFullRbs := hFullRbs,
+    hFullNodesV := hFullNodesV, hFullEv := hFullEv,
+    hWNonNaN := hWNonNaN, hNeedNorm := hNeedNorm
+  }
+  have hStageInd : ∀ (rem i : Nat) (completed : Array (Array (Machine.Surface UInt16))),
+      rem = vc.part.stages.size - i → i ≤ vc.part.stages.size →
+      ChainPrefixInv vc.part fullVEnvFinal completed i →
+      ∃ (finalStageOuts : Array (Array (Machine.Surface UInt16)))
+        (hOutsSz : finalStageOuts.size = vc.part.stages.size),
+        ChainPrefixInv vc.part fullVEnvFinal finalStageOuts vc.part.stages.size ∧
+        (finalStageOuts.extract 0 i = completed) ∧
+        (∀ (k : Nat) (hkLo : i ≤ k) (hk : k < vc.part.stages.size),
+          let st := vc.part.stages[k]'hk
+          let kFin : Fin vc.part.stages.size := ⟨k, hk⟩
+          ∃ (stageIn : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
+            finalStageOuts[k]'(hOutsSz.symm ▸ hk) = unpackStageOutputs st yHwx ∧
+            resolveStageInputs vc.part.constantsBlob (fullDesc.inputSurfaces xs)
+              (finalStageOuts.extract 0 k) st.inputRefs = .ok stageIn ∧
+            Machine.runProgram st.compiled.hwx st.compiled.info stageIn = .ok #[yHwx] ∧
+            (∀ (tr : List MicroOp) (stEnd : ConcState),
+              ConcTrace (stageFps kFin) initConcState tr stEnd →
+              allDone (stageFps kFin).size stEnd →
+              runProgramConcurrent st.compiled.hwx st.compiled.info stageIn tr = .ok #[yHwx])) ∧
+        (∀ (stageTraces : Array (List MicroOp)) (hTrSz : stageTraces.size = vc.part.stages.size),
+          (∀ s : Fin vc.part.stages.size,
+            ∃ stEnd : ConcState,
+              ConcTrace (stageFps s) initConcState (stageTraces[s.val]'(hTrSz.symm ▸ s.isLt)) stEnd ∧
+              allDone (stageFps s).size stEnd) →
+          runChainStagesConcurrent vc.part.constantsBlob vc.part.stages (fullDesc.inputSurfaces xs) stageTraces i completed =
+            .ok finalStageOuts) := by
+    intro rem; induction rem with
+    | zero =>
+      intro i completed hrem hiLe hInv
+      have hiEq : i = vc.part.stages.size := by omega
+      subst hiEq
+      refine ⟨completed, hInv.1, hInv, ?_, fun _ hkLo hk => by omega, fun stageTraces _ _ => ?_⟩
+      · apply Array.ext; · simp [hInv.1]
+        · intro j hj1 hj2; simp [Array.getElem_extract]
+      · unfold runChainStagesConcurrent; simp only [Nat.lt_irrefl, ↓reduceDIte]
+    | succ r ih =>
+      intro i completed hrem hiLe hInv
+      have hiLt : i < vc.part.stages.size := by omega
+      let iFin : Fin vc.part.stages.size := ⟨i, hiLt⟩
+      obtain ⟨yHwx, stageInSurfs, hResolve, hStSeq, hStConc, hNextInv⟩ :=
+        verifyChain_stage_step chainCtx i hiLt (hStageExt iFin) (hStageSpec iFin) hInv
+      obtain ⟨finalStageOuts, hOutsSz, hFinalInv, hExtNext, hStepsNext, hRestRun⟩ :=
+        ih (i + 1) (completed.push (unpackStageOutputs vc.part.stages[i] yHwx)) (by omega) (by omega) hNextInv
+      have hExtI : finalStageOuts.extract 0 i = completed := by
+        apply Array.ext
+        · simp [hOutsSz, hInv.1]; omega
+        · intro j hj1 hj2
+          have hjLt : j < i := hInv.1 ▸ hj2
+          have h1 : (finalStageOuts.extract 0 (i + 1))[j]'(by simp [hOutsSz]; omega) =
+              (completed.push (unpackStageOutputs vc.part.stages[i] yHwx))[j]'(by simp [hInv.1]; omega) :=
+            array_getElem_congr_vc hExtNext _ _
+          simp only [Array.getElem_extract, Nat.zero_add, Array.getElem_push_lt hj2] at h1 ⊢
+          exact h1
+      have hAtI : finalStageOuts[i]'(hOutsSz.symm ▸ hiLt) = unpackStageOutputs vc.part.stages[i] yHwx := by
+        have h1 : (finalStageOuts.extract 0 (i + 1))[i]'(by simp [hOutsSz]; omega) =
+            (completed.push (unpackStageOutputs vc.part.stages[i] yHwx))[i]'(by simp [hInv.1]) :=
+          array_getElem_congr_vc hExtNext _ _
+        simp only [Array.getElem_extract, Nat.zero_add, Array.getElem_push, hInv.1, Nat.lt_irrefl, ↓reduceDIte] at h1
+        exact h1
+      refine ⟨finalStageOuts, hOutsSz, hFinalInv, hExtI, fun k hkLo hk => ?_, fun stageTraces hTrSz hTrs => ?_⟩
+      · by_cases hki : k = i
+        · subst hki
+          exact ⟨stageInSurfs, yHwx, hAtI, hExtI.symm ▸ hResolve, hStSeq, hStConc⟩
+        · exact hStepsNext k (by omega) hk
+      · unfold runChainStagesConcurrent
+        simp only [hiLt, ↓reduceDIte]
+        have hTrGet : stageTraces[i]? = some (stageTraces[i]'(hTrSz.symm ▸ hiLt)) :=
+          getElem?_pos stageTraces i (hTrSz.symm ▸ hiLt)
+        rw [hTrGet, hResolve, (hStageSpec iFin).1]; dsimp only
+        obtain ⟨stEnd, hConcTr, hDone⟩ := hTrs iFin
+        rw [hStConc _ stEnd hConcTr hDone]; dsimp only
+        exact hRestRun stageTraces hTrSz hTrs
+  obtain ⟨finalStageOuts, hOutsSz, hFinalInv, _, hAllSteps, hStagesRun⟩ :=
+    hStageInd vc.part.stages.size 0 #[] (Nat.sub_zero _) (Nat.zero_le _)
+      ⟨rfl, fun _ hs => absurd hs (Nat.not_lt_zero _)⟩
+  obtain ⟨targetOutSurfs, hCollectOk, _, _⟩ :=
+    verifyChain_collect_outputs chainCtx hFullShapes hFullOutSpecs hFinalInv
+  have hStepEx : ∀ i : Fin vc.part.stages.size,
+      ∃ (stageIn : Array (Machine.Surface UInt16)) (yHwx : Machine.Surface UInt16),
+        finalStageOuts[i.val]'(hOutsSz.symm ▸ i.isLt) = unpackStageOutputs (vc.part.stages[i.val]'i.isLt) yHwx ∧
+        resolveStageInputs vc.part.constantsBlob (fullDesc.inputSurfaces xs)
+          (finalStageOuts.extract 0 i.val) (vc.part.stages[i.val]'i.isLt).inputRefs = .ok stageIn ∧
+        Machine.runProgram (vc.part.stages[i.val]'i.isLt).compiled.hwx
+          (vc.part.stages[i.val]'i.isLt).compiled.info stageIn = .ok #[yHwx] ∧
+        (∀ (tr : List MicroOp) (stEnd : ConcState),
+          ConcTrace (stageFps i) initConcState tr stEnd →
+          allDone (stageFps i).size stEnd →
+          runProgramConcurrent (vc.part.stages[i.val]'i.isLt).compiled.hwx
+            (vc.part.stages[i.val]'i.isLt).compiled.info stageIn tr = .ok #[yHwx]) :=
+    fun i => hAllSteps i.val (Nat.zero_le _) i.isLt
+  refine ⟨stageSummaries, stageFps,
+    fun i => Classical.choose (hStepEx i),
+    fun i => Classical.choose (Classical.choose_spec (hStepEx i)),
+    finalStageOuts, targetOutSurfs, hOutsSz, hCollectOk, ?_, fun i => ?_⟩
+  · intro stageTraces hTrSz hTrs
+    unfold runChainConcurrent
+    have hNeF : (stageTraces.size != vc.part.stages.size) = false := by simp [hTrSz]
+    simp only [hNeF, Bool.false_eq_true, ↓reduceIte, bind, Except.bind]
+    rw [hStagesRun stageTraces hTrSz hTrs]
+    exact hCollectOk
+  · have hSi := Classical.choose_spec (Classical.choose_spec (hStepEx i))
+    have hStF := hFacts.stagesOk i.val i.isLt
+    have hOutN1 : ∀ oi (hoi : oi < (vc.part.stages[i.val]'i.isLt).outputs.size),
+        ((vc.part.stages[i.val]'i.isLt).outputs[oi]'hoi).shape.n = 1 := by
+      have hAux : ∀ (rem k : Nat), rem = (vc.part.stages[i.val]'i.isLt).outputs.size - k →
+          validateStageOutputsAux vc.prog (vc.part.stages[i.val]'i.isLt) k = .ok () →
+          ∀ oi (hoi : oi < (vc.part.stages[i.val]'i.isLt).outputs.size), k ≤ oi →
+            ((vc.part.stages[i.val]'i.isLt).outputs[oi]'hoi).shape.n = 1 := by
+        intro rem; induction rem with
+        | zero => intro k hr _ oi hoi hk; omega
+        | succ r ih =>
+          intro k hr hk oi hoi hkoi
+          have hkLt : k < (vc.part.stages[i.val]'i.isLt).outputs.size := by omega
+          unfold validateStageOutputsAux at hk
+          simp only [hkLt, ↓reduceDIte] at hk
+          refine eb_guard_beq hk fun hN1 hk1 => eb_guard hk1 fun _ hkNext => ?_
+          by_cases heq : oi = k
+          · subst heq; exact hN1
+          · exact ih (k + 1) (by omega) hkNext oi hoi (by omega)
+      exact fun oi hoi => hAux _ 0 (Nat.sub_zero _) hStF.outsOk oi hoi (Nat.zero_le _)
+    exact ⟨hSi.1, (hStageSpec i).1, (hStageSpec i).2.1, hStF.hwxOk, hOutN1, hSi.2.1, hSi.2.2.1, hSi.2.2.2⟩
 
 end Vane.Proofs
