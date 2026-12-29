@@ -2,8 +2,8 @@ module
 
 public import Vane.Spec.Machine
 import all Vane.Verify
-import Vane.Proofs.MachineFootprint.Common
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.MachineFootprint.Common.Core
 
 public section
 
@@ -26,7 +26,6 @@ open Vane.Register
 open Vane.Verify
 open Vane.Spec
 open Vane.Spec.Machine
-open Vane.Spec.MachineMicroOp
 open Vane.Proofs
 
 -- ============================================================================

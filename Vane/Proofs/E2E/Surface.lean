@@ -5,7 +5,6 @@ import all Vane.Proofs.VerifyTileView
 import all Vane.VerifyChain
 import all Vane.VerifyTileView
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.BackendDag.Core
 import Vane.Proofs.BackendNeAct
 public import Vane.Spec.FrozenVerifyChain
 public import Vane.Spec.FrozenVerifyTile

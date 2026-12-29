@@ -1,8 +1,9 @@
 module
 
-public import Vane.Proofs.BackendDag.Core
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.MachinePortHelpers
+public import Vane.Proofs.BackendDag.Core.NeNorm
+import Vane.Proofs.BackendDag.Core
 
 public section
 

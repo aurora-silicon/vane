@@ -19,6 +19,8 @@ import all Vane.UnifiedChain
 import all Vane.VerifyChain
 import all Vane.VerifyTileView
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.E2E.SimExtendedBaseImplies
+import Vane.Proofs.E2E.SimExtendedBaseInit
 
 public section
 

@@ -1,10 +1,11 @@
 module
 
-public import Vane.Proofs.BackendDag.Core
 import all Vane.Pool
 import all Vane.Backend.ValidateDag
 import Vane.Proofs.MachinePortHelpers
 import Vane.Proofs.ProofHelpers
+public import Vane.Proofs.BackendDag.Core.NeNorm
+import Vane.Proofs.BackendDag.Core
 
 public section
 

@@ -1,9 +1,11 @@
 module
 
-public import Vane.Proofs.MachineFootprint.Common
 import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.ProofHelpers
 import all Vane.Verify
+public import Vane.Proofs.MachineFootprint.Common.ViewMatmul
+public import Vane.Spec.MachineMicroOp
+import Vane.Proofs.MachineFootprint.Common
 
 public section
 

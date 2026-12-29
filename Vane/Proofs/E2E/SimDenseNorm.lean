@@ -1,15 +1,18 @@
 module
 
-public import Vane.Proofs.E2E.SimExtendedOps
-import Vane.Proofs.E2E.SimExtendedRuntime
 import Vane.Proofs.E2E.SimDenseAct
-import Vane.Proofs.E2E.SimNormActHelpers
 import Vane.Proofs.LayoutLift
 import Vane.Proofs.CoreToHwx.ConstBinary
-import Vane.Proofs.BackendDag.Core
 import all Vane.Pe
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.E2E.SimExtendedBase
+import Vane.Proofs.E2E.SimExtendedRuntime.State
+public import Vane.Proofs.E2E.SimExtendedOps.Core
+import Vane.Proofs.E2E.SimHelpers.ConcatReshape
+import Vane.Proofs.E2E.SimNormActHelpers.BroadcastBinary
+import Vane.Proofs.E2E.SimNormActHelpers.ShapeSteps
+import Vane.Proofs.BackendDag.Core.NeNorm
 
 public section
 

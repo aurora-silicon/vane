@@ -2,9 +2,9 @@ module
 
 public import Vane.Spec.MachineMicroOp
 import all Vane.Verify
-import Vane.Proofs.MachineFootprint.Common
 import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.MachineFootprint.Common.Core
 
 public section
 

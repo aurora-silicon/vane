@@ -1,8 +1,8 @@
 module
 
-public import Vane.Proofs.CoreToHwx.Common
 import Vane.Proofs.MachinePortHelpers
 import Vane.Proofs.ProofHelpers
+public import Vane.Proofs.CoreToHwx.Common.DagInvariants
 
 public section
 
