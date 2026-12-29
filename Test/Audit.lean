@@ -491,7 +491,7 @@ typeclass instances, verifier decoders, inductives, constructors, and recursors)
 def requiredClosureHashes : List (Name × String) := [
   -- Single unbroken top-level ONNX -> HWX soundness theorem:
   --   Vane.Proofs.E2E.compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound
-  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "cf2531b87758770c3862b2c1a553049490d4ab5ea0b7c0cfa7533dc01118bcd0")
+  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "5196e859c2253b6fd4c5f6d2224bc050e19525269570971287ddac7bbbfec301")
 ]
 
 structure Report where

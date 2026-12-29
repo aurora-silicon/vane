@@ -563,6 +563,9 @@ private def testQuantSokSplit (_ : Unit) : Except String Unit := do
 -- ============================================================================
 
 private def testQuantEdgeCases (_ : Unit) : Except String Unit := do
+  -- An odd last element ignores the unused high nibble of the final byte.
+  if unpackOnnx4BitRaw ⟨#[0x8f, 0xeb]⟩ 3 != ⟨#[15, 8, 11]⟩ then
+    throw "incorrect odd-length INT4 initializer"
   -- 7a. Weight sharing: one DequantizeLinear output consumed by two Conv nodes
   --     (one fused with Relu, one standalone, merged via Add)
   let cin : Nat := 16

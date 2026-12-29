@@ -4,6 +4,7 @@ public import Vane.Spec.FrozenFusion
 public import Vane.Frontend.Lower
 import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.Surface
+import Vane.Proofs.Quant
 import Vane.Proofs.CoreIR
 import Vane.Proofs.CoreFuse
 import Vane.Proofs.ViewSimplify
@@ -25,6 +26,16 @@ and `fuseConvActBitExactCore` for all 13 `CoreOp`s without any op-enumeration in
 -/
 
 namespace Vane.Proofs.E2E
+
+/-- Direct expansion agrees with materializing the original array, including
+    the low final nibble of an odd-sized initializer. -/
+theorem unpackOnnx4BitRaw_eq (raw : ByteArray) (n : Nat) :
+    Vane.Spec.unpackOnnx4BitRaw raw n =
+      ByteArray.mk (Array.ofFn (n := n) fun i =>
+        let b := raw.get! (i.val / 2)
+        ((b.toNat >>> (4 * (i.val % 2))) &&& 0x0f).toUInt8) := by
+  unfold Vane.Spec.unpackOnnx4BitRaw
+  rw [gatherBytes_eq]
 
 open Vane.Pe
 open Vane.IR
