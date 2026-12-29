@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -394,6 +395,29 @@ def select_lm_head_weight(cfg: DecoderConfig, store: SafetensorsStore, embed_f32
     if not store.has("lm_head.weight"):
         raise ValueError("tie_word_embeddings is false but the checkpoint has no lm_head.weight")
     return store.get_f32("lm_head.weight")
+
+
+def build_rope_tables(ctx_len: int, head_dim: int, rope_theta: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Precompute canonicalized FP16 RoPE cos/sin tables `[ctx_len, head_dim // 2]`.
+
+    Matches `BuildRoPETable` in `cmd/vane-llm/engine.go` bit-for-bit: float64 inverse
+    frequencies and trig, narrowed to float32 then IEEE-754 binary16 with `-0.0`
+    canonicalized to `+0.0`.
+    """
+    half = head_dim // 2
+    j = np.arange(half, dtype=np.float64)
+    inv_freq = 1.0 / np.power(np.float64(rope_theta), (2.0 * j) / float(head_dim))
+    pos = np.arange(ctx_len, dtype=np.float64)[:, None]
+    angles = pos * inv_freq[None, :]
+    cos_f16 = canonicalize_fp16(np.cos(angles).astype(np.float32), "cos_table")
+    sin_f16 = canonicalize_fp16(np.sin(angles).astype(np.float32), "sin_table")
+    return cos_f16, sin_f16
+
+
+def canonicalize_fp16_u16(val: float, name: str = "scalar") -> int:
+    """Convert a finite scalar to its canonicalized IEEE-754 binary16 `uint16` bit pattern."""
+    arr = canonicalize_fp16(np.array([val], dtype=np.float32), name)
+    return int(arr.view(np.uint16)[0])
 
 
 # ============================================================================
@@ -940,11 +964,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional local cache directory when downloading from HuggingFace",
     )
+    ap.add_argument(
+        "--server-elf",
+        action="store_true",
+        help="Compile a persistent multi-slot VaneServer static ELF64 (model.elf + model.bundle + "
+        "server_meta.json) via `vane compile-llm-server` instead of per-chunk `vane compile-onnx`",
+    )
+    ap.add_argument(
+        "--max-slots",
+        type=int,
+        default=4,
+        help="Persistent KV-cache slot count in --server-elf mode (default: 4, must be >= 2)",
+    )
+    ap.add_argument(
+        "--top-k",
+        type=int,
+        default=64,
+        help="Top-K logits written per slot in SHM_SLOT in --server-elf mode (default: 64)",
+    )
+    ap.add_argument(
+        "--max-prefill-tokens",
+        type=int,
+        default=None,
+        help="Maximum tokens per PREFILL_CHUNK request in --server-elf mode (default: ctx_len)",
+    )
+    ap.add_argument(
+        "--no-prefill",
+        action="store_true",
+        help="Omit prefill chains (equivalent to --prefill-len 0, for decode-only resident models)",
+    )
     args = ap.parse_args(argv)
+
+    prefill_len = 0 if args.no_prefill else args.prefill_len
 
     if args.ctx_len < 2:
         ap.error("--ctx-len must be >= 2")
-    if args.prefill_len < 0 or (args.prefill_len > 0 and (args.prefill_len <= 1 or args.prefill_len >= args.ctx_len)):
+    if prefill_len < 0 or (prefill_len > 0 and (prefill_len <= 1 or prefill_len >= args.ctx_len)):
         ap.error("--prefill-len must be 0 or satisfy 1 < prefill_len < ctx_len")
     if not (1 <= args.layers_per_chunk <= 6):
         ap.error("--layers-per-chunk must be in 1..6 (maxStageInputs=16 -> 4 + 2*L <= 16)")
@@ -963,6 +1018,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("--qk-norm-prescale must be a power of two in [2^-14, 1]")
     if args.ffn_down_prescale is not None and not _is_pow2_le1(args.ffn_down_prescale, MIN_FFN_DOWN_PRESCALE):
         ap.error("--ffn-down-prescale must be a power of two in [2^-10, 1]")
+    if args.server_elf:
+        if args.target != "h17":
+            ap.error("--server-elf requires --target h17")
+        if args.max_slots < 2:
+            ap.error("--max-slots must be >= 2")
+        if args.top_k < 1:
+            ap.error("--top-k must be >= 1")
+        if args.max_prefill_tokens is not None:
+            if args.max_prefill_tokens < 1 or args.max_prefill_tokens > args.ctx_len:
+                ap.error("--max-prefill-tokens must be in 1..ctx_len")
+            if prefill_len > 0 and args.max_prefill_tokens < prefill_len:
+                ap.error("--max-prefill-tokens must be >= --prefill-len")
     try:
         parse_layer_spec(args.int8_layers)
     except ValueError as exc:
@@ -994,23 +1061,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else default_ffn_down_prescale(cfg, ffn_down_quant, int8_layers)
         )
         mask_value_f16 = _cast_fp16_no_warn(resolve_mask_value(args.mask_value, cfg))
-        if args.prefill_len > 0 and args.prefill_len < cfg.head_dim and args.prefill_len % 32 != 0:
+        assert mask_value_f16 is not None
+        if prefill_len > 0 and prefill_len < cfg.head_dim and prefill_len % 32 != 0:
             raise ValueError(
-                f"--prefill-len {args.prefill_len} < head_dim ({cfg.head_dim}) must be a multiple of 32 "
+                f"--prefill-len {prefill_len} < head_dim ({cfg.head_dim}) must be a multiple of 32 "
                 f"for 64-byte DMA-aligned KV transpose concat (try --prefill-len 32 or 64)"
             )
+        if args.server_elf and args.top_k > cfg.vocab_size:
+            raise ValueError(f"--top-k ({args.top_k}) exceeds model vocab_size ({cfg.vocab_size})")
         store = SafetensorsStore(model_dir)
 
         print(
             f"[export] model={args.model} arch={cfg.arch} L={cfg.num_layers} D={cfg.hidden_size} "
             f"Hq={cfg.num_heads} Hkv={cfg.num_kv_heads} dh={cfg.head_dim} MLP={cfg.intermediate_size} "
-            f"V={cfg.vocab_size} ctx={args.ctx_len} prefill={args.prefill_len} "
+            f"V={cfg.vocab_size} ctx={args.ctx_len} prefill={prefill_len} "
             f"lpc={args.layers_per_chunk} attn_quant={attn_quant} "
             f"ffn_gate_up_quant={ffn_gate_up_quant} ffn_down_quant={ffn_down_quant} "
             f"lm_head_quant={args.lm_head_quant} int4_clip={args.int4_clip} "
             f"int8_layers={format_layer_spec(int8_layers)} ffn_down_prescale={ffn_down_prescale} "
             f"mask_value={mask_value_f16}"
-            + (f" qk_norm_prescale={args.qk_norm_prescale}" if cfg.qk_norm else ""),
+            + (f" qk_norm_prescale={args.qk_norm_prescale}" if cfg.qk_norm else "")
+            + (
+                f" server_elf=true max_slots={args.max_slots} top_k={args.top_k}"
+                if args.server_elf
+                else ""
+            ),
             flush=True,
         )
 
@@ -1021,13 +1096,257 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"model.embed_tokens.weight shape {embed_f32.shape} != ({cfg.vocab_size}, {cfg.hidden_size})"
             )
         embed_f16 = canonicalize_fp16(embed_f32, "model.embed_tokens.weight")
-        (out_dir / "embed.bin").write_bytes(embed_f16.tobytes(order="C"))
         shutil.copy2(model_dir / "tokenizer.json", out_dir / "tokenizer.json")
-        print(f"[export] wrote embed.bin ({embed_f16.nbytes:,} B) + tokenizer.json", flush=True)
 
         lm_head_w = select_lm_head_weight(cfg, store, embed_f32)
         if lm_head_w.shape != (cfg.vocab_size, cfg.hidden_size):
             raise ValueError(f"lm_head weight shape {lm_head_w.shape} != ({cfg.vocab_size}, {cfg.hidden_size})")
+
+        layer_ranges: List[Tuple[int, int]] = [
+            (ls, min(args.layers_per_chunk, cfg.num_layers - ls))
+            for ls in range(0, cfg.num_layers, args.layers_per_chunk)
+        ]
+
+        if args.server_elf:
+            tmp_stage: Optional[tempfile.TemporaryDirectory[str]] = None
+            if args.keep_onnx:
+                stage_dir = out_dir
+            else:
+                tmp_stage = tempfile.TemporaryDirectory(prefix="vane_llm_onnx_", dir=out_dir)
+                stage_dir = Path(tmp_stage.name)
+            try:
+                (stage_dir / "embed.bin").write_bytes(embed_f16.tobytes(order="C"))
+                cos_f16, sin_f16 = build_rope_tables(args.ctx_len, cfg.head_dim, cfg.rope_theta)
+                (stage_dir / "cos.bin").write_bytes(cos_f16.tobytes(order="C"))
+                (stage_dir / "sin.bin").write_bytes(sin_f16.tobytes(order="C"))
+                mask_fp16_u16 = canonicalize_fp16_u16(mask_value_f16, "mask_value")
+                print(
+                    f"[export] wrote embed.bin ({embed_f16.nbytes:,} B), cos.bin ({cos_f16.nbytes:,} B), "
+                    f"sin.bin ({sin_f16.nbytes:,} B), tokenizer.json",
+                    flush=True,
+                )
+
+                def write_onnx(rel_path: str, data: bytes) -> str:
+                    p = stage_dir / rel_path
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+                    return rel_path
+
+                decode_onnx_refs: List[dict] = []
+                prefill_onnx_refs: List[dict] = []
+                lm_head_onnx_refs: List[dict] = []
+
+                for ci, (ls, lc) in enumerate(layer_ranges):
+                    rel = write_onnx(
+                        f"decode/chunk_{ci:02d}.onnx",
+                        build_decoder_chunk_onnx(
+                            cfg,
+                            store,
+                            ls,
+                            lc,
+                            1,
+                            args.ctx_len,
+                            args.quant,
+                            f"decode_chunk_{ci:02d}",
+                            args.rms_prescale,
+                            attn_quant=attn_quant,
+                            ffn_gate_up_quant=ffn_gate_up_quant,
+                            ffn_down_quant=ffn_down_quant,
+                            int8_layers=int8_layers,
+                            int4_clip=args.int4_clip,
+                            qk_norm_prescale=args.qk_norm_prescale,
+                            ffn_down_prescale=ffn_down_prescale,
+                        ),
+                    )
+                    decode_onnx_refs.append({"onnx": rel, "layer_start": ls, "layer_count": lc})
+
+                if prefill_len > 0:
+                    for ci, (ls, lc) in enumerate(layer_ranges):
+                        rel = write_onnx(
+                            f"prefill/chunk_{ci:02d}.onnx",
+                            build_decoder_chunk_onnx(
+                                cfg,
+                                store,
+                                ls,
+                                lc,
+                                prefill_len,
+                                args.ctx_len,
+                                args.quant,
+                                f"prefill_chunk_{ci:02d}",
+                                args.rms_prescale,
+                                attn_quant=attn_quant,
+                                ffn_gate_up_quant=ffn_gate_up_quant,
+                                ffn_down_quant=ffn_down_quant,
+                                int8_layers=int8_layers,
+                                int4_clip=args.int4_clip,
+                                qk_norm_prescale=args.qk_norm_prescale,
+                                ffn_down_prescale=ffn_down_prescale,
+                            ),
+                        )
+                        prefill_onnx_refs.append({"onnx": rel, "layer_start": ls, "layer_count": lc})
+
+                final_norm_rel = write_onnx("final_norm.onnx", build_final_norm_onnx(cfg, store, args.rms_prescale))
+
+                for ci, vs in enumerate(range(0, cfg.vocab_size, args.lm_head_chunk_size)):
+                    vc = min(args.lm_head_chunk_size, cfg.vocab_size - vs)
+                    rel = write_onnx(
+                        f"lm_head/chunk_{ci:02d}.onnx",
+                        build_lm_head_chunk_onnx(
+                            cfg, lm_head_w[vs : vs + vc], vs, args.lm_head_quant, int4_clip=args.int4_clip
+                        ),
+                    )
+                    lm_head_onnx_refs.append({"onnx": rel, "vocab_start": vs, "vocab_count": vc})
+
+                n_onnx = len(decode_onnx_refs) + len(prefill_onnx_refs) + 1 + len(lm_head_onnx_refs)
+                onnx_manifest: dict = {
+                    "hidden_size": cfg.hidden_size,
+                    "num_layers": cfg.num_layers,
+                    "num_kv_heads": cfg.num_kv_heads,
+                    "head_dim": cfg.head_dim,
+                    "vocab_size": cfg.vocab_size,
+                    "ctx_len": args.ctx_len,
+                    "prefill_len": prefill_len,
+                    "mask_fp16": mask_fp16_u16,
+                    "embed_path": "embed.bin",
+                    "cos_path": "cos.bin",
+                    "sin_path": "sin.bin",
+                    "decode_chunks": decode_onnx_refs,
+                    "final_norm_onnx": final_norm_rel,
+                    "lm_head_chunks": lm_head_onnx_refs,
+                }
+                if prefill_len > 0:
+                    onnx_manifest["prefill_chunks"] = prefill_onnx_refs
+
+                manifest_path = stage_dir / "onnx_manifest.json"
+                manifest_path.write_text(json.dumps(onnx_manifest, indent=2) + "\n", encoding="utf-8")
+
+                # Release large numpy weight arrays before launching vane compile-llm-server
+                del embed_f32, embed_f16, lm_head_w, cos_f16, sin_f16
+
+                elf_path = out_dir / "model.elf"
+                bundle_path = out_dir / "model.bundle"
+                cmd = [
+                    str(vane_bin),
+                    "compile-llm-server",
+                    "--manifest",
+                    str(manifest_path),
+                    "--out-elf",
+                    str(elf_path),
+                    "--out-bundle",
+                    str(bundle_path),
+                    "--max-slots",
+                    str(args.max_slots),
+                    "--top-k",
+                    str(args.top_k),
+                    "--jobs",
+                    str(args.jobs),
+                    "--json",
+                ]
+                if args.max_prefill_tokens is not None:
+                    cmd.extend(["--max-prefill-tokens", str(args.max_prefill_tokens)])
+
+                print(
+                    f"[export] built {n_onnx} ONNX graphs; invoking `vane compile-llm-server --jobs {args.jobs}`...",
+                    flush=True,
+                )
+                t_compile = time.monotonic()
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                dt_compile = time.monotonic() - t_compile
+                if res.returncode != 0:
+                    raise RuntimeError(
+                        f"vane compile-llm-server failed (rc={res.returncode}):\n"
+                        f"STDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}"
+                    )
+                if not elf_path.is_file() or not bundle_path.is_file():
+                    raise RuntimeError(
+                        f"vane compile-llm-server succeeded but missing outputs ({elf_path}, {bundle_path})"
+                    )
+                bundle_size = bundle_path.stat().st_size
+                if bundle_size == 0 or bundle_size % 16384 != 0:
+                    raise RuntimeError(f"model.bundle size {bundle_size} is not a positive multiple of 16384")
+                try:
+                    cli_meta = json.loads(res.stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        f"vane compile-llm-server emitted invalid JSON: {exc}\nSTDOUT:\n{res.stdout}"
+                    ) from exc
+                if not isinstance(cli_meta, dict):
+                    raise RuntimeError(f"vane compile-llm-server JSON must be an object, got {type(cli_meta).__name__}")
+                for key in (
+                    "elf_bytes",
+                    "bundle_bytes",
+                    "max_slots",
+                    "top_k",
+                    "max_prefill_tokens",
+                    "num_progs",
+                    "shm_slot_layout",
+                ):
+                    if key not in cli_meta:
+                        raise RuntimeError(f"vane compile-llm-server JSON missing required key {key!r}: {cli_meta}")
+                elf_size = elf_path.stat().st_size
+                if cli_meta["elf_bytes"] != elf_size:
+                    raise RuntimeError(
+                        f"vane compile-llm-server JSON elf_bytes ({cli_meta['elf_bytes']}) != "
+                        f"on-disk model.elf size ({elf_size})"
+                    )
+                if cli_meta["bundle_bytes"] != bundle_size:
+                    raise RuntimeError(
+                        f"vane compile-llm-server JSON bundle_bytes ({cli_meta['bundle_bytes']}) != "
+                        f"on-disk model.bundle size ({bundle_size})"
+                    )
+
+                server_meta: dict = {
+                    "version": 1,
+                    "format": "vaneserver-llm",
+                    "arch": cfg.arch,
+                    "elf_path": "model.elf",
+                    "bundle_path": "model.bundle",
+                    "tokenizer_path": "tokenizer.json",
+                    "elf_bytes": cli_meta["elf_bytes"],
+                    "bundle_bytes": cli_meta["bundle_bytes"],
+                    "num_progs": cli_meta["num_progs"],
+                    "hidden_size": cfg.hidden_size,
+                    "num_layers": cfg.num_layers,
+                    "num_heads": cfg.num_heads,
+                    "num_kv_heads": cfg.num_kv_heads,
+                    "head_dim": cfg.head_dim,
+                    "vocab_size": cfg.vocab_size,
+                    "ctx_len": args.ctx_len,
+                    "prefill_len": prefill_len,
+                    "max_slots": cli_meta["max_slots"],
+                    "top_k": cli_meta["top_k"],
+                    "max_prefill_tokens": cli_meta["max_prefill_tokens"],
+                    "rope_theta": cfg.rope_theta,
+                    "mask_value": mask_value_f16,
+                    "mask_fp16": mask_fp16_u16,
+                    "bos_token_id": cfg.bos_token_id,
+                    "eos_token_ids": cfg.eos_token_ids,
+                    "shm_slot_layout": cli_meta["shm_slot_layout"],
+                }
+                if cfg.chat_template:
+                    server_meta["chat_template"] = cfg.chat_template
+
+                (out_dir / "server_meta.json").write_text(
+                    json.dumps(server_meta, indent=2) + "\n", encoding="utf-8"
+                )
+
+                elapsed_all = time.monotonic() - t_all
+                print(
+                    f"[done] exported VaneServer LLM ELF to {out_dir} in {elapsed_all:.1f}s "
+                    f"(compile={dt_compile:.1f}s): progs={cli_meta['num_progs']}, "
+                    f"elf={cli_meta['elf_bytes']:,} B, "
+                    f"bundle={cli_meta['bundle_bytes'] / (1024 * 1024):.2f} MiB, "
+                    f"max_slots={cli_meta['max_slots']}, top_k={cli_meta['top_k']}, "
+                    f"shm_total={cli_meta['shm_slot_layout']['total_size']:,} B",
+                    flush=True,
+                )
+                return 0
+            finally:
+                if tmp_stage is not None:
+                    tmp_stage.cleanup()
+
+        (out_dir / "embed.bin").write_bytes(embed_f16.tobytes(order="C"))
+        print(f"[export] wrote embed.bin ({embed_f16.nbytes:,} B) + tokenizer.json", flush=True)
 
         # 2. Build ONNX graphs for all chunks
         jobs: List[CompileJob] = []
@@ -1043,11 +1362,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 out_dir=cdir,
                 keep_onnx_path=(cdir / "model.onnx") if args.keep_onnx else None,
             ))
-
-        layer_ranges: List[Tuple[int, int]] = [
-            (ls, min(args.layers_per_chunk, cfg.num_layers - ls))
-            for ls in range(0, cfg.num_layers, args.layers_per_chunk)
-        ]
 
         for ci, (ls, lc) in enumerate(layer_ranges):
             rel = f"decode/chunk_{ci:02d}"
@@ -1074,7 +1388,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             decode_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
 
-        if args.prefill_len > 0:
+        if prefill_len > 0:
             for ci, (ls, lc) in enumerate(layer_ranges):
                 rel = f"prefill/chunk_{ci:02d}"
                 add_job(
@@ -1084,7 +1398,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         store,
                         ls,
                         lc,
-                        args.prefill_len,
+                        prefill_len,
                         args.ctx_len,
                         args.quant,
                         f"prefill_chunk_{ci:02d}",
@@ -1165,8 +1479,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         if cfg.chat_template:
             manifest["chat_template"] = cfg.chat_template
-        if args.prefill_len > 0:
-            manifest["prefill_len"] = args.prefill_len
+        if prefill_len > 0:
+            manifest["prefill_len"] = prefill_len
             manifest["prefill_chunks"] = prefill_refs
 
         (out_dir / "model.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

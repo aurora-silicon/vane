@@ -23,6 +23,11 @@ func OpenWithMetaFile(elfPath, metaPath string) (*Process, error) {
 	return nil, ErrUnsupportedPlatform
 }
 
+// OpenWithWeights returns ErrUnsupportedPlatform on non-Linux operating systems.
+func OpenWithWeights(elfPath string, meta Meta, weightsPath string) (*Process, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
 func (p *Process) Meta() Meta                              { return Meta{} }
 func (p *Process) InputCount() int                         { return 0 }
 func (p *Process) OutputCount() int                        { return 0 }

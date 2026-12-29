@@ -61,18 +61,19 @@ func (b *limitedBuffer) String() string {
 //   - Because mmap memory is outside Go's heap, Go's -race detector cannot catch
 //     unsynchronized accesses to SHM_SLOT slices.
 type Process struct {
-	mu        sync.Mutex
-	meta      Meta
-	layout    ioLayout
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderr    *limitedBuffer
-	shmFile   *os.File
-	shm       []byte
-	reqID     uint64
-	brokenErr error
-	closed    bool
+	mu          sync.Mutex
+	meta        Meta
+	layout      ioLayout
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      io.ReadCloser
+	stderr      *limitedBuffer
+	shmFile     *os.File
+	shm         []byte
+	reqID       uint64
+	brokenErr   error
+	closed      bool
+	weightsPath string
 }
 
 var _ Client = (*Process)(nil)
@@ -123,6 +124,20 @@ func createShmFile(size int) (*os.File, error) {
 // Open spawns a persistent VaneServer static ELF64 binary at elfPath with an
 // anonymous shared SHM_SLOT region matching meta inherited on child fd 3.
 func Open(elfPath string, meta Meta) (*Process, error) {
+	return openInternal(elfPath, meta, "")
+}
+
+// OpenWithWeights is Open, additionally opening weightsPath read-only
+// and passing it to the child as inherited fd 4 (used by persistent
+// LLM servers for their external weights bundle; see
+// Vane/Elf/LlmServerEmit.lean). The parent closes its copy of the
+// weights fd after Start; fd 3 remains the SHM_SLOT region. An empty
+// weightsPath behaves exactly like Open.
+func OpenWithWeights(elfPath string, meta Meta, weightsPath string) (*Process, error) {
+	return openInternal(elfPath, meta, weightsPath)
+}
+
+func openInternal(elfPath string, meta Meta, weightsPath string) (*Process, error) {
 	if elfPath == "" {
 		return nil, errors.New("vaneserver: elf path is required")
 	}
@@ -149,9 +164,24 @@ func Open(elfPath string, meta Meta) (*Process, error) {
 		return nil, fmt.Errorf("vaneserver: mmap shm (%d bytes): %w", cloned.TotalSize, err)
 	}
 
+	// Open the weights file (child fd 4) before creating any pipes so
+	// it is closed on every subsequent setup error.
+	var weightsFile *os.File
+	if weightsPath != "" {
+		wf, err := os.OpenFile(weightsPath, os.O_RDONLY, 0)
+		if err != nil {
+			_ = syscall.Munmap(shm)
+			_ = shmFile.Close()
+			return nil, fmt.Errorf("vaneserver: open weights %q (fd 4): %w", weightsPath, err)
+		}
+		weightsFile = wf
+	}
 	cmd := exec.Command(elfPath)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		if weightsFile != nil {
+			_ = weightsFile.Close()
+		}
 		_ = syscall.Munmap(shm)
 		_ = shmFile.Close()
 		return nil, fmt.Errorf("vaneserver: stdin pipe: %w", err)
@@ -159,31 +189,47 @@ func Open(elfPath string, meta Meta) (*Process, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		if weightsFile != nil {
+			_ = weightsFile.Close()
+		}
 		_ = syscall.Munmap(shm)
 		_ = shmFile.Close()
 		return nil, fmt.Errorf("vaneserver: stdout pipe: %w", err)
 	}
 	stderrBuf := &limitedBuffer{max: maxStderrBytes}
 	cmd.Stderr = stderrBuf
-	cmd.ExtraFiles = []*os.File{shmFile}
+	if weightsFile != nil {
+		// ExtraFiles[0] -> child fd 3 (SHM), ExtraFiles[1] -> child fd 4.
+		cmd.ExtraFiles = []*os.File{shmFile, weightsFile}
+	} else {
+		cmd.ExtraFiles = []*os.File{shmFile}
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stdin.Close()
+		if weightsFile != nil {
+			_ = weightsFile.Close()
+		}
 		_ = syscall.Munmap(shm)
 		_ = shmFile.Close()
 		return nil, fmt.Errorf("vaneserver: start %q: %w", elfPath, err)
 	}
+	if weightsFile != nil {
+		// The child holds its own dup of fd 4 now.
+		_ = weightsFile.Close()
+	}
 
 	return &Process{
-		meta:    cloned,
-		layout:  buildIOLayout(cloned),
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderrBuf,
-		shmFile: shmFile,
-		shm:     shm,
+		meta:        cloned,
+		layout:      buildIOLayout(cloned),
+		cmd:         cmd,
+		stdin:       stdin,
+		stdout:      stdout,
+		stderr:      stderrBuf,
+		shmFile:     shmFile,
+		shm:         shm,
+		weightsPath: weightsPath,
 	}, nil
 }
 

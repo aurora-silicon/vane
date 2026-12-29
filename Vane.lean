@@ -61,6 +61,9 @@ public import Vane.Elf.AArch64Emit
 public import Vane.Elf.Common
 public import Vane.Elf.ServerEmit
 public import Vane.Elf.Elf64Emit
+public import Vane.Elf.LlmBundle
+public import Vane.Elf.LlmServerAsm
+public import Vane.Elf.LlmServerEmit
 public import Vane.Graph
 public import Vane.Frontend.Onnx
 public import Vane.Frontend.Lower
@@ -83,4 +86,5 @@ public import Vane.Spec.Drivers.AneH17Types
 public import Vane.Spec.Drivers.AneH17
 public import Vane.Spec.VaneMachine
 public import Vane.Spec.VaneServer
+public import Vane.Spec.LlmServer
 public import Vane.Proofs

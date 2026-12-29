@@ -48,6 +48,8 @@ import Test.OnnxDense
 import Test.OnnxAudio
 import Test.Arm64Smoke
 import Test.ServerEmit
+import Test.LlmServerSpec
+import Test.LlmServerEmit
 import Test.VerifyHangZoo
 
 public def main (args : List String) : IO UInt32 := do
@@ -145,6 +147,10 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => Arm64SmokeTests.runArm64SmokeTests parallel),
     timedSuite "ServerEmitTests.runServerEmitTests"
       (fun () => ServerEmitTests.runServerEmitTests parallel),
+    timedSuite "LlmServerSpecTests.runLlmServerSpecTests"
+      (fun () => LlmServerSpecTests.runLlmServerSpecTests parallel),
+    timedSuite "LlmServerEmitTests.runLlmServerEmitTests"
+      (fun () => LlmServerEmitTests.runLlmServerEmitTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -609,6 +610,153 @@ class Qwen3VaneCompileTest(unittest.TestCase):
                     _, n_st, n_tasks, _, _ = compile_and_validate_job(job, vane, target, False)
                     self.assertGreaterEqual(n_st, 1)
                     self.assertGreater(n_tasks, 0)
+
+
+class ServerElfHelpersTest(unittest.TestCase):
+    """Unit tests for --server-elf RoPE/mask helpers and CLI validation."""
+
+    def test_build_rope_tables_canonicalized_and_exact(self) -> None:
+        cos_f16, sin_f16 = eld.build_rope_tables(ctx_len=16, head_dim=64, rope_theta=100000.0)
+        self.assertEqual(cos_f16.shape, (16, 32))
+        self.assertEqual(sin_f16.shape, (16, 32))
+        self.assertEqual(cos_f16.dtype, np.dtype("<f2"))
+        self.assertEqual(sin_f16.dtype, np.dtype("<f2"))
+        cos_u16 = cos_f16.view(np.uint16)
+        sin_u16 = sin_f16.view(np.uint16)
+        self.assertFalse(np.any(cos_u16 == 0x8000))
+        self.assertFalse(np.any(sin_u16 == 0x8000))
+        self.assertTrue(np.all(np.isfinite(cos_f16)))
+        self.assertTrue(np.all(np.isfinite(sin_f16)))
+        # pos=0 -> cos=1.0 (0x3c00), sin=0.0 (0x0000)
+        self.assertTrue(np.all(cos_u16[0] == 0x3C00))
+        self.assertTrue(np.all(sin_u16[0] == 0x0000))
+        # canonicalize_fp16_u16 maps -0.0 -> 0x0000 and -1000.0 -> 0xe3d0
+        self.assertEqual(eld.canonicalize_fp16_u16(-0.0), 0x0000)
+        self.assertEqual(eld.canonicalize_fp16_u16(-1000.0), 0xE3D0)
+
+    def test_server_elf_cli_flag_validation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="vane_srv_cli_") as tmp:
+            root = Path(tmp)
+            d = make_model_dir(root, qwen3_config(model_type="qwen2", num_hidden_layers=1))
+            bad_cases = [
+                ["--target", "h16"],
+                ["--max-slots", "1"],
+                ["--top-k", "0"],
+                ["--ctx-len", "64", "--prefill-len", "32", "--max-prefill-tokens", "16"],
+                ["--ctx-len", "64", "--max-prefill-tokens", "65"],
+            ]
+            for extra in bad_cases:
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    with open(os.devnull, "w") as devnull:
+                        old, sys.stderr = sys.stderr, devnull
+                        try:
+                            eld.main(["--model", str(d), "--out", str(root / "o"), "--server-elf", *extra])
+                        finally:
+                            sys.stderr = old
+
+
+@unittest.skipIf(find_vane_bin() is None, "vane binary not found (set VANE_BIN or run lake build vane)")
+class LlmServerElfExportTest(unittest.TestCase):
+    """End-to-end synthetic --server-elf export (with prefill and decode-only)."""
+
+    def _run_export(self, model_dir: Path, out_dir: Path, vane: Path, extra: list[str]) -> dict:
+        with open(os.devnull, "w") as devnull:
+            old_out = sys.stdout
+            sys.stdout = devnull
+            try:
+                rc = eld.main([
+                    "--model", str(model_dir),
+                    "--out", str(out_dir),
+                    "--vane", str(vane),
+                    "--target", "h17",
+                    "--ctx-len", "64",
+                    "--layers-per-chunk", "1",
+                    "--quant", "int8",
+                    "--lm-head-quant", "int8",
+                    "--lm-head-chunk-size", "48",
+                    "--max-slots", "3",
+                    "--top-k", "16",
+                    "--jobs", "2",
+                    "--server-elf",
+                    *extra,
+                ])
+            finally:
+                sys.stdout = old_out
+        self.assertEqual(rc, 0)
+        elf = out_dir / "model.elf"
+        bundle = out_dir / "model.bundle"
+        meta_path = out_dir / "server_meta.json"
+        tok_path = out_dir / "tokenizer.json"
+        self.assertTrue(elf.is_file())
+        self.assertTrue(bundle.is_file())
+        self.assertTrue(meta_path.is_file())
+        self.assertTrue(tok_path.is_file())
+        self.assertEqual(stat.S_IMODE(elf.stat().st_mode), 0o755)
+        self.assertEqual(elf.read_bytes()[:4], b"\x7fELF")
+        bsize = bundle.stat().st_size
+        self.assertGreater(bsize, 0)
+        self.assertEqual(bsize % 16384, 0)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["version"], 1)
+        self.assertEqual(meta["format"], "vaneserver-llm")
+        self.assertEqual(meta["elf_path"], "model.elf")
+        self.assertEqual(meta["bundle_path"], "model.bundle")
+        self.assertEqual(meta["tokenizer_path"], "tokenizer.json")
+        self.assertEqual(meta["elf_bytes"], elf.stat().st_size)
+        self.assertEqual(meta["bundle_bytes"], bsize)
+        self.assertEqual(meta["max_slots"], 3)
+        self.assertEqual(meta["top_k"], 16)
+        self.assertEqual(meta["ctx_len"], 64)
+        self.assertEqual(meta["vocab_size"], 96)
+        self.assertEqual(meta["hidden_size"], 128)
+        self.assertEqual(meta["num_layers"], 1)
+        self.assertGreater(meta["num_progs"], 0)
+        lay = meta["shm_slot_layout"]
+        self.assertEqual(lay["num_slots"], 3)
+        self.assertEqual(lay["total_size"] % 16384, 0)
+        self.assertNotEqual(meta["mask_fp16"], 0x8000)
+        return meta
+
+    def test_server_elf_with_prefill_and_decode_only(self) -> None:
+        vane = find_vane_bin()
+        assert vane is not None
+        with tempfile.TemporaryDirectory(prefix="vane_llm_srv_exp_") as tmp:
+            root = Path(tmp)
+            d = make_model_dir(
+                root,
+                qwen3_config(model_type="qwen2", num_hidden_layers=1, tie_word_embeddings=True),
+                template=QWEN25_TEMPLATE,
+                seed=5,
+            )
+
+            # 1. With prefill (W_p=32), default cleanup (no intermediate .onnx files)
+            out_pre = root / "out_pre"
+            meta_pre = self._run_export(d, out_pre, vane, ["--prefill-len", "32"])
+            self.assertEqual(meta_pre["prefill_len"], 32)
+            self.assertEqual(meta_pre["max_prefill_tokens"], 64)
+            self.assertFalse((out_pre / "onnx_manifest.json").exists())
+            self.assertEqual(list(out_pre.rglob("*.onnx")), [])
+
+            # 2. Decode-only (--prefill-len 0) with --keep-onnx
+            out_dec = root / "out_dec"
+            meta_dec = self._run_export(d, out_dec, vane, ["--prefill-len", "0", "--keep-onnx"])
+            self.assertEqual(meta_dec["prefill_len"], 0)
+            self.assertLess(meta_dec["num_progs"], meta_pre["num_progs"])
+            self.assertTrue((out_dec / "onnx_manifest.json").is_file())
+            om = json.loads((out_dec / "onnx_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(om["prefill_len"], 0)
+            self.assertNotIn("prefill_chunks", om)
+            self.assertTrue((out_dec / "decode" / "chunk_00.onnx").is_file())
+            self.assertTrue((out_dec / "final_norm.onnx").is_file())
+            self.assertTrue((out_dec / "lm_head" / "chunk_00.onnx").is_file())
+
+            # 3. Decode-only via --no-prefill
+            out_np = root / "out_no_pre"
+            meta_np = self._run_export(d, out_np, vane, ["--no-prefill", "--max-prefill-tokens", "32"])
+            self.assertEqual(meta_np["prefill_len"], 0)
+            self.assertEqual(meta_np["max_prefill_tokens"], 32)
+            self.assertEqual(meta_np["num_progs"], meta_dec["num_progs"])
+            self.assertEqual(list(out_np.rglob("*.onnx")), [])
 
 
 if __name__ == "__main__":

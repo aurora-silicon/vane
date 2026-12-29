@@ -70,6 +70,12 @@ private def expectedArm64Instr : AsmInstr → Arm64.Instr
     .addSubShift .W64 .SUB (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
   | .andReg64 rd rn rm =>
     .logicalShift .W64 .AND (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
+  | .eorReg64 rd rn rm =>
+    .logicalShift .W64 .EOR (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
+  | .mvn64 rd rm =>
+    .logicalShift .W64 .ORN (Reg.fromZRBits rd) .xzr (Reg.fromZRBits rm) .LSL 0
+  | .mul64 rd rn rm =>
+    .dataProc3 .W64 .MADD (Reg.fromZRBits rd) (Reg.fromZRBits rn) (Reg.fromZRBits rm) .xzr
   | .cmpImm64 rn imm12 => .addSubImm .W64 .SUBS .xzr (Reg.fromSPBits rn) imm12 false
   | .cmpReg64 rn rm => .addSubShift .W64 .SUBS .xzr (Reg.fromZRBits rn) (Reg.fromZRBits rm) .LSL 0
   | .ldr64Imm rt rn imm12 =>
@@ -84,7 +90,13 @@ private def expectedArm64Instr : AsmInstr → Arm64.Instr
     .ldr .W32 .H16 false (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) ((imm12.zeroExtend 64) <<< 1))
   | .strhImm rt rn imm12 =>
     .str .H16 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) ((imm12.zeroExtend 64) <<< 1))
+  | .ldrbImm rt rn imm12 =>
+    .ldr .W32 .B8 false (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64))
+  | .strbImm rt rn imm12 =>
+    .str .B8 (Reg.fromZRBits rt) (.Offset (Reg.fromSPBits rn) (imm12.zeroExtend 64))
   | .b imm26 => .b ((imm26.signExtend 64) <<< 2)
+  | .bl imm26 => .bl ((imm26.signExtend 64) <<< 2)
+  | .ret => .ret (Reg.gpr 30#5)
   | .bCond cond imm19 => .bCond (CondCode.ofBits cond.bits) ((imm19.signExtend 64) <<< 2)
   | .cbz64 rt imm19 => .cbz .W64 false (Reg.fromZRBits rt) ((imm19.signExtend 64) <<< 2)
   | .cbnz64 rt imm19 => .cbz .W64 true (Reg.fromZRBits rt) ((imm19.signExtend 64) <<< 2)
@@ -214,6 +226,9 @@ public def runServerEmitTests (parallel : Bool) : IO (Array TestResult) := do
       .addRegLsl64 x9 x9 x0 0#6,
       .subReg64 x10 x10 x0,
       .andReg64 x0 x0 x12,
+      .eorReg64 x0 x0 x12,
+      .mvn64 x0 x1,
+      .mul64 x9 x10 x11,
       .cmpImm64 x0 0#12,
       .cmpReg64 x21 x24,
       .ldr64Imm x20 x19 12#12,
@@ -225,11 +240,17 @@ public def runServerEmitTests (parallel : Bool) : IO (Array TestResult) := do
       .str32Imm xzr x15 9#12,
       .ldrhImm x0 x9 0#12,
       .strhImm x0 x9 3#12,
+      .ldrbImm x0 x9 2#12,
+      .strbImm x0 x9 5#12,
       .b (BitVec.ofInt 26 (-17)),
+      .bl (BitVec.ofInt 26 23),
+      .ret,
       .bCond .eq (BitVec.ofInt 19 5),
       .bCond .ne (BitVec.ofInt 19 7),
       .bCond .hs (BitVec.ofInt 19 12),
+      .bCond .lo (BitVec.ofInt 19 6),
       .bCond .hi (BitVec.ofInt 19 (-4)),
+      .bCond .ls (BitVec.ofInt 19 (-9)),
       .bCond .lt (BitVec.ofInt 19 33),
       .bCond .le (BitVec.ofInt 19 (-8)),
       .cbz64 x0 (BitVec.ofInt 19 20),

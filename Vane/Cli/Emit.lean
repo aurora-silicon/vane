@@ -1,6 +1,7 @@
 module
 
 public import Vane.Elf.Elf64Emit
+public import Vane.Elf.LlmServerEmit
 
 public section
 
@@ -223,5 +224,25 @@ def writeVerifiedElf (path : System.FilePath) (elf : Vane.Elf.VerifiedElf) :
     pure (.ok elf.bytes.size)
   catch e =>
     pure (.error s!"failed to write verified ELF to '{path}': {e}")
+
+/-- Sole sanctioned disk writer for semantically verified persistent multi-slot LLM `VaneServer`
+    static `aarch64-linux` ELF64 executables and their 16 KiB-padded external weights bundles
+    (`Vane.Elf.VerifiedLlmServerElf`). Writes `elfPath` with `0o755` and `bundlePath` with `0o644`. -/
+def writeVerifiedLlmServer
+    (elfPath bundlePath : System.FilePath) (srv : Vane.Elf.VerifiedLlmServerElf) : IO Unit := do
+  if let some parent := elfPath.parent then
+    if parent.toString != "" then
+      IO.FS.createDirAll parent
+  if let some parent := bundlePath.parent then
+    if parent.toString != "" then
+      IO.FS.createDirAll parent
+  IO.FS.writeBinFile elfPath srv.elfBytes
+  let rx : IO.AccessRight := { read := true, execution := true }
+  let rwx : IO.AccessRight := { read := true, write := true, execution := true }
+  IO.setAccessRights elfPath { user := rwx, group := rx, other := rx }
+  IO.FS.writeBinFile bundlePath srv.compiled.bundleBytes
+  let rOnly : IO.AccessRight := { read := true }
+  let rw : IO.AccessRight := { read := true, write := true }
+  IO.setAccessRights bundlePath { user := rw, group := rOnly, other := rOnly }
 
 end Vane.Cli
