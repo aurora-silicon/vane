@@ -1,6 +1,7 @@
 module
 
 public import Vane.Spec.FrozenE2E
+import Vane.Proofs.WeightTemplate
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.ValidateBridge
@@ -245,13 +246,25 @@ private theorem onnxCoreQuantSem_layoutLiftSem : Vane.Proofs.LayoutLiftSem onnxC
     | none => rw [hu] at h; cases h
     | some insF => exact ⟨insF, rfl⟩
 
-/-- Single unbroken top-level End-to-End ONNX → HWX Soundness Theorem
-    (proving `Vane.Spec.S_compileOnnxBytes_e2e_sound`). -/
-theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := by
-  intro rawOnnx opts chain hComp
-  unfold compileOnnxBytes at hComp
-  obtain ⟨⟨⟩, _, h1⟩ := except_bind_ok hComp
-  obtain ⟨model, hParse, h2⟩ := except_bind_ok h1
+/-- All successful in-memory compilations implement the current ONNX graph,
+    for every possible hint, including one prepared from an unrelated model. -/
+theorem compileOnnxModel_e2e_sound (model : Vane.Frontend.Onnx.OnnxModel)
+    (opts : CompileOnnxOpts) (hint : Option Vane.WeightTemplate.Template)
+    (chain : VerifiedUnifiedChain) (hComp : compileOnnxModel model opts hint = .ok chain) :
+    SafeUnifiedChain chain ∧
+    ∀ (inputs : Array (Surface UInt16)) (stepTraces : Array (List MicroOp))
+      (inSpecs : Array OnnxInputSpec), extractOnnxInputSpecs model.graph = .ok inSpecs →
+      ∀ (hSz : inputs.size = inSpecs.size),
+      (∀ i : Fin inSpecs.size, ∃ t : Tensor UInt16 (inSpecs[i]'i.isLt).dims,
+        inputs[i.val]'(hSz.symm ▸ i.isLt) = surfaceOf (inSpecs[i]'i.isLt).dims t) →
+      (unifiedChainRequiresNonNaNInputs chain = true → InputsNonNaN inputs) →
+      (unifiedChainRequiresNeNormInputs chain = true → InputsNeNorm inputs) →
+      ValidCompleteSchedule chain stepTraces →
+      ∃ opset outSurfs, extractDefaultOnnxOpset model.opsetImports.toList = .ok opset ∧
+        runUnifiedChainConcurrentOnnx chain inputs stepTraces = .ok outSurfs ∧
+        evalOnnxGraph opset model.graph inputs = .ok outSurfs := by
+  unfold compileOnnxModel at hComp
+  obtain ⟨⟨⟩, _, h2⟩ := except_bind_ok hComp
   obtain ⟨g0, hLowerOnnx, h3⟩ := except_bind_ok h2
   obtain ⟨aneProg, hLowerAne, h4⟩ := except_bind_ok h3
   have hLowerUnf := hLowerOnnx
@@ -325,7 +338,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
       simp only [hSpF, Bool.false_eq_true, ↓reduceIte] at h4
       by_cases hPt : (opts.partitionMode == .off) = true
       · simp only [hPt, ↓reduceIte] at h4
-        obtain ⟨⟨finalAne, cm⟩, _, hSealS⟩ := except_bind_ok h4
+        obtain ⟨cm, finalAne, hSealS⟩ := compileSingle_sealed h4
         obtain ⟨_, vc, hK, hP, _⟩ := sealUnifiedSingle_kind hSealS
         refine ⟨by simp [unifiedChainProg, hK, hP], fun hNe => ?_, Or.inl ⟨vc, hK, hP⟩⟩
         simp [unifiedChainRequiresNonNaNInputs, hK, hP, hNe]
@@ -342,9 +355,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
 
   refine ⟨safeUnifiedChain_of_multiDag chain hUcDag, ?_⟩
 
-  intro inputs stepTraces hValid hNonNaN hNeNorm hSched
-  rcases hValid with ⟨model', inSpecs', hParse', hInSpecs', hInSz, hSurfAt⟩
-  rw [hParse] at hParse'; cases hParse'
+  intro inputs stepTraces inSpecs' hInSpecs' hInSz hSurfAt hNonNaN hNeNorm hSched
   rw [hInSpecs] at hInSpecs'; cases hInSpecs'
   have hSurfsList : ∀ (i : Fin inSpecs.toList.length),
       ∃ t : Tensor UInt16 (inSpecs.toList[i]'i.isLt).dims,
@@ -533,7 +544,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     rw [hEvalCoreG3Q]
     exact unliftFp16Tensors_map_liftFp16Tensor ysCore
 
-  have hEvalOnnxBytesOk : evalOnnxBytes rawOnnx opts inputs = .ok onnxOutSurfsList.toArray := by
+  have hEvalOnnxModelOk : evalOnnxGraph opset model.graph inputs = .ok onnxOutSurfsList.toArray := by
     have hExtOk : evalOnnxGraphExtended opset model.graph inputs = .ok onnxOutSurfsList.toArray := by
       unfold evalOnnxGraphExtended
       simp only [bind, Except.bind, hInitSpecs, hInSpecs, hOutsNonEmpty,
@@ -542,8 +553,6 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
         fun stFinal => collectOnnxOutputs stFinal.env model.graph.outputs.toList >>=
           fun outs => pure outs.toArray) = .ok onnxOutSurfsList.toArray
       simp only [bind, Except.bind, hEvalOnnxNodesExt, hCollectOnnxOuts, pure, Except.pure]
-    unfold evalOnnxBytes
-    simp only [bind, Except.bind, hParse, hOpsetOk]
     exact evalOnnxGraph_of_extended (extractDefaultOnnxOpset_ge7 hOpsetOk) hExtOk
 
   have hCoreInSurfs : multiCoreInputSurfaces g3 hCore env0 = some inputs := by
@@ -654,7 +663,7 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     have hOutSurfsEq : outSurfs = onnxOutSurfsList.toArray :=
       outSurfs_eq_onnxOutSurfs g3 hCore (multiDagAneOuts vc.prog hDagVc) ysCore onnxOutSurfsList outSurfs
         hOutSz hOutSurfsLen hLenYs hOutSzA hPadSz hDimsA hPadAt hOutSurfsAt hElems
-    refine ⟨outSurfs, ?_, hOutSurfsEq ▸ hEvalOnnxBytesOk⟩
+    refine ⟨opset, outSurfs, hOpsetOk, ?_, hOutSurfsEq ▸ hEvalOnnxModelOk⟩
     unfold runUnifiedChainConcurrentOnnx
     rw [hUcExt]
     simpa [runUnifiedChainConcurrent, hKind] using hRunChain
@@ -800,6 +809,20 @@ theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := b
     have hOutSurfsEq : outSurfs = onnxOutSurfsList.toArray :=
       outSurfs_eq_onnxOutSurfs g3 hCore (multiDagAneDesc aneProg hDag).outputs ysCore onnxOutSurfsList outSurfs
         hOutSz hOutSurfsLen hLenYs hOutSzA hPadSz hDimsA hPadAt hOutSurfsAt hElems
-    exact ⟨outSurfs, hRunUc, hOutSurfsEq ▸ hEvalOnnxBytesOk⟩
+    exact ⟨opset, outSurfs, hOpsetOk, hRunUc, hOutSurfsEq ▸ hEvalOnnxModelOk⟩
+
+/-- Single unbroken top-level End-to-End ONNX → HWX Soundness Theorem
+    (proving `Vane.Spec.S_compileOnnxBytes_e2e_sound`). -/
+theorem compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound := by
+  intro rawOnnx opts chain hComp
+  unfold compileOnnxBytes at hComp
+  obtain ⟨model, hParse, hModel⟩ := except_bind_ok hComp
+  obtain ⟨hSafe, hSound⟩ := compileOnnxModel_e2e_sound model opts none chain hModel
+  refine ⟨hSafe, ?_⟩
+  rintro inputs traces ⟨model', specs, hParse', hSpecs, hSz, hSurf⟩ hNN hNorm hSched
+  rw [hParse] at hParse'
+  cases hParse'
+  obtain ⟨opset, out, hOpset, hRun, hEval⟩ := hSound inputs traces specs hSpecs hSz hSurf hNN hNorm hSched
+  exact ⟨out, hRun, by simpa only [evalOnnxBytes, bind, Except.bind, hParse, hOpset] using hEval⟩
 
 end Vane.Proofs.E2E

@@ -2,6 +2,8 @@ module
 
 public import Test.Harness
 import Test.OnnxCommon
+import Vane.Frontend.Lower
+import Vane.Spec.FrozenUnifiedChain
 
 open Vane.Binary
 open Vane.Float16
@@ -187,6 +189,67 @@ private def mkQuantGemmModel (opset : Int) (name : String)
   let gemmNd := pbNode "Gemm" s!"{name}_gemm" gemmIns #["y"] gemmAttrs
   let g := pbGraph name #[pbVITyped "x" xDims] #[pbVITyped "y" yDims] inits #[deqNd, gemmNd]
   pbWrapModel opset g
+
+/-- Exercise the public model entrypoint and explicitly check which examples
+    hit the patcher. Comparing only the fallback result would miss a dead cache. -/
+private def testModelHint (_ : Unit) : Except String Unit := do
+  for target in #[Target.h16, Target.h17] do
+    let opts : CompileOnnxOpts := { target }
+    for (cin, cout, four) in #[(7, 11, true), (128, 640, false)] do
+      let make := fun (id : Nat) (scale : UInt16) (scalar : Bool) =>
+        let w := if four then pack4BitNibbles (mkDet4BitNibbles (cin * cout) id)
+                 else mkDetInt8Bytes (cin * cout) id
+        let codes := pbQuantRawTensor "w_q" (if four then onnxInt4 else onnxInt8)
+          (toIntDims [cout, cin, 1, 1]) w
+        let scales := if scalar then pbTensorFp16Raw "w_s" #[] #[scale] else
+          pbTensorFp16Raw "w_s" (toIntDims [cout]) (Array.replicate cout scale)
+        mkQuantConvModel 21 "hint" (toIntDims [1,cin,1,2]) (toIntDims [1,cout,1,2])
+          #[codes, scales] #["w_q","w_s"] #[pbAttrInt "axis" 0] #["x","w_deq"] #[]
+      let raw := make 1 0x2800 false
+      let seed ← Vane.Frontend.Lower.compileOnnxBytes raw opts
+      let some hint := Vane.WeightTemplate.prepare? seed | throw "missing template"
+      let check := fun (bytes : ByteArray) (o : CompileOnnxOpts) (hit : Bool) => do
+        let model ← parseOnnx bytes
+        let fresh ← Vane.Frontend.Lower.compileOnnxBytes bytes o
+        let prog := unifiedChainProg fresh
+        if (hint.tryCompile prog).toOption.isSome != hit then throw "unexpected reuse decision"
+        let actual ← Vane.Frontend.Lower.compileOnnxModel model o (some hint)
+        if unifiedChainProg actual != prog || actual.stageHwx.map (·.hwx) != fresh.stageHwx.map (·.hwx) then
+          throw "hint changed program or emitted bytes"
+        if bytes != raw && actual.stageHwx.map (·.hwx) == seed.stageHwx.map (·.hwx) then
+          throw "stale template payload"
+      check (make 2 0x2400 false) opts true
+      check (make 3 0x0040 false) opts false
+      check raw { opts with target := if target == .h16 then .h17 else .h16 } false
+      let scalar := make 4 0x2400 true
+      check scalar opts false
+      if (Vane.WeightTemplate.prepare? (← Vane.Frontend.Lower.compileOnnxBytes scalar opts)).isSome then
+        throw "register scale should disable reuse"
+      let invalid ← parseOnnx (make 5 0 false)
+      if (Vane.Frontend.Lower.compileOnnxModel invalid opts (some hint)).toOption.isSome then
+        throw "seed concealed invalid scale"
+      check raw opts true
+
+/-- Equal-shaped projections with different weights cannot be identified by
+    shape or initializer order. The normal ONNX name resolution must win. -/
+private def testNamedHint (_ : Unit) : Except String Unit := do
+  let dims := #[1, 16, 1, 4]
+  let weight := fun name id => pbQuantRawTensor name onnxInt8 #[16,16,1,1] (mkDetInt8Bytes 256 id)
+  let scale := pbTensorFp16Raw "s" #[16] (Array.replicate 16 0x2800)
+  let deq := fun name out => pbNode "DequantizeLinear" out #[name, "s"] #[out] #[pbAttrInt "axis" 0]
+  let graph := fun a b => pbWrapModel 21 (pbGraph "pair" #[pbVITyped "x" dims] #[pbVITyped "y" dims]
+    #[weight "a" a, scale, weight "b" b] #[deq "a" "wa", deq "b" "wb",
+      pbNode "Conv" "first" #["x","wa"] #["mid"] #[], pbNode "Conv" "second" #["mid","wb"] #["y"] #[]])
+  for target in #[Target.h16, Target.h17] do
+    let opts : CompileOnnxOpts := { target }
+    let seed ← Vane.Frontend.Lower.compileOnnxBytes (graph 1 2) opts
+    let some hint := Vane.WeightTemplate.prepare? seed | throw "missing pair hint"
+    let swapped ← parseOnnx (graph 2 1)
+    let reordered := { swapped with graph := { swapped.graph with initializers := swapped.graph.initializers.reverse } }
+    let fresh ← Vane.Frontend.Lower.compileOnnxBytes (graph 2 1) opts
+    let reused ← Vane.Frontend.Lower.compileOnnxModel reordered opts (some hint)
+    if reused.stageHwx.map (·.hwx) != fresh.stageHwx.map (·.hwx) ||
+        reused.stageHwx.map (·.hwx) == seed.stageHwx.map (·.hwx) then throw "incorrect initializer mapping"
 
 -- ============================================================================
 -- 1. All 4 Quantized Formats on 1×1 Conv (INT8, UINT8, INT4, UINT4)
@@ -1160,6 +1223,8 @@ private def testPalettizedNegative (_ : Unit) : Except String Unit := do
 
 public def runOnnxQuantTests (parallel : Bool := true) : IO (Array TestResult) := do
   let tasks : Array (Unit → TestResult) := #[
+    fun () => runCheck "onnx_template_hit_and_fallback" testModelHint,
+    fun () => runCheck "onnx_template_named_projections" testNamedHint,
     fun () => runCheck "onnx_quant_1x1_formats" testQuant1x1Formats,
     fun () => runCheck "onnx_quant_subnormal_scales" testSubnormalScales,
     fun () => runCheck "onnx_quant_3x3_conv" testQuant3x3Conv,

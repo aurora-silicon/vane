@@ -15,25 +15,8 @@ namespace Vane.WeightTemplate
 open Vane.Binary Vane.Register Vane.Quant Vane.Ane Vane.UnifiedChain
 open Vane.Backend.SyncAndEmit Vane.Backend.Partition
 
-/-- One logical projection before output-channel splitting. The scale exponent
-    lives in the task stream and stays fixed for the lifetime of the template. -/
-structure Slot where
-  node : Nat
-  name : String
-  cin : Nat
-  cout : Nat
-  format : QuantFormat
-  scalePexp : Nat
-
-/-- Row-major [cout, cin], one byte per code (including INT4). Supply exact
-    positive FP16 scale words representing scale * 2^slot.scalePexp. -/
-structure Binding where
-  node : Nat
-  codes : ByteArray
-  storedScales : Array UInt16
-
 private structure Slice where
-  slot : Nat
+  sourceNode : Nat
   first : Nat
   splitNode : Nat
   task : Nat
@@ -42,8 +25,7 @@ private structure Slice where
 
 structure Template where
   private mk ::
-  slots : Array Slot
-  source : AneProgram
+  private shape : AneProgram
   private stage : CompiledStage
   private slices : Array Slice
 
@@ -66,7 +48,7 @@ private def kernelRange (task : DecodedTask) (size : Nat) : Except String (Nat �
   return (base, len)
 
 private def plan (vc : Vane.VerifyChain.VerifiedChain) :
-    Except String (Array Slot × CompiledStage × Array Slice) := do
+    Except String (CompiledStage × Array Slice) := do
   let #[stage] := vc.part.stages | throw "template: expected a single stage"
   if stage.aneProgram.stripCount != 1 then throw "template: strip cascades are unsupported"
   let cm := stage.compiled
@@ -79,7 +61,6 @@ private def plan (vc : Vane.VerifyChain.VerifiedChain) :
   let convTasks := (Array.range machine.size).filter fun i => isConv machine[i]!.op
   if tasks.size != machine.size || convNodes.size != convTasks.size then
     throw "template: inconsistent task mapping"
-  let mut slots := #[]
   let mut slices : Array Slice := #[]
   for h : node in [:vc.prog.graph.nodes.size] do
     let nd := vc.prog.graph.nodes[node]
@@ -105,20 +86,11 @@ private def plan (vc : Vane.VerifyChain.VerifiedChain) :
       let offset := kernel.offset.toNat + off
       if slices.any (fun p => offset < p.offset + p.size && p.offset < offset + size) then
         throw "template: shared kernel ranges are unsupported"
-      slices := slices.push ⟨slots.size, first, ni, ti, offset, size⟩
+      slices := slices.push ⟨node, first, ni, ti, offset, size⟩
       first := first + dc
     if first != cout then throw "template: incomplete output channel coverage"
-    slots := slots.push (⟨node, nd.name, cin, cout, q.format, q.scalePexp⟩ : Slot)
-  if slots.isEmpty || slices.size != convTasks.size then throw "template: unmatched projections"
-  return (slots, stage, slices)
-
-/-- Compile the correspondence between logical projections, SOK slices and
-    hardware tasks once. Only unbiased, signed, per-channel 1×1 projections are
-    variable. Other operations, including standalone LUTs, remain fixed. -/
-def prepare (seed : VerifiedUnifiedChain) : Except String Template := do
-  let .dag vc := seed.kind | throw "template: expected a DAG"
-  let (slots, stage, slices) ← plan vc
-  return ⟨slots, vc.prog, stage, slices⟩
+  if slices.isEmpty || slices.size != convTasks.size then throw "template: unmatched projections"
+  return (stage, slices)
 
 private def replaceWeight (op : AneOp) (q : QuantWeightSpec) : Except String AneOp :=
   match op with
@@ -126,37 +98,37 @@ private def replaceWeight (op : AneOp) (q : QuantWeightSpec) : Except String Ane
     .ok (.neConv kh kw sy sx pad mode cin cout (.quant q) bias act tiling id label hx vy edge)
   | _ => .error "template: invalid projection node"
 
-/-- Semantic source for a binding, independent of any task or kernel offsets. -/
-def Template.instantiate (t : Template) (weights : Array Binding) : Except String AneProgram := do
-  if weights.size != t.slots.size then throw "template: wrong number of projections"
-  let mut nodes := t.source.graph.nodes
-  for h : i in [:t.slots.size] do
-    let slot := t.slots[i]
-    let some w := weights[i]? | throw "template: missing projection"
-    if w.node != slot.node then throw s!"template: expected projection at node {slot.node}"
-    if w.codes.size != slot.cin * slot.cout || w.storedScales.size != slot.cout then
-      throw s!"template: wrong code or scale count for {slot.name}"
-    let nd := nodes[slot.node]!
-    let q : QuantWeightSpec := {
-      format := slot.format, codes := w.codes
-      scalePexp := slot.scalePexp, storedScales := w.storedScales }
-    nodes := nodes.set! slot.node { nd with op := ← replaceWeight nd.op q }
-  return { t.source with graph := { t.source.graph with nodes } }
+/-- Ignore only the two variable fields. The exponent, scale count, topology,
+    target, placement and all non-projection ops must still match the seed. -/
+private def shapeOf (prog : AneProgram) : Except String AneProgram := do
+  let nodes ← prog.graph.nodes.mapM fun nd => do
+    let .neConv _ _ _ _ _ _ cin cout (.quant q) .. := nd.op | return nd
+    if q.codes.size != cin * cout || q.storedScales.size != cout then
+      throw "template: expected per-channel 1×1 weights"
+    return { nd with op := ← replaceWeight nd.op { q with codes := .empty, storedScales := #[] } }
+  return { prog with graph := { prog.graph with nodes } }
+
+/-- An unsupported seed simply disables reuse, including single-channel
+    tails with register scales. No tensor-to-task mapping escapes this module. -/
+def prepare? (seed : VerifiedUnifiedChain) : Option Template := do
+  let .dag vc := seed.kind | none
+  let (stage, slices) ← (plan vc).toOption
+  return ⟨← (shapeOf vc.prog).toOption, stage, slices⟩
 
 private def Template.patch (t : Template) (prog : AneProgram) :
     Except String (CompiledMachineProgram × AneProgram) := do
+  unless (← shapeOf prog) == t.shape do throw "template: different program"
   let cm := t.stage.compiled
   let final := t.stage.aneProgram
   let mut hwx := cm.hwx
   let mut nodes := final.graph.nodes
   let mut tasks := cm.machine.tasks
   for s in t.slices do
-    let some slot := t.slots[s.slot]? | throw "template: missing slot"
-    let .neConv _ _ _ _ _ _ _ _ (.quant q) .. := prog.graph.nodes[slot.node]!.op
+    let .neConv _ _ _ _ _ _ cin _ (.quant q) .. := prog.graph.nodes[s.sourceNode]!.op
       | throw "template: missing source weights"
     let mt := tasks[s.task]!
     let .neConv cp lut? _ := mt.tilePlan | throw "template: missing convolution tiling"
-    let slice ← sliceQuantWeightSpec q s.first cp.shape.cout slot.cin 1
+    let slice ← sliceQuantWeightSpec q s.first cp.shape.cout cin 1
     let packed ← packQuantKernel cm.machine.target cp.shape cp.tiling slice none lut?
     if packed.bytes.size != s.size then throw "template: kernel size changed"
     hwx := packed.bytes.copySlice 0 hwx s.offset s.size
@@ -167,12 +139,20 @@ private def Template.patch (t : Template) (prog : AneProgram) :
   validateDonationsHwx prog rebound
   return (rebound, { final with graph := { final.graph with nodes } })
 
-/-- Bind every slot in source order. Recheck the resulting HWX against the
-    unsplit graph with the new weights, including task safety, DAG semantics
-    and load sections. Never return partially patched bytes on failure. -/
-def Template.bind (t : Template) (weights : Array Binding) : Except String VerifiedUnifiedChain := do
-  let prog ← t.instantiate weights
+/-- Attempt reuse only for an ordinary single stage. The fresh, unsplit
+    program is always the source passed to the independent chain sealer. -/
+def Template.tryCompile (t : Template) (prog : AneProgram) : Except String VerifiedUnifiedChain := do
   let (cm, final) ← t.patch prog
+  sealUnifiedSingle prog cm final
+
+/-- A hint cannot turn a valid compilation into an error. Honor explicit
+    strip modes and retry from scratch even on a failed seal. -/
+def compileSingle (prog : AneProgram) (stripMode : StripMode) (allowWStrip : Bool)
+    (hint : Option Template) : Except String VerifiedUnifiedChain := do
+  if let some t := hint then
+    if stripMode == .off && !allowWStrip then
+      if let .ok chain := t.tryCompile prog then return chain
+  let (final, cm) ← compileAneProgram prog stripMode allowWStrip
   sealUnifiedSingle prog cm final
 
 end Vane.WeightTemplate
