@@ -1,7 +1,5 @@
 module
 
-public import Vane.Proofs.Verify
-public import Vane.Proofs.BackendPass
 public import Vane.Proofs.MemoryPlan
 public import Vane.Proofs.Sync
 import all Vane.Verify
@@ -13,6 +11,11 @@ import Vane.Proofs.Emit
 import Vane.Proofs.CoreIR
 import Vane.Proofs.Layouts
 import Vane.Proofs.Quant
+public import Vane.Backend.Cascade
+public import Vane.Backend.ChannelSplit
+public import Vane.Proofs.BackendPass.Decompose
+import Vane.Proofs.BackendPass
+public import Vane.Proofs.Verify.Basic
 
 public section
 

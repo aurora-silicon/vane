@@ -1,8 +1,9 @@
 module
 
-public import Vane.Proofs.CoreToHwx.Common
 import Vane.Proofs.Fp16Helpers
 import Vane.Proofs.ProofHelpers
+public import Vane.Proofs.CoreToHwx.Common.DagInvariants
+import Vane.Proofs.CoreToHwx.Common.Fp16Lift
 
 public section
 

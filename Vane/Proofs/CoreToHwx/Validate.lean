@@ -1,10 +1,11 @@
 module
 
-public import Vane.Proofs.CoreToHwx.Common
 import Vane.Proofs.CoreToHwx.PhaseConv
 import all Vane.Pe
 import Vane.Proofs.BackendNeAct
 import Vane.Proofs.ProofHelpers
+public import Vane.Proofs.CoreToHwx.Common.DagInvariants
+import Vane.Proofs.CoreToHwx.Common.Fp16Lift
 
 public section
 

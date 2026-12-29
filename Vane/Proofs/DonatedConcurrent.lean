@@ -4,10 +4,10 @@ public import Vane.Proofs.MachineFootprint.VerifyCommon
 public import Vane.Spec.MachineMicroOp
 import Vane.Proofs.BackendDag
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.ConcurrentSync.Core
-import Vane.Proofs.MachineFootprint.Concurrency
 import Vane.Proofs.MachineFootprint.Refinement
 public import Vane.Backend.ValidateDag
+import Vane.Proofs.MachineFootprint.Concurrency.Actions
+import Vane.Proofs.ConcurrentSync.Core.RaceFree
 
 public section
 
@@ -52,7 +52,6 @@ open Vane.Verify
 open Vane.Pe
 open Vane.IR
 open Vane.Ane
-open Vane.Backend.SyncAndEmit
 open Vane.Backend.ValidatePe
 open Vane.Backend.ValidateDag
 open Vane.Spec

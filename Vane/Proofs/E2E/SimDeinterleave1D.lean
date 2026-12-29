@@ -1,11 +1,12 @@
 module
 
 public import Vane.Proofs.E2E.OnnxCoreSem
-import Vane.Proofs.E2E.SimViewHelpers
 import Vane.Proofs.E2E.SimDenseAct
 import Vane.Proofs.E2E.SimDenseResize
-import Vane.Proofs.E2E.SimTensorOpsHelpers
 import all Vane.Frontend.Lower
+import Vane.Proofs.E2E.SimTensorOpsHelpers.ChannelRow
+import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords
+import Vane.Proofs.E2E.SimViewHelpers.SliceConcat
 
 public section
 

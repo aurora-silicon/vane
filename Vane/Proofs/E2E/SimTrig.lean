@@ -1,10 +1,11 @@
 module
 
-public import Vane.Proofs.E2E.SimExtendedOps
-import Vane.Proofs.E2E.SimExtendedRuntime
-import Vane.Proofs.E2E.SimNormActHelpers
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.E2E.SimExtendedBase
+import Vane.Proofs.E2E.SimExtendedRuntime.State
+public import Vane.Proofs.E2E.SimExtendedOps.Core
+import Vane.Proofs.E2E.SimNormActHelpers.ShapeSteps
 
 public section
 
