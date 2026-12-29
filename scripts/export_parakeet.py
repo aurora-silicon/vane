@@ -70,6 +70,7 @@ from _export_common import (  # noqa: E402
     _pb_tensor_i64,
     canonicalize_fp16,
     compile_and_validate_job,
+    compile_server_elf_job,
     detect_vane_bin,
     emit_conv_pointwise,
 )
@@ -1456,7 +1457,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--jobs",
         type=int,
         default=min(os.cpu_count() or 4, 8),
-        help="Parallel vane compile-onnx worker threads",
+        help="Parallel vane compilation worker threads",
+    )
+    ap.add_argument(
+        "--server-elf",
+        action="store_true",
+        help="Compile each ONNX graph to a verified static VaneServer ELF64 binary (.elf + .meta.json) instead of HWX chains",
     )
     ap.add_argument(
         "--skip-validate",
@@ -1553,12 +1559,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         def add_job(label: str, onnx_bytes: bytes) -> None:
             cdir = out_dir / label
+            keep_path = None
+            if args.keep_onnx:
+                keep_path = Path(f"{cdir}.onnx") if args.server_elf else (cdir / "model.onnx")
             jobs.append(
                 CompileJob(
                     label=label,
                     onnx_bytes=onnx_bytes,
                     out_dir=cdir,
-                    keep_onnx_path=(cdir / "model.onnx") if args.keep_onnx else None,
+                    keep_onnx_path=keep_path,
                 )
             )
 
@@ -1588,8 +1597,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     int4_clip=args.int4_clip,
                 ),
             )
-            encoder_refs.append({
-                "chain": f"{rel}/chain.json",
+            ref_entry: dict = (
+                {"elf": f"{rel}.elf", "meta": f"{rel}.meta.json"}
+                if args.server_elf
+                else {"chain": f"{rel}/chain.json"}
+            )
+            ref_entry.update({
                 "layer_start": ls,
                 "layer_count": lc,
                 "includes_joint_enc": is_last,
@@ -1600,6 +1613,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 },
                 "output_shape": [1, cfg.joint_hidden if is_last else cfg.d_model, t_enc],
             })
+            encoder_refs.append(ref_entry)
 
         add_job(
             "pred_step",
@@ -1612,27 +1626,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         print(f"[export] built {len(jobs)} ONNX graphs; compiling with {args.jobs} workers...", flush=True)
 
-        # 3. Compile & validate all chains in parallel (cancel remaining on first error)
+        # 3. Compile & validate all stages in parallel (cancel remaining on first error)
         total_stages = 0
         total_tasks = 0
-        total_hwx_bytes = 0
+        total_bytes = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futs = [
-                pool.submit(compile_and_validate_job, j, vane_bin, args.target, args.skip_validate)
-                for j in jobs
-            ]
+            if args.server_elf:
+                futs = [pool.submit(compile_server_elf_job, j, vane_bin, args.target) for j in jobs]
+            else:
+                futs = [
+                    pool.submit(compile_and_validate_job, j, vane_bin, args.target, args.skip_validate)
+                    for j in jobs
+                ]
             try:
                 for fut in concurrent.futures.as_completed(futs):
                     label, n_st, n_tasks, n_bytes, dt = fut.result()
                     total_stages += n_st
                     total_tasks += n_tasks
-                    total_hwx_bytes += n_bytes
-                    vtag = "skipped" if args.skip_validate else "PASS"
-                    print(
-                        f"  [ok] {label:18s} stages={n_st:2d} tasks={n_tasks:4d} "
-                        f"hwx={n_bytes / (1024 * 1024):6.2f} MiB validate={vtag} ({dt:.2f}s)",
-                        flush=True,
-                    )
+                    total_bytes += n_bytes
+                    if args.server_elf:
+                        print(
+                            f"  [ok] {label:18s} stages={n_st:2d} elf={n_bytes / (1024 * 1024):6.2f} MiB ({dt:.2f}s)",
+                            flush=True,
+                        )
+                    else:
+                        vtag = "skipped" if args.skip_validate else "PASS"
+                        print(
+                            f"  [ok] {label:18s} stages={n_st:2d} tasks={n_tasks:4d} "
+                            f"hwx={n_bytes / (1024 * 1024):6.2f} MiB validate={vtag} ({dt:.2f}s)",
+                            flush=True,
+                        )
             except Exception:
                 for f in futs:
                     f.cancel()
@@ -1640,8 +1663,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # 4. Write manifest.json
         joint_out_dim = cfg.vocab_size + 1 + len(cfg.durations)
+        enc_stem_ref: dict = (
+            {"elf": "enc_stem.elf", "meta": "enc_stem.meta.json"}
+            if args.server_elf
+            else {"chain": "enc_stem/chain.json"}
+        )
+        enc_stem_ref.update({
+            "input_shape": [1, 1, args.t_mel, cfg.num_mel_bins],
+            "output_shape": [1, cfg.d_model, t_enc],
+        })
+        pred_step_ref: dict = (
+            {"elf": "pred_step.elf", "meta": "pred_step.meta.json"}
+            if args.server_elf
+            else {"chain": "pred_step/chain.json"}
+        )
+        pred_step_ref.update({
+            "input_names": ["x_t", "h0", "c0", "h1", "c1"],
+            "output_names": ["pred_u", "h0_out", "c0_out", "h1_out", "c1_out"],
+            "state_shape": [1, cfg.pred_hidden, 1, 1],
+            "pred_shape": [1, cfg.joint_hidden, 1, 1],
+        })
+        joint_step_ref: dict = (
+            {"elf": "joint_step.elf", "meta": "joint_step.meta.json"}
+            if args.server_elf
+            else {"chain": "joint_step/chain.json"}
+        )
+        joint_step_ref.update({
+            "input_names": ["enc_t", "pred_u"],
+            "input_shape": [1, cfg.joint_hidden, 1, 1],
+            "output_shape": [1, joint_out_dim, 1, 1],
+        })
         manifest: dict = {
             "version": 1,
+            **({"format": "vaneserver"} if args.server_elf else {}),
             "model_type": "parakeet_tdt",
             "model_name": str(args.model),
             "source_format": cfg.source_format,
@@ -1690,35 +1744,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "embed_shape": [cfg.vocab_size + 1, cfg.pred_hidden],
             "vocab_path": "vocab.json",
             "tokenizer_path": tok_rel,
-            "enc_stem": {
-                "chain": "enc_stem/chain.json",
-                "input_shape": [1, 1, args.t_mel, cfg.num_mel_bins],
-                "output_shape": [1, cfg.d_model, t_enc],
-            },
+            "enc_stem": enc_stem_ref,
             "encoder_chunks": encoder_refs,
-            "pred_step": {
-                "chain": "pred_step/chain.json",
-                "input_names": ["x_t", "h0", "c0", "h1", "c1"],
-                "output_names": ["pred_u", "h0_out", "c0_out", "h1_out", "c1_out"],
-                "state_shape": [1, cfg.pred_hidden, 1, 1],
-                "pred_shape": [1, cfg.joint_hidden, 1, 1],
-            },
-            "joint_step": {
-                "chain": "joint_step/chain.json",
-                "input_names": ["enc_t", "pred_u"],
-                "input_shape": [1, cfg.joint_hidden, 1, 1],
-                "output_shape": [1, joint_out_dim, 1, 1],
-            },
+            "pred_step": pred_step_ref,
+            "joint_step": joint_step_ref,
         }
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         elapsed_all = time.monotonic() - t_all
-        print(
-            f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
-            f"{len(jobs)} chains, {total_stages} stages, {total_tasks} tasks, "
-            f"{total_hwx_bytes / (1024 * 1024):.2f} MiB HWX total",
-            flush=True,
-        )
+        if args.server_elf:
+            print(
+                f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
+                f"{len(jobs)} VaneServer ELFs, {total_stages} stages, "
+                f"{total_bytes / (1024 * 1024):.2f} MiB ELF total",
+                flush=True,
+            )
+        else:
+            print(
+                f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
+                f"{len(jobs)} chains, {total_stages} stages, {total_tasks} tasks, "
+                f"{total_bytes / (1024 * 1024):.2f} MiB HWX total",
+                flush=True,
+            )
         return 0
     finally:
         if store is not None:

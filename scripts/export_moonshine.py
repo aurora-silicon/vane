@@ -61,6 +61,7 @@ from _export_common import (  # noqa: E402
     _pb_tensor_i64,
     canonicalize_fp16,
     compile_and_validate_job,
+    compile_server_elf_job,
     detect_vane_bin,
     emit_conv_pointwise,
     resolve_hf_model_dir as _resolve_hf_model_dir,
@@ -973,7 +974,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--jobs",
         type=int,
         default=min(os.cpu_count() or 4, 8),
-        help="Parallel vane compile-onnx worker threads",
+        help="Parallel vane compilation worker threads",
+    )
+    ap.add_argument(
+        "--server-elf",
+        action="store_true",
+        help="Compile each ONNX graph to a verified static VaneServer ELF64 binary (.elf + .meta.json) instead of HWX chains",
     )
     ap.add_argument(
         "--skip-validate",
@@ -1074,14 +1080,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         def add_job(label: str, onnx_bytes: bytes) -> None:
             cdir = out_dir / label
+            keep_path = None
+            if args.keep_onnx:
+                keep_path = Path(f"{cdir}.onnx") if args.server_elf else (cdir / "model.onnx")
             jobs.append(
                 CompileJob(
                     label=label,
                     onnx_bytes=onnx_bytes,
                     out_dir=cdir,
-                    keep_onnx_path=(cdir / "model.onnx") if args.keep_onnx else None,
+                    keep_onnx_path=keep_path,
                 )
             )
+
+        def stage_ref(rel: str) -> dict:
+            if args.server_elf:
+                return {"elf": f"{rel}.elf", "meta": f"{rel}.meta.json"}
+            return {"chain": f"{rel}/chain.json"}
 
         add_job("encoder_stem", build_encoder_stem_onnx(cfg, store, t1_frames, s_enc))
 
@@ -1105,7 +1119,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     graph_name=f"moonshine_enc_chunk_{ci:02d}",
                 ),
             )
-            encoder_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
+            encoder_refs.append({**stage_ref(rel), "layer_start": ls, "layer_count": lc})
 
         add_job("cross_kv", build_cross_kv_onnx(cfg, store, s_enc=s_enc))
 
@@ -1128,7 +1142,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     graph_name=f"moonshine_dec_chunk_{ci:02d}",
                 ),
             )
-            decoder_refs.append({"chain": f"{rel}/chain.json", "layer_start": ls, "layer_count": lc})
+            decoder_refs.append({**stage_ref(rel), "layer_start": ls, "layer_count": lc})
 
         add_job("final_norm", build_final_norm_onnx(cfg, store, ln_prescale=ln_prescale_f16))
 
@@ -1136,39 +1150,71 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vc = min(args.lm_head_chunk_size, cfg.vocab_size - vs)
             rel = f"lm_head/chunk_{ci:02d}"
             add_job(rel, build_lm_head_chunk_onnx(cfg, lm_head_w[vs : vs + vc], vs))
-            lm_head_refs.append({"chain": f"{rel}/chain.json", "vocab_start": vs, "vocab_count": vc})
+            lm_head_refs.append({**stage_ref(rel), "vocab_start": vs, "vocab_count": vc})
 
         print(f"[export] built {len(jobs)} ONNX graphs; compiling with {args.jobs} workers...", flush=True)
 
-        # 3. Compile & validate all chains in parallel
+        # 3. Compile & validate all stages in parallel
         total_stages = 0
         total_tasks = 0
-        total_hwx_bytes = 0
+        total_bytes = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            futs = [
-                pool.submit(compile_and_validate_job, j, vane_bin, args.target, args.skip_validate)
-                for j in jobs
-            ]
+            if args.server_elf:
+                futs = [pool.submit(compile_server_elf_job, j, vane_bin, args.target) for j in jobs]
+            else:
+                futs = [
+                    pool.submit(compile_and_validate_job, j, vane_bin, args.target, args.skip_validate)
+                    for j in jobs
+                ]
             try:
                 for fut in concurrent.futures.as_completed(futs):
                     label, n_st, n_tasks, n_bytes, dt = fut.result()
                     total_stages += n_st
                     total_tasks += n_tasks
-                    total_hwx_bytes += n_bytes
-                    vtag = "skipped" if args.skip_validate else "PASS"
-                    print(
-                        f"  [ok] {label:18s} stages={n_st:2d} tasks={n_tasks:4d} "
-                        f"hwx={n_bytes / (1024 * 1024):6.2f} MiB validate={vtag} ({dt:.2f}s)",
-                        flush=True,
-                    )
+                    total_bytes += n_bytes
+                    if args.server_elf:
+                        print(
+                            f"  [ok] {label:18s} stages={n_st:2d} elf={n_bytes / (1024 * 1024):6.2f} MiB ({dt:.2f}s)",
+                            flush=True,
+                        )
+                    else:
+                        vtag = "skipped" if args.skip_validate else "PASS"
+                        print(
+                            f"  [ok] {label:18s} stages={n_st:2d} tasks={n_tasks:4d} "
+                            f"hwx={n_bytes / (1024 * 1024):6.2f} MiB validate={vtag} ({dt:.2f}s)",
+                            flush=True,
+                        )
             except Exception:
                 for f in futs:
                     f.cancel()
                 raise
 
         # 4. Write manifest.json
+        top_refs: dict = (
+            {
+                "encoder_stem_elf": "encoder_stem.elf",
+                "encoder_stem_meta": "encoder_stem.meta.json",
+                "encoder_chunks": encoder_refs,
+                "cross_kv_elf": "cross_kv.elf",
+                "cross_kv_meta": "cross_kv.meta.json",
+                "decoder_chunks": decoder_refs,
+                "final_norm_elf": "final_norm.elf",
+                "final_norm_meta": "final_norm.meta.json",
+                "lm_head_chunks": lm_head_refs,
+            }
+            if args.server_elf
+            else {
+                "encoder_stem_chain": "encoder_stem/chain.json",
+                "encoder_chunks": encoder_refs,
+                "cross_kv_chain": "cross_kv/chain.json",
+                "decoder_chunks": decoder_refs,
+                "final_norm_chain": "final_norm/chain.json",
+                "lm_head_chunks": lm_head_refs,
+            }
+        )
         manifest: dict = {
             "version": 1,
+            **({"format": "vaneserver"} if args.server_elf else {}),
             "model_type": "moonshine",
             "model_name": str(args.model),
             "target": args.target,
@@ -1208,22 +1254,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "mask_value": mask_value_f16,
             "embed_path": "embed.bin",
             "tokenizer_path": "tokenizer.json",
-            "encoder_stem_chain": "encoder_stem/chain.json",
-            "encoder_chunks": encoder_refs,
-            "cross_kv_chain": "cross_kv/chain.json",
-            "decoder_chunks": decoder_refs,
-            "final_norm_chain": "final_norm/chain.json",
-            "lm_head_chunks": lm_head_refs,
+            **top_refs,
         }
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         elapsed_all = time.monotonic() - t_all
-        print(
-            f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
-            f"{len(jobs)} chains, {total_stages} stages, {total_tasks} tasks, "
-            f"{total_hwx_bytes / (1024 * 1024):.2f} MiB HWX total",
-            flush=True,
-        )
+        if args.server_elf:
+            print(
+                f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
+                f"{len(jobs)} VaneServer ELFs, {total_stages} stages, "
+                f"{total_bytes / (1024 * 1024):.2f} MiB ELF total",
+                flush=True,
+            )
+        else:
+            print(
+                f"[done] exported {out_dir} in {elapsed_all:.1f}s: "
+                f"{len(jobs)} chains, {total_stages} stages, {total_tasks} tasks, "
+                f"{total_bytes / (1024 * 1024):.2f} MiB HWX total",
+                flush=True,
+            )
         return 0
     finally:
         if tmp_cache is not None:
