@@ -177,6 +177,49 @@ vane validate --hwx <path> [--check-tasks]
 vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>
 ```
 
+### Reuse a verified projection schedule in Lean
+
+Compile a representative layer once with `Vane.Frontend.Lower.compileOnnxBytes`.
+For another layer with the same graph and target, pass the new in-memory weights
+to `Template.bind`. This reuses the channel splits, tiling, buffer placements,
+task stream and synchronization from the seed. Each call packs the replacement
+kernels and seals a new `VerifiedUnifiedChain` against the updated unsplit graph.
+
+```lean
+import Vane.WeightTemplate
+
+open Vane.WeightTemplate Vane.UnifiedChain
+
+def prepareLayer (seed : VerifiedUnifiedChain) : Except String Template :=
+  prepare seed
+
+def bindLayer (t : Template)
+    (load : Slot → Except String (ByteArray × Array UInt16)) :
+    Except String VerifiedUnifiedChain := do
+  let bindings ← t.slots.mapM fun slot => do
+    let (codes, scales) ← load slot
+    pure ({ node := slot.node, codes, storedScales := scales } : Binding)
+  t.bind bindings
+```
+
+- Use a single-stage, unstripped DAG. Every convolution must be a bias-free
+  dense 1×1 projection with signed INT8 or INT4 weights, per-channel scales and
+  no explicit zero points. Slices with a single output channel use a register
+  scale and are unsupported. Fixed activations, including fused LUTs, stay intact.
+- Each slot describes one projection **before** splitting. Supply exactly
+  `slot.cout * slot.cin` bytes in output-major order, one byte per code. For
+  INT4 use low nibbles or sign-extended bytes. Supply `slot.cout` positive finite
+  FP16 words encoding `scale * 2^slot.scalePexp`. Use the slot's node index to
+  distinguish same-shaped projections.
+- Keep the template in memory across layers. The seed and earlier results remain
+  unchanged on success or failure. Use the returned chain's sealed `stageHwx`
+  or `Vane.Cli.writeVerifiedUnifiedChain` as usual. A different graph, target or
+  register configuration needs a new seed.
+- `Vane.Proofs.bind_sound` relates the sealed result to `Template.instantiate`
+  and establishes the safety and graph hypotheses for the unified concurrent
+  semantics theorem. The binding contract starts at ANE IR. The caller supplies
+  the mapping from model tensors to slots.
+
 ### `vane-runner` (Minimal Go Linux `accel/ane` ABI v3 Device Runner)
 
 ```bash

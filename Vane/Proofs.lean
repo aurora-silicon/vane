@@ -37,3 +37,4 @@ public import Vane.Proofs.VerifyChain
 public import Vane.Proofs.VerifyTileView
 public import Vane.Proofs.UnifiedChain
 public import Vane.Proofs.E2E
+public import Vane.Proofs.WeightTemplate
