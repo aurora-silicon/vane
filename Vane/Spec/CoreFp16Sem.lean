@@ -1321,7 +1321,7 @@ def quantWeightsToTensorVal (cout cin kh kw : Nat) (qWeights : QuantConvWeights)
     | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift? =>
       let inner := cin * (kh * kw)
       let oc := if inner == 0 then 0 else idx.val / inner
-      let c := codes.getD idx.val 0
+      let c := Vane.Spec.Machine.intCodeAt codes idx.val
       let zp? := zeroPoints?.map fun zps => zps.getD oc 0
       let sc := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00
       .quantInt wKind c zp? sc scalePexp forcedBiasShift?
@@ -1430,7 +1430,7 @@ def evalCoreConvQuantOutTensor? (kh kw pt pl : Nat) (act : ConvActDesc)
                   match w.data ⟨baseIdx, hi⟩ with | .deqInt _ _ (some z) _ _ _ => z | _ => 0
                 else 0)
             else none
-          let qW : QuantConvWeights := .int wKind codes scales scalePexp zps? forcedBiasShift?
+          let qW : QuantConvWeights := .int wKind (ByteArray.mk codes) scales scalePexp zps? forcedBiasShift?
           evalNeConvQuantTensor inD outD kh kw pt pl qW bWords? act tx
       | _ => none
     else none

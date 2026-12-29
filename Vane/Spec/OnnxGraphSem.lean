@@ -584,10 +584,10 @@ def decodeOnnxInt8Int32Data : List Int → ByteArray → Except String ByteArray
 /-- Unpack `nElems` LSB-first 4-bit nibbles from packed `raw` bytes (2 nibbles/byte) into
     `nElems` low-nibble bytes (`0..15`). -/
 def unpackOnnx4BitRaw (raw : ByteArray) (nElems : Nat) : ByteArray :=
-  ⟨Array.ofFn (n := nElems) fun i =>
-    let b := raw.get! (i.val / 2)
-    let shift := 4 * (i.val % 2)
-    ((b.toNat >>> shift) &&& 0x0f).toUInt8⟩
+  Vane.Quant.gatherBytes nElems fun i =>
+    let b := raw.get! (i / 2)
+    let shift := 4 * (i % 2)
+    ((b.toNat >>> shift) &&& 0x0f).toUInt8
 
 /-- Parse and validate one self-contained static quantized ONNX initializer `TensorProto`
     (`UINT8 = 2`, `INT8 = 3`, `UINT4 = 21`, `INT4 = 22`). -/

@@ -236,7 +236,7 @@ theorem foldQuantBiasesExact_of_scales_eq {s1 s2 biasWords : Array UInt16} {scal
     · rw [Bool.eq_false_iff.mpr hScOk, Bool.not_false, ite_bt, ite_bt]
 
 theorem evalNeConvQuantInt_scales_congr {kh kw pt pl scalePexp : Nat} {wKind : UInt32} {act : ConvActDesc} {inD outD : TensorDims}
-    {tx : Tensor UInt16 inD} {codes : Array UInt8} {s1 storedScales : Array UInt16} {zeroPoints? : Option (Array UInt8)}
+    {tx : Tensor UInt16 inD} {codes : ByteArray} {s1 storedScales : Array UInt16} {zeroPoints? : Option (Array UInt8)}
     {forcedBiasShift? : Option Nat} {bWords? : Option (Array UInt16)}
     (hOutCPos : 0 < outD.c) (hScSz : storedScales.size = 1 ∨ storedScales.size = outD.c)
     (hBiasOk : neConvQuantBiasOk (.int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift?) outD.c bWords? = true)
@@ -249,13 +249,13 @@ theorem evalNeConvQuantInt_scales_congr {kh kw pt pl scalePexp : Nat} {wKind : U
       some (fun (ch : Fin outD.c) (r : Fin outD.h) (col : Fin outD.w) => act.eval
         (evalNeConvQuantIntPixel inD.h inD.w inD.c kh kw pt pl wKind zeroPoints?.isSome bFlag scalePexp bShift false
           (fun ci y x => if hc : ci < inD.c ∧ y < inD.h ∧ x < inD.w then tx ⟨ci, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
-          (fun oc ci tp => codes.getD ((oc * inD.c + ci) * (kh * kw) + tp) 0)
+          (fun oc ci tp => Vane.Spec.Machine.intCodeAt codes ((oc * inD.c + ci) * (kh * kw) + tp))
           (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD oc 0)
           (fun oc => if s1.size == 1 then s1.getD 0 0x3c00 else s1.getD oc 0x3c00) bFn ch.val r.val col.val)) =
       some (fun (ch : Fin outD.c) (r : Fin outD.h) (col : Fin outD.w) => act.eval
         (evalNeConvQuantIntPixel inD.h inD.w inD.c kh kw pt pl wKind zeroPoints?.isSome bFlag scalePexp bShift false
           (fun ci y x => if hc : ci < inD.c ∧ y < inD.h ∧ x < inD.w then tx ⟨ci, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000)
-          (fun oc ci tp => codes.getD ((oc * inD.c + ci) * (kh * kw) + tp) 0)
+          (fun oc ci tp => Vane.Spec.Machine.intCodeAt codes ((oc * inD.c + ci) * (kh * kw) + tp))
           (fun oc => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD oc 0)
           (fun oc => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00) bFn ch.val r.val col.val)) := fun _ _ _ => by
     apply congrArg some; funext ch r col
@@ -272,7 +272,7 @@ theorem evalNeConvQuantInt_scales_congr {kh kw pt pl scalePexp : Nat} {wKind : U
     | ok bf => exact hPxEq true bf.1 (fun oc => bf.2.getD oc 0x0000)
 
 theorem evalCoreConvQuantOutTensor_int_eq {kh kw pt pl scalePexp : Nat} {wKind : UInt32} {act : ConvActDesc}
-    {inD outD : TensorDims} {tx : Tensor UInt16 inD} {w : TensorVal CoreQuantScalar} {codes : Array UInt8}
+    {inD outD : TensorDims} {tx : Tensor UInt16 inD} {w : TensorVal CoreQuantScalar} {codes : ByteArray}
     {storedScales : Array UInt16} {zeroPoints? : Option (Array UInt8)} {forcedBiasShift? : Option Nat} {bWords? : Option (Array UInt16)}
     (hPos : 0 < outD.c ∧ 0 < inD.c ∧ 0 < kh ∧ 0 < kw)
     (hQW : (QuantConvWeights.int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift?).Valid outD.c inD.c (kh * kw))
@@ -337,10 +337,12 @@ theorem evalCoreConvQuantOutTensor_int_eq {kh kw pt pl scalePexp : Nat} {wKind :
   refine (congrArg (fun qw => evalNeConvQuantTensor inD outD kh kw pt pl qw bWords? act tx) ?_).trans
     (evalNeConvQuantInt_scales_congr hPos.1 hScSz hBiasOk Array.size_ofFn hScRecEq)
   congr 1
-  · apply Array.ext
-    · rw [Array.size_ofFn, hCodesSz]
+  · apply ByteArray.ext
+    apply Array.ext
+    · change _ = codes.size
+      rw [Array.size_ofFn, hCodesSz]
     · intro i hi1 hi2; rw [Array.size_ofFn] at hi1; have hiW : i < shapeProd w.shape := hNW.symm ▸ hi1
-      simp only [Array.getElem_ofFn, hiW, ↓reduceDIte, hWData ⟨i, hiW⟩, Array.getD, hi2]; rfl
+      simp only [Array.getElem_ofFn, hiW, ↓reduceDIte, hWData ⟨i, hiW⟩, Vane.Spec.Machine.intCodeAt, show i < codes.size from hi2, ↓reduceDIte]; rfl
   · cases hzp : zeroPoints? with
     | none => rfl
     | some zps =>

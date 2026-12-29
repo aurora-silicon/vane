@@ -60,6 +60,17 @@ private theorem array_extract_3d_getD {α : Type} (arr : Array α) (d : α)
     simp only [Nat.add_mul, Nat.add_assoc]
   rw [hAdd, array_extract_add_getD arr d (hAdd ▸ hHi) (mul_add_lt_mul (mul_add_lt_mul hCh hCi) hTp), hOffEq]
 
+private theorem intCodeAt_extract (codes : ByteArray)
+    {outC inC taps cOff dc ch ci tp : Nat}
+    (hSz : codes.size = outC * inC * taps) (hBound : cOff + dc ≤ outC)
+    (hCh : ch < dc) (hCi : ci < inC) (hTp : tp < taps) :
+    intCodeAt (codes.extract (cOff * inC * taps) ((cOff + dc) * inC * taps)) ((ch * inC + ci) * taps + tp) =
+    intCodeAt codes (((cOff + ch) * inC + ci) * taps + tp) := by
+  have h : ∀ (bs : ByteArray) i, intCodeAt bs i = bs.data.getD i 0 := by
+    intro bs i; cases bs; rfl
+  rw [h, h, ByteArray.data_extract]
+  exact array_extract_3d_getD codes.data 0 hSz hBound hCh hCi hTp
+
 private theorem sokSlicesMatch_cons_frame {st st1 : ProgState} {outDims : TensorDims} {fullOutT : Tensor UInt16 outDims}
     {acc : List (MemRegion × TensorDims × Nat)} {dst : MemRegion} {dc cOff taskId : Nat} {stages : List L2Range} {sliceLoc allLoc : LiveLocMap}
     (hDcPos : 0 < dc) (hDcBound : cOff + dc ≤ outDims.c) (hDstV : RegionValid dst { outDims with c := dc })
@@ -395,7 +406,7 @@ private theorem evalNeConvQuantTensor_slice {inDims : TensorDims} {kh kw pt pl c
     | none =>
       rw [hbi] at hEvalQ; unfold evalNeConvQuantTensor at hEvalQ ⊢; simp only [sliceQuantConvWeights, Option.map_none, Option.some.injEq] at hEvalQ ⊢
       funext ch row col; rw [← hEvalQ, hHasZP]; dsimp only; apply congrArg act.eval
-      exact evalNeConvQuantIntPixel_shift_oc (cOff := cOff) (fun hc => by cases hc) (hScAt ch) (fun ci hci ky hky kx hkx => array_extract_3d_getD codes 0 hCSz hDcBound ch.isLt hci (mul_add_lt_mul hky hkx)) (hZpAt ch)
+      exact evalNeConvQuantIntPixel_shift_oc (cOff := cOff) (fun hc => by cases hc) (hScAt ch) (fun ci hci ky hky kx hkx => intCodeAt_extract codes hCSz hDcBound ch.isLt hci (mul_add_lt_mul hky hkx)) (hZpAt ch)
     | some b =>
       rw [hbi] at hEvalQ hForced; rcases hForced with ⟨bShift, folded, hFold, hFbsEq⟩
       have hbLen : b.size = outDims.c := hBSz b hbi
@@ -404,7 +415,7 @@ private theorem evalNeConvQuantTensor_slice {inDims : TensorDims} {kh kw pt pl c
       unfold evalNeConvQuantTensor at hEvalQ ⊢; simp only [sliceQuantConvWeights, Option.map_some, hFold, hFbsEq] at hEvalQ ⊢
       rw [hFoldSl]; simp only [Option.some.injEq] at hEvalQ ⊢; funext ch row col; rw [← hEvalQ, hHasZP]; dsimp only; apply congrArg act.eval
       exact evalNeConvQuantIntPixel_shift_oc (cOff := cOff) (fun _ => array_extract_add_getD folded 0x0000 (hFoldedSz.symm ▸ hDcBound) ch.isLt) (hScAt ch)
-        (fun ci hci ky hky kx hkx => array_extract_3d_getD codes 0 hCSz hDcBound ch.isLt hci (mul_add_lt_mul hky hkx)) (hZpAt ch)
+        (fun ci hci ky hky kx hkx => intCodeAt_extract codes hCSz hDcBound ch.isLt hci (mul_add_lt_mul hky hkx)) (hZpAt ch)
 
 theorem collectSokQuantConvSlices_sound {inDims : TensorDims} {kh kw pt pl : Nat}
     {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {forcedBShift? : Option Nat} {act : ConvActDesc}

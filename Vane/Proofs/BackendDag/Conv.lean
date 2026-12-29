@@ -374,7 +374,7 @@ private theorem stepNeConv_eq
             (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))) >>=
           fun st' => pure { st' with l2 := poisonRanges st'.l2 stages }
       | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
-        let codeAt (oc ci tp : Nat) : UInt8 := codes.getD ((oc * cinW + ci) * taps + tp) 0
+        let codeAt (oc ci tp : Nat) : UInt8 := Vane.Spec.Machine.intCodeAt codes ((oc * cinW + ci) * taps + tp)
         let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
         let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
         (st.writeBuf dst.target dst.port cout outH outW fun oc oy ox =>
@@ -863,7 +863,7 @@ theorem validateDagNeConvQuant_sound
       | int dkKind dkHasZP dkBiasInKernel dkCodes dkScales dkPexp dkZps dkBiasShift =>
         simp only [hQW, hKQ] at hQuantOk
         refine ebind3 hQuantOk fun _ _ _ hMeta hScEq hZpEq hQ3 => ?_; clear hQuantOk
-        have hMeta := guardOk_ok_dag hMeta; simp only [Bool.and_eq_true, beq_iff_eq] at hMeta
+        have hMeta := guardOk_ok_dag hMeta; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hMeta
         rcases hMeta with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩
         have hScEq := beq_iff_eq.mp (guardOk_ok_dag hScEq); have hZpEq := beq_iff_eq.mp (guardOk_ok_dag hZpEq)
         have hPostInt : ∀ u, neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16 u = act.eval u := by
@@ -880,7 +880,7 @@ theorem validateDagNeConvQuant_sound
             dkBiasShift = expBShift ∧ (∀ oc, bias?.isSome = true → kern.bias.getD oc 0x0000 = bAt oc) ∧
             outT = fun ch r col => act.eval (evalNeConvQuantIntPixel inDims.h inDims.w inDims.c kh kw pt pl
               dkKind zeroPoints?.isSome bias?.isSome dkPexp expBShift false readIn
-              (fun o ci tp => dkCodes.getD ((o * inDims.c + ci) * (kh * kw) + tp) 0)
+              (fun o ci tp => Vane.Spec.Machine.intCodeAt dkCodes ((o * inDims.c + ci) * (kh * kw) + tp))
               (fun o => match (generalizing := false) zeroPoints? with | none => 0 | some zps => zps.getD o 0)
               (fun o => if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD o 0x3c00)
               bAt ch.val r.val col.val) := by

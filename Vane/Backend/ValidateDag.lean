@@ -498,7 +498,7 @@ def checkNeConvQuantKernel (cout cin taps : Nat) (qWeights : QuantConvWeights)
   | .int wKind codes storedScales scalePexp zeroPoints? forcedBiasShift?,
     some (.int dkKind dkHasZP dkBiasInKernel dkCodes dkScales dkPexp dkZps dkBiasShift) => do
     guardOk (dkKind == wKind && dkHasZP == zeroPoints?.isSome &&
-             dkBiasInKernel == bias?.isSome && dkCodes == codes && dkPexp == scalePexp)
+             dkBiasInKernel == bias?.isSome && decide (dkCodes = codes) && dkPexp == scalePexp)
       s!"DAG validator (task {taskId}): decoded NE quant integer metadata/codes mismatch"
     let expScales : Array UInt16 :=
       if storedScales.size == 1 then Array.replicate cout (storedScales.getD 0 0x3c00)

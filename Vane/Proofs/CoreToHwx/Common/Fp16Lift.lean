@@ -374,7 +374,7 @@ theorem evalGraphOutputs_coreFp16Sem_implies_evalCoreFp16Outputs
                 let oc := if stride == 0 then 0 else i.val / stride
                 let sc := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00
                 let zp? := zeroPoints?.map fun zps => zps.getD oc 0
-                .deqInt wKind (codes.getD i.val 0) zp? sc scalePexp forcedBiasShift?
+                .deqInt wKind (Vane.Spec.Machine.intCodeAt codes i.val) zp? sc scalePexp forcedBiasShift?
       else
         qEnv v = some (quantWeightsToTensorVal cout cin kh kw qWeights)
 

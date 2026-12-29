@@ -203,6 +203,32 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
     pure ()
   )),
 
+  (fun () => checkOk "quant code rows: signed nibbles, canonical bytes and changed final lane" (do
+    for tgt in #[Target.h16, Target.h17] do
+      for fmt in #[QuantFormat.int8, .int4] do
+        let q := mkIntQuantSpec fmt 71 48 1 1 (Array.replicate 71 0x3400)
+        let make := fun w => lowerCoreToAne (mkQuantConvGraph tgt (mkTy 48 1 7)
+          (mkTy 71 1 7) 1 1 #[0, 0, 0, 0] w none) {}
+        let prog ← make q
+        let (_, cm) ← compileAneProgram prog
+        let check := fun w => do
+          let source ← make w
+          Vane.Backend.ValidateDag.validateMultiDagHwx source cm.hwx cm.info true
+        let canonical := if fmt == .int4 then ByteArray.mk (q.codes.data.map (· &&& 15)) else q.codes
+        check { q with codes := canonical }
+        let some sec := cm.info.kernelSection | throw "missing kernel section"
+        let badInfo := { cm.info with kernelSection := some { sec with size := 1 } }
+        expectErrorContains "short kernel section" "exceeds __KERN_0 size"
+          (Vane.Backend.ValidateDag.validateMultiDagHwx prog cm.hwx badInfo true)
+        let short := cm.hwx.extract 0 (sec.offset.toNat + sec.size.toNat - 1)
+        expectErrorContains "truncated kernel buffer" "__KERN_0 exceeds HWX size"
+          (Vane.Backend.ValidateDag.validateMultiDagHwx prog short cm.info true)
+        let last := canonical.size - 1
+        let changed := canonical.set! last (canonical[last]! ^^^ 1)
+        expectErrorContains "changed final weight" "metadata/codes mismatch" (check { q with codes := changed })
+    pure ()
+  )),
+
   -- 1. All 9 formats (int8, uint8, int4, uint4, pal1, pal2, pal4, pal6, pal8) on H16 & H17
   (fun () => checkOk "v2-strict quant positive: all 9 formats (int8/uint8/int4/uint4/pal1/pal2/pal4/pal6/pal8), 1x1, 2D linear, 3x3 same/valid, bias/relu on H16 & H17" (do
     let mut checks : Array (Unit → Except String Unit) := #[]

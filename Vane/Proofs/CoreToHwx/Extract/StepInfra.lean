@@ -462,7 +462,7 @@ theorem unary_synth_to_out_ok {synthBase nextSynthId inV : ValueId} {j n : Nat}
     let stride := cin * kh * kw
     let oc := if stride == 0 then 0 else i / stride
     let sc := if storedScales.size == 1 then storedScales.getD 0 0x3c00 else storedScales.getD oc 0x3c00
-    .deqInt wKind (codes.getD i 0) (zeroPoints?.map fun zps => zps.getD oc 0) sc scalePexp forcedBiasShift?
+    .deqInt wKind (Vane.Spec.Machine.intCodeAt codes i) (zeroPoints?.map fun zps => zps.getD oc 0) sc scalePexp forcedBiasShift?
 
 theorem finishQuantEnvOnly {ctx : StepCtx} {isDeq : Bool} {qShape : List Nat} {qWeights : QuantConvWeights} {qVal : TensorVal CoreQuantScalar}
     (hcEnv : ctx.cEnv = unliftFp16Env qEnv) (hPre : StepPre ctx) (hqtyped : CoreQuantEnvTyped ctx.mat.qEnv qEnv)

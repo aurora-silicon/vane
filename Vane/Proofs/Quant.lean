@@ -220,12 +220,23 @@ private theorem byte_eq_of_testBit {a b : UInt8}
   · rw [testBit_eq_false_of_lt_two_pow (w := 8) a.toNat_lt (by omega),
         testBit_eq_false_of_lt_two_pow (w := 8) b.toNat_lt (by omega)]
 
+/-- The specialized builder produces exactly the indexed sequence. -/
+theorem gatherBytes_eq (count : Nat) (byte : Nat → UInt8) :
+    gatherBytes count byte = ByteArray.mk (Array.ofFn (n := count) fun i => byte i.val) := by
+  unfold gatherBytes
+  change count.fold (fun i _ (out : ByteArray) => out.push (byte i)) ByteArray.empty = _
+  induction count with
+  | zero => simp; rfl
+  | succ n ih =>
+    rw [Nat.fold_succ, ih, Array.ofFn_succ]
+    rfl
+
 /-- Gathering directly into bytes preserves the generic LSB-first layout,
     including masked signed codes and a zero high nibble for odd counts. -/
 theorem packQuantCodes_eq (w count : Nat) (code : Nat → UInt8) :
     packQuantCodes w count code =
       packBitsLSB w (Array.ofFn (n := count) fun i => code i.val) := by
-  unfold packQuantCodes
+  simp only [packQuantCodes, gatherBytes_eq]
   split
   · subst w
     apply ByteArray.ext
@@ -420,6 +431,51 @@ theorem encodeQuantTable_size (format : QuantFormat) (palette : Array UInt16) :
   | int4 | uint4 => unfold encodeQuantTable; rw [padToAlign_size]; rfl
   | pal bits => unfold encodeQuantTable; rw [padToAlign_size]; simp only [ByteArray.size, Array.size_ofFn]; rfl
 
+/-- Native indexing agrees with the general gather, including partial or
+    padded blocks and out-of-range indices. -/
+theorem packBlockCodes_eq (width : Nat) (codes : ByteArray) (cout row o0 n : Nat) :
+    packBlockCodes width codes cout row o0 n =
+      packQuantCodes width (row * n) fun i =>
+        if o0 + i % n < cout then
+          if h : (o0 + i % n) * row + i / n < codes.size then codes[(o0 + i % n) * row + i / n] else 0
+        else 0 := by
+  unfold packBlockCodes
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨rfl, hout⟩, hsz⟩, hfit⟩
+    rw [packQuantCodes_eq, packQuantCodes_eq]
+    apply congrArg (packBitsLSB width)
+    apply Array.ext
+    · simp
+    intro i hi _
+    rw [Array.size_ofFn] at hi
+    simp only [Array.getElem_ofFn]
+    have hiFit : i < USize.size := by
+      have := Nat.mul_le_mul_right row (show 16 ≤ o0 + 16 by omega)
+      rw [Nat.mul_comm 16] at this
+      omega
+    have ho : o0 + i % 16 < o0 + 16 := by omega
+    have hs : (o0 + i % 16) * row + i / 16 < codes.size := by
+      have hc : i / 16 < row := (Nat.div_lt_iff_lt_mul (by decide)).mpr hi
+      have hle := Nat.mul_le_mul_right row ho
+      rw [Nat.succ_mul] at hle
+      omega
+    have divEq : i.toUSize / 16 = USize.ofNat (i / 16) := by
+      apply USize.toNat_inj.mp
+      rw [USize.toNat_div, Nat.toUSize_eq, USize.toNat_ofNat_of_lt' hiFit,
+        USize.toNat_ofNat_of_lt' (show i / 16 < USize.size by omega)]
+      simp
+    have modEq : i.toUSize % 16 = USize.ofNat (i % 16) := by
+      apply USize.toNat_inj.mp
+      rw [USize.toNat_mod, Nat.toUSize_eq, USize.toNat_ofNat_of_lt' hiFit,
+        USize.toNat_ofNat_of_lt' (show i % 16 < USize.size by omega)]
+      simp
+    simp only [divEq, modEq, Nat.toUSize_eq, ← USize.ofNat_add, ← USize.ofNat_mul,
+      USize.toNat_ofNat_of_lt' (Nat.lt_of_lt_of_le hs hfit), hs, Nat.lt_of_lt_of_le ho hout,
+      ↓reduceDIte, ↓reduceIte]
+  · rfl
+
 /-- `encodeQuantBlock` produces the exact byte length predicted by `quantBlockBytes`. -/
 theorem encodeQuantBlock_size
     (wWidth : Nat) (codes : ByteArray) (cout cin taps : Nat)
@@ -429,7 +485,7 @@ theorem encodeQuantBlock_size
       perLaneScale biasInKernel hasZeroPoint o0 n).size =
     quantBlockBytes wWidth cin taps perLaneScale biasInKernel hasZeroPoint n := by
   unfold encodeQuantBlock quantBlockBytes
-  simp only [ByteArray.size_append, packQuantCodes_eq, packBitsLSB_size, Array.size_ofFn]
+  simp only [ByteArray.size_append, packBlockCodes_eq, packQuantCodes_eq, packBitsLSB_size, Array.size_ofFn]
   have hempty : ByteArray.empty.data.size = 0 := rfl
   cases perLaneScale <;> cases biasInKernel <;> cases hasZeroPoint <;>
     simp only [Bool.false_eq_true, ↓reduceIte, ByteArray.size, hempty, Array.size_ofFn,
@@ -495,6 +551,18 @@ theorem packQuantChunk_lut_size_eq_expected
 
 open Vane.Spec.Machine
 
+/-- Each row preserves its prefix and the machine's lane-fastest code order. -/
+theorem appendQuantRow_data (acc bytes : ByteArray) (width pos lane lanes count : Nat) :
+    (appendQuantRow acc bytes width pos lane lanes count).data =
+      acc.data ++ Array.ofFn (n := count) fun j =>
+        unpackCodeLSBAt width bytes pos (j.val * lanes + lane) := by
+  unfold appendQuantRow
+  induction count with
+  | zero => simp
+  | succ n ih =>
+    rw [Nat.fold_succ, ByteArray.data_push, ih, Array.ofFn_succ, Array.append_push]
+    rfl
+
 private theorem unpackCodeLSBAt_go_extract (w : Nat) (bytes : ByteArray) (base i k acc : Nat) :
     unpackCodeLSBAt.go w bytes base i k acc =
       unpackCodeLSB.go w (bytes.extract base bytes.size) i k acc := by
@@ -556,5 +624,27 @@ theorem unpackCodeLSBAt_eq_go (w : Nat) (bytes : ByteArray) (base i : Nat) :
     · exact (testBit_eq_false_of_lt_two_pow (w := 8) (UInt8.toNat_lt _) (by omega)).trans
         (testBit_eq_false_of_lt_two_pow (w := 8) (UInt8.toNat_lt _) (by omega)).symm
   · simp only [unpackCodeLSBAt, show w ≠ 8 by omega, show w ≠ 4 by omega, ↓reduceIte]
+
+/-- For a code contained in the validated kernel section, direct HWX
+    addressing reads exactly the same bits as a private copy of the section. -/
+theorem unpackCodeLSBAt_section (bytes : ByteArray) (start len pos i w : Nat)
+    (hsec : start + len ≤ bytes.size) (hcode : pos + (i * w + w + 7) / 8 ≤ len) :
+    unpackCodeLSBAt w bytes (start + pos) i =
+      unpackCodeLSBAt w (bytes.extract start (start + len)) pos i := by
+  rw [unpackCodeLSBAt_eq_go, unpackCodeLSBAt_eq_go]
+  have aux : ∀ k ≤ w, ∀ acc, unpackCodeLSBAt.go w bytes (start + pos) i k acc =
+      unpackCodeLSBAt.go w (bytes.extract start (start + len)) pos i k acc := by
+    intro k
+    induction k with
+    | zero => intros; rfl
+    | succ k ih =>
+      intro hk acc
+      have hlo : pos + (i * w + k) / 8 < (bytes.extract start (start + len)).size := by
+        rw [ByteArray.size_extract, Nat.min_eq_left hsec]; omega
+      have hhi : start + pos + (i * w + k) / 8 < bytes.size := by omega
+      rw [unpackCodeLSBAt.go, unpackCodeLSBAt.go, ih (by omega), dite_eq_left hlo, dite_eq_left hhi,
+        ByteArray.getElem_extract]
+      simp only [Nat.add_assoc start pos]
+  rw [aux w (Nat.le_refl w)]
 
 end Vane.Proofs
