@@ -56,6 +56,7 @@ public import Vane.VerifyTile
 public import Vane.VerifyChain
 public import Vane.VerifyTileView
 public import Vane.UnifiedChain
+public import Vane.WeightTemplate
 public import Vane.Graph
 public import Vane.Frontend.Onnx
 public import Vane.Frontend.Lower

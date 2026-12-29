@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Test.Verified.Common
 import Vane.Backend.LayoutSelect
+import Vane.WeightTemplate
 
 open Vane.Binary
 open Vane.Float16
@@ -124,6 +125,72 @@ private def mkQuantConvGraph (tgt : Target) (inTy outTy : TensorType)
     inputs := #[(0, "x", inTy)]
     nodes := nodes
     outputs := #[outId] }
+
+private def compileTemplateGraph (g : SSAGraph CoreOp) :
+    Except String Vane.UnifiedChain.VerifiedUnifiedChain := do
+  let prog ← lowerCoreToAne g {}
+  let (final, cm) ← compileAneProgram prog
+  Vane.UnifiedChain.sealUnifiedSingle prog cm final
+
+private def checkTemplate (target : Target) (fmt : QuantFormat) (cin cout : Nat) :
+    Except String Unit := do
+  let make := fun seed =>
+    let scales := Array.ofFn (n := cout) fun i =>
+      if (i.val + seed) % 2 == 0 then (0x3400 : UInt16) else 0x3800
+    mkIntQuantSpec fmt cout cin 1 1 scales 2 none seed
+  let compile := fun q => compileTemplateGraph (mkQuantConvGraph target
+    (mkTy cin 1 2) (mkTy cout 1 2) 1 1 #[0, 0, 0, 0] q none .relu)
+  let seed ← compile (make 1)
+  let t ← Vane.WeightTemplate.prepare seed
+  let #[slot] := t.slots | throw "wrong logical projection count"
+  if slot.cin != cin || slot.cout != cout || slot.format != fmt || slot.scalePexp != 2 then
+    throw "wrong projection metadata"
+  let q := make 2
+  let w : Vane.WeightTemplate.Binding := ⟨slot.node, q.codes, q.storedScales⟩
+  let rebound ← t.bind #[w]
+  let fresh ← compile q
+  if rebound.stageHwx.map (·.hwx) != fresh.stageHwx.map (·.hwx) ||
+      rebound.stageHwx.map (·.hwx) == seed.stageHwx.map (·.hwx) then
+    throw "rebound HWX did not match an independent compile with different weights"
+  expectErrorContains "missing" "number of projections" (t.bind #[])
+  expectErrorContains "wrong node" "expected projection" (t.bind #[{ w with node := slot.node + 1 }])
+  expectErrorContains "short codes" "code or scale count" (t.bind #[{ w with codes := .empty }])
+  expectErrorContains "short scales" "code or scale count" (t.bind #[{ w with storedScales := #[] }])
+  expectErrorContains "bad scale" "finite" (t.bind #[{ w with storedScales := w.storedScales.set! 0 0 }])
+  if fmt == .int4 then
+    expectErrorContains "bad nibble" "int4 code" (t.bind #[{ w with codes := w.codes.set! 0 0x10 }])
+  -- Reusing the same template after successful and failed binds must leave no stale bytes.
+  let orig := make 1
+  let back ← t.bind #[⟨slot.node, orig.codes, orig.storedScales⟩]
+  if back.stageHwx.map (·.hwx) != seed.stageHwx.map (·.hwx) then throw "template changed across binds"
+
+private def checkTemplatePair (target : Target) : Except String Unit := do
+  let ty := mkTy 4 1 8
+  let compile := fun (a b : QuantWeightSpec) =>
+    let g := mkQuantConvGraph target ty ty 1 1 #[0, 0, 0, 0] a none
+    let shape := #[4, 4, 1, 1]
+    compileTemplateGraph { g with outputs := #[6], nodes := g.nodes ++ #[
+      { name := "upq", op := .const (.quant b), inputs := #[],
+        outputs := #[(4, { shape, dtype := DType.ofQuantFormat .int8 })] },
+      { name := "updw", op := .dequantize .int8, inputs := #[4],
+        outputs := #[(5, { shape, dtype := .fp16 })] },
+      { name := "up", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 false .none,
+        inputs := #[3, 5], outputs := #[(6, ty)] }
+    ] }
+  let make := fun seed => mkIntQuantSpec .int8 4 4 1 1 #[0x3400, 0x3800, 0x3400, 0x3800] 0 none seed
+  let a := make 1
+  let b := make 2
+  let t ← Vane.WeightTemplate.prepare (← compile a b)
+  let #[x,y] := t.slots | throw "expected two slots"
+  let wx : Vane.WeightTemplate.Binding := ⟨x.node, b.codes, b.storedScales⟩
+  let wy : Vane.WeightTemplate.Binding := ⟨y.node, a.codes, a.storedScales⟩
+  let back ← t.bind #[wx, wy]
+  let fresh ← compile b a
+  if back.stageHwx.map (·.hwx) != fresh.stageHwx.map (·.hwx) then throw "incorrect projection order"
+  expectErrorContains "reversed slots" "expected projection" (t.bind #[wy, wx])
+  let scalar := mkIntQuantSpec .int8 4 4 1 1 #[0x3800]
+  let unsupported ← compile a scalar
+  expectErrorContains "scalar register scale" "per-channel" (Vane.WeightTemplate.prepare unsupported)
 
 public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := #[
   -- 1. All 9 formats (int8, uint8, int4, uint4, pal1, pal2, pal4, pal6, pal8) on H16 & H17
@@ -365,6 +432,13 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
         else
           throw s!"{tgt.name}/fp16-bridge-consistency: shape mismatch {ySem.shape} != {yExt.shape}"
     runChecks parallel checks
+  )),
+
+  (fun () => checkOk "weight templates: byte-exact rebind, SOK and invalid bindings" (do
+    for target in #[Target.h16, Target.h17] do
+      checkTemplatePair target
+      checkTemplate target .int4 7 11
+      checkTemplate target .int8 128 640
   )),
 
   -- 4. Multi-layer quantized graph, H-strip, W-strip, and SOK channel-split (1x1 & 3x3 same/valid, biased & unbiased)
