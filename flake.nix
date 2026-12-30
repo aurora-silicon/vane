@@ -377,13 +377,75 @@
           # Kernel-level audit of the compiled .olean closure (axioms, pinned
           # closure hashes, boundary/TCB/ONNX-seal/CLI-emit guards, repo pins,
           # and dead-code check), built-in self-tests, and full kernel replay
-          # with leanchecker across Vane, Vane.Proofs, and Main.
+          # with leanchecker across Vane, Vane.Proofs, Main, and Arm64.
+          # Replay is split across prefix-deduplicated leanchecker processes
+          # (umbrella prefixes sequentially, single-module leaves at -P 2) so
+          # each process exits and releases mmap'd .olean regions instead of
+          # accumulating >16 GiB RSS in one long-lived process.
           proof-audit = pkgs.runCommand "vane-proof-audit" { } ''
             export LEAN_SYSROOT=${pkgs.lean4}
             export LEAN_PATH=${vanePkg}/lib/lean:${arm64Pkg}/lib/lean:${prooflibPkg}/lib/lean:${pkgs.lean4}/lib/lean
             ${vanePkg}/bin/vane-audit --selftest
             ${vanePkg}/bin/vane-audit --root ${tcbSrc}
-            ${pkgs.lean4}/bin/leanchecker Vane Vane.Proofs Main Arm64
+            # Fail closed if umbrella roots ever gain declarations or cannot be read.
+            rc=0
+            grep -nEv '^(module[[:space:]]*(--.*)?|public import [A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*[[:space:]]*(--.*)?|[[:space:]]*(--.*)?)$' \
+              ${tcbSrc}/Vane.lean ${tcbSrc}/Vane/Proofs.lean || rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "ERROR: Vane.lean / Vane/Proofs.lean must remain pure public-import umbrellas (grep rc=$rc)" >&2
+              exit 1
+            fi
+            all_mods="$(find ${vanePkg}/lib/lean -name '*.olean' \
+              | sed "s|^${vanePkg}/lib/lean/||; s|\.olean$||; s|/|.|g" \
+              | grep -E '^(Vane(\.|$)|Main$)' \
+              | grep -Ev '^(Vane|Vane\.Proofs)$' \
+              | sort)"
+            if [ -z "$all_mods" ]; then
+              echo "ERROR: no compiled Vane/Main .olean modules found under ${vanePkg}/lib/lean" >&2
+              exit 1
+            fi
+            roots="$(printf '%s\n' "$all_mods" | awk '
+              {
+                keep = 1
+                n = split($0, parts, ".")
+                pref = parts[1]
+                for (i = 1; i < n; i++) {
+                  if (pref in seen) { keep = 0; break }
+                  pref = pref "." parts[i + 1]
+                }
+                if (keep) { seen[$0] = 1; print $0 }
+              }
+            ')"
+            # Partition minimal roots into sequential (-P 1) for prefix
+            # umbrellas and high-RSS ELF layout/loader modules (~6.2 GiB peak)
+            # vs parallel (-P 2) for all remaining single-module leaves.
+            seq_roots="$(printf '%s\n' "$roots" | awk -v all="$all_mods" '
+              BEGIN {
+                n = split(all, a, "\n"); for (i = 1; i <= n; i++) m[a[i]] = 1
+                heavy["Vane.Proofs.Elf.SpatialServerLayout"] = 1
+                heavy["Vane.Proofs.Elf.SpatialServerLoader"] = 1
+                heavy["Vane.Proofs.Elf.ServerLoader"] = 1
+              }
+              {
+                pref = $0 "."
+                has_child = 0
+                for (k in m) {
+                  if (index(k, pref) == 1) { has_child = 1; break }
+                }
+                if (has_child || ($0 in heavy)) print $0
+              }
+            ')"
+            par_leaves="$(printf '%s\n' "$roots" | awk -v seq="$seq_roots" '
+              BEGIN { n = split(seq, a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 }
+              !($0 in s) { print $0 }
+            ')"
+            if [ -n "$seq_roots" ]; then
+              printf '%s\n' "$seq_roots" | xargs -n 1 -P 1 ${pkgs.lean4}/bin/leanchecker
+            fi
+            if [ -n "$par_leaves" ]; then
+              printf '%s\n' "$par_leaves" | xargs -n 1 -P 2 ${pkgs.lean4}/bin/leanchecker
+            fi
+            ${pkgs.lean4}/bin/leanchecker Arm64
             touch $out
           '';
 
