@@ -1,8 +1,8 @@
 module
 
 public import Test.Harness
-import Test.VaneSim
-import Test.OnnxCommon
+import Test.Backend.VaneSim
+import Test.Onnx.Common
 import Vane.Elf.Common
 import Vane.Elf.SpatialServerEmit
 import Vane.Elf.ServerEmit

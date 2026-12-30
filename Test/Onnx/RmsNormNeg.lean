@@ -1,7 +1,7 @@
 module
 
 public import Test.Harness
-import Test.OnnxCommon
+import Test.Onnx.Common
 
 open Vane.Binary
 open Vane.Float16

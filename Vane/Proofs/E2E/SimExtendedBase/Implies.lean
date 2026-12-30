@@ -2,9 +2,9 @@ module
 public import Vane.Spec.OnnxGraphSem
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase
-import Vane.Proofs.E2E.SimExtendedBaseInit
-import Vane.Proofs.E2E.SimExtendedBaseOut
-import Vane.Proofs.E2E.SimExtendedBaseOutNorm
+import Vane.Proofs.E2E.SimExtendedBase.Init
+import Vane.Proofs.E2E.SimExtendedBase.Out
+import Vane.Proofs.E2E.SimExtendedBase.OutNorm
 import Vane.Proofs.E2E.SimHelpers.LookupConcat
 
 public section

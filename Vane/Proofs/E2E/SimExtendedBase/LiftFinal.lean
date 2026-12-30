@@ -1,10 +1,10 @@
 module
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase
-import Vane.Proofs.E2E.SimExtendedBaseOutNorm
-public import Vane.Proofs.E2E.SimExtendedBaseLift
-import Vane.Proofs.E2E.SimExtendedBaseLiftConv
-import Vane.Proofs.E2E.SimExtendedBaseLiftNorm
+import Vane.Proofs.E2E.SimExtendedBase.OutNorm
+public import Vane.Proofs.E2E.SimExtendedBase.Lift
+import Vane.Proofs.E2E.SimExtendedBase.LiftConv
+import Vane.Proofs.E2E.SimExtendedBase.LiftNorm
 
 public section
 

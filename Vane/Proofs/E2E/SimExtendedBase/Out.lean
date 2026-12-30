@@ -2,7 +2,7 @@ module
 public import Vane.Spec.OnnxGraphSem
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase
-import Vane.Proofs.E2E.SimExtendedBaseInit
+import Vane.Proofs.E2E.SimExtendedBase.Init
 
 public section
 

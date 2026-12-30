@@ -5,16 +5,16 @@ import Vane.Proofs.E2E.SimExtendedRuntime
 import Vane.Proofs.E2E.SimDenseAct
 import Vane.Proofs.E2E.SimDenseNorm
 import Vane.Proofs.E2E.SimDenseResize
-import Vane.Proofs.E2E.SimDenseConvT1DSim
+import Vane.Proofs.E2E.SimDenseConvT1D.Sim
 import Vane.Proofs.E2E.SimTrig
 import Vane.Proofs.E2E.SimReflectPad
 import Vane.Proofs.E2E.SimDilatedConv1D
 import Vane.Proofs.E2E.Sim
 import Vane.Proofs.E2E.SimExtendedBase
-import Vane.Proofs.E2E.SimExtendedBaseLiftFinal
+import Vane.Proofs.E2E.SimExtendedBase.LiftFinal
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.E2E.SimExtendedBaseImplies
+import Vane.Proofs.E2E.SimExtendedBase.Implies
 import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords
 public import Vane.Proofs.E2E.SimExtendedOps.Core
 import Vane.Proofs.E2E.SimExtendedOps

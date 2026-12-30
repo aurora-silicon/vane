@@ -1,7 +1,7 @@
 module
 
 public import Test.Harness
-import Test.OnnxCommon
+import Test.Onnx.Common
 import Vane.Spec.FrozenE2E
 
 open Vane.Binary

@@ -1,7 +1,7 @@
 module
 
 public import Test.Harness
-import Test.OnnxCommon
+import Test.Onnx.Common
 import Vane.Frontend.Lower
 import Vane.IR.Passes.CoreFuse
 import Vane.Spec.FrozenUnifiedChain
