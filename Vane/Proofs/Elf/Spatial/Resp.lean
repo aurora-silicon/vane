@@ -4,6 +4,7 @@ public import Vane.Proofs.Elf.Spatial.Inv
 import all Vane.Proofs.Elf.Spatial.Decode
 import Vane.Proofs.Elf.Spatial.Io
 import Vane.Proofs.Elf.Spatial.PayloadIo
+import Vane.Proofs.Elf.Core.LeafMem
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.Resp
 import Vane.Proofs.Elf.Server.StartupShutdown
@@ -30,6 +31,7 @@ open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
+open Vane.Proofs.Elf.Core.LeafMem
 open Vane.Proofs.Elf.ServerStepComb
 open Vane.Proofs.Elf.ServerInv
 open Vane.Proofs.Elf.ServerResp
@@ -42,23 +44,11 @@ open Vane.Proofs.Elf.SpatialServerIo
 open Vane.Proofs.Elf.SpatialServerPayloadIo
 
 -- ============================================================================
--- 3. Packet Readers (`56 → 78`, `78 → 97`) & Response Writers (`219`, `212`, `198`)
+-- 1. Wire-Serialization & Shared 20-Byte Response Store Helpers
 -- ============================================================================
 
-private theorem read8_write8_eq (m : Arm64.Memory) (a : BitVec 64) (v : BitVec 8) :
-    (m.write8 a v).read8 a = v := by unfold Mem.read8 Mem.write8; simp
-private theorem read8_write8_ne (m : Arm64.Memory) (a b : BitVec 64) (v : BitVec 8) (h : b ≠ a) :
-    (m.write8 a v).read8 b = m.read8 b := by unfold Mem.read8 Mem.write8; simp [h]
-
-private theorem extractLsb_eq_u32 (v : UInt32) (k : Nat) :
-    v.toBitVec.extractLsb' (8 * k) 8 = BitVec.ofNat 8 ((v.toNat >>> (8 * k)) &&& 0xff) := by
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  have hmask : (0xff : Nat).testBit i = true := by match i with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl | _ + 8 => omega
-  rw [BitVec.getLsbD_extractLsb', BitVec.getLsbD_ofNat, Nat.testBit_and, Nat.testBit_shiftRight, hmask, Bool.and_true]
-  simp only [hi, decide_true, Bool.true_and]; rfl
-
-private theorem extractLsb_eq_u64 (v : UInt64) (k : Nat) :
-    v.toBitVec.extractLsb' (8 * k) 8 = BitVec.ofNat 8 ((v.toNat >>> (8 * k)) &&& 0xff) := by
+private theorem extractLsb_eq_ofNat_byte {w : Nat} (v : BitVec w) (k : Nat) :
+    v.extractLsb' (8 * k) 8 = BitVec.ofNat 8 ((v.toNat >>> (8 * k)) &&& 0xff) := by
   apply BitVec.eq_of_getLsbD_eq; intro i hi
   have hmask : (0xff : Nat).testBit i = true := by match i with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl | _ + 8 => omega
   rw [BitVec.getLsbD_extractLsb', BitVec.getLsbD_ofNat, Nat.testBit_and, Nat.testBit_shiftRight, hmask, Bool.and_true]
@@ -70,95 +60,161 @@ private theorem sp_write32_readBytes4 (m : Arm64.Memory) (base : BitVec 64) (v :
   intro k hk1 _; have hk : k < 4 := by rw [readBytes_len] at hk1; exact hk1
   rw [readBytes_getElem _ base 4 k hk]
   have hne : ∀ i j : Nat, i < 4 → j < 4 → i ≠ j → base + BitVec.ofNat 64 i ≠ base + BitVec.ofNat 64 j :=
-    fun i j hi hj h => bv64_add_ofNat_ne (by omega) (by omega) h
+    fun i j hi hj h => bv64_add_ne_of_lt (by omega) (by omega) h
   unfold Mem.write32 encodeU32LE
   match k with
-  | 0 => rw [read8_write8_ne _ _ _ _ (hne 0 3 (by omega) (by omega) (by omega)), read8_write8_ne _ _ _ _ (hne 0 2 (by omega) (by omega) (by omega)), read8_write8_ne _ _ _ _ (hne 0 1 (by omega) (by omega) (by omega)), read8_write8_eq]; simpa using extractLsb_eq_u32 v 0
-  | 1 => rw [read8_write8_ne _ _ _ _ (hne 1 3 (by omega) (by omega) (by omega)), read8_write8_ne _ _ _ _ (hne 1 2 (by omega) (by omega) (by omega)), read8_write8_eq]; simpa using extractLsb_eq_u32 v 1
-  | 2 => rw [read8_write8_ne _ _ _ _ (hne 2 3 (by omega) (by omega) (by omega)), read8_write8_eq]; simpa using extractLsb_eq_u32 v 2
-  | 3 => rw [read8_write8_eq]; simpa using extractLsb_eq_u32 v 3
+  | 0 => rw [write8_read8_ne _ (hne 0 3 (by omega) (by omega) (by omega)), write8_read8_ne _ (hne 0 2 (by omega) (by omega) (by omega)), write8_read8_ne _ (hne 0 1 (by omega) (by omega) (by omega)), write8_read8_self]; simpa using extractLsb_eq_ofNat_byte v.toBitVec 0
+  | 1 => rw [write8_read8_ne _ (hne 1 3 (by omega) (by omega) (by omega)), write8_read8_ne _ (hne 1 2 (by omega) (by omega) (by omega)), write8_read8_self]; simpa using extractLsb_eq_ofNat_byte v.toBitVec 1
+  | 2 => rw [write8_read8_ne _ (hne 2 3 (by omega) (by omega) (by omega)), write8_read8_self]; simpa using extractLsb_eq_ofNat_byte v.toBitVec 2
+  | 3 => rw [write8_read8_self]; simpa using extractLsb_eq_ofNat_byte v.toBitVec 3
   | _ + 4 => omega
 
 private theorem sp_write64_readBytes8 (m : Arm64.Memory) (base : BitVec 64) (v : UInt64) :
     (m.write64 base v.toBitVec).readBytes base 8 = encodeU64LE v := by
   apply List.ext_getElem (by rw [readBytes_len, encodeU64LE_len])
   intro k hk1 _; have hk : k < 8 := by rw [readBytes_len] at hk1; exact hk1
-  rw [readBytes_getElem _ base 8 k hk, read8_write64_at _ _ _ hk, extractLsb_eq_u64 v k]
+  rw [readBytes_getElem _ base 8 k hk, read8_write64_at _ _ _ hk, extractLsb_eq_ofNat_byte v.toBitVec k]
   unfold encodeU64LE; match k with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl | _ + 8 => omega
 
 private theorem sp_write_resp20_readBytes (m : Arm64.Memory) (base : BitVec 64)
     (tag payload : UInt32) (reqId : UInt64) :
-    let m1 := m.write32 base tag.toBitVec
-    let m2 := m1.write32 (base + 4#64) 0#32
-    let m3 := m2.write64 (base + 8#64) reqId.toBitVec
-    let m4 := m3.write32 (base + 16#64) payload.toBitVec
+    let m4 := (((m.write32 base tag.toBitVec).write32 (base + 4#64) 0#32).write64
+      (base + 8#64) reqId.toBitVec).write32 (base + 16#64) payload.toBitVec
     m4.readBytes base 20 = encodePacketHeader { tag := tag, flags := 0, reqId := reqId } ++ encodeU32LE payload := by
-  intro m1 m2 m3 m4
-  have ha8 : base + 4#64 + 4#64 = base + 8#64 := by rw [BitVec.add_assoc]; rfl
-  have ha16 : base + 8#64 + 8#64 = base + 16#64 := by rw [BitVec.add_assoc]; rfl
+  intro m4
+  have hne : ∀ i j : Nat, i < 20 → j < 20 → i ≠ j → base + BitVec.ofNat 64 i ≠ base + BitVec.ofNat 64 j :=
+    fun i j hi hj h => bv64_add_ne_of_lt (by omega) (by omega) h
   have hSplit : m4.readBytes base 20 =
       m4.readBytes base 4 ++ m4.readBytes (base + 4#64) 4 ++ m4.readBytes (base + 8#64) 8 ++ m4.readBytes (base + 16#64) 4 := by
     rw [show (20 : Nat) = 4 + 16 by decide, readBytes_append_split, show (16 : Nat) = 4 + 12 by decide, readBytes_append_split,
-        show (12 : Nat) = 8 + 4 by decide, readBytes_append_split, show (BitVec.ofNat 64 4) = 4#64 from rfl,
-        show (BitVec.ofNat 64 8) = 8#64 from rfl, ha8, ha16, List.append_assoc, List.append_assoc]
-  have hne : ∀ i j : Nat, i < 20 → j < 20 → i ≠ j → base + BitVec.ofNat 64 i ≠ base + BitVec.ofNat 64 j :=
-    fun i j hi hj h => bv64_add_ofNat_ne (by omega) (by omega) h
+        show (12 : Nat) = 8 + 4 by decide, readBytes_append_split,
+        show (BitVec.ofNat 64 4) = 4#64 from rfl, show (BitVec.ofNat 64 8) = 8#64 from rfl,
+        show base + 4#64 + 4#64 = base + 8#64 by rw [BitVec.add_assoc]; rfl,
+        show base + 8#64 + 8#64 = base + 16#64 by rw [BitVec.add_assoc]; rfl, List.append_assoc, List.append_assoc]
   have h1 : m4.readBytes base 4 = encodeU32LE tag := by
-    have heq : m4.readBytes base 4 = m1.readBytes base 4 := by
-      apply readBytes_eq_of_read8; intro k hk
-      rw [read8_write32_ne _ _ (fun j hj => by rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, bv64_add_add_ofNat]; exact hne k (16 + j) (by omega) (by omega) (by omega)),
-          read8_write64_ne _ _ (fun j hj => by rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_add_ofNat]; exact hne k (8 + j) (by omega) (by omega) (by omega)),
-          read8_write32_ne _ _ (fun j hj => by rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, bv64_add_add_ofNat]; exact hne k (4 + j) (by omega) (by omega) (by omega))]
-    rw [heq]; exact sp_write32_readBytes4 m base tag
+    rw [show m4.readBytes base 4 = (m.write32 base tag.toBitVec).readBytes base 4 from
+      readBytes_eq_of_read8 fun k hk => by
+        rw [read8_write32_ne _ _ (fun j hj => by rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, bv64_add_ofNat_eq]; exact hne k (16 + j) (by omega) (by omega) (by omega)),
+            read8_write64_ne _ _ (fun j hj => by rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_ofNat_eq]; exact hne k (8 + j) (by omega) (by omega) (by omega)),
+            read8_write32_ne _ _ (fun j hj => by rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, bv64_add_ofNat_eq]; exact hne k (4 + j) (by omega) (by omega) (by omega))]]
+    exact sp_write32_readBytes4 m base tag
   have h2 : m4.readBytes (base + 4#64) 4 = encodeU32LE 0 := by
-    have heq : m4.readBytes (base + 4#64) 4 = m2.readBytes (base + 4#64) 4 := by
-      apply readBytes_eq_of_read8; intro k hk
-      rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, bv64_add_add_ofNat,
-          read8_write32_ne _ _ (fun j hj => by rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, bv64_add_add_ofNat]; exact hne (4 + k) (16 + j) (by omega) (by omega) (by omega)),
-          read8_write64_ne _ _ (fun j hj => by rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_add_ofNat]; exact hne (4 + k) (8 + j) (by omega) (by omega) (by omega))]
-    rw [heq]; exact sp_write32_readBytes4 m1 (base + 4#64) 0
+    rw [show m4.readBytes (base + 4#64) 4 = ((m.write32 base tag.toBitVec).write32 (base + 4#64) 0#32).readBytes (base + 4#64) 4 from
+      readBytes_eq_of_read8 fun k hk => by
+        rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, bv64_add_ofNat_eq,
+            read8_write32_ne _ _ (fun j hj => by rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, bv64_add_ofNat_eq]; exact hne (4 + k) (16 + j) (by omega) (by omega) (by omega)),
+            read8_write64_ne _ _ (fun j hj => by rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_ofNat_eq]; exact hne (4 + k) (8 + j) (by omega) (by omega) (by omega))]]
+    exact sp_write32_readBytes4 _ (base + 4#64) 0
   have h3 : m4.readBytes (base + 8#64) 8 = encodeU64LE reqId := by
-    have heq : m4.readBytes (base + 8#64) 8 = m3.readBytes (base + 8#64) 8 := by
-      apply readBytes_eq_of_read8; intro k hk
-      rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_add_ofNat,
-          read8_write32_ne _ _ (fun j hj => by rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, bv64_add_add_ofNat]; exact hne (8 + k) (16 + j) (by omega) (by omega) (by omega))]
-    rw [heq]; exact sp_write64_readBytes8 m2 (base + 8#64) reqId
-  have h4 : m4.readBytes (base + 16#64) 4 = encodeU32LE payload := sp_write32_readBytes4 m3 (base + 16#64) payload
-  rw [hSplit, h1, h2, h3, h4]; simp [encodePacketHeader, List.append_assoc]
+    rw [show m4.readBytes (base + 8#64) 8 = (((m.write32 base tag.toBitVec).write32 (base + 4#64) 0#32).write64 (base + 8#64) reqId.toBitVec).readBytes (base + 8#64) 8 from
+      readBytes_eq_of_read8 fun k hk => by
+        rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_ofNat_eq,
+            read8_write32_ne _ _ (fun j hj => by rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, bv64_add_ofNat_eq]; exact hne (8 + k) (16 + j) (by omega) (by omega) (by omega))]]
+    exact sp_write64_readBytes8 _ (base + 8#64) reqId
+  rw [hSplit, h1, h2, h3, sp_write32_readBytes4]; simp [encodePacketHeader, List.append_assoc]
 
-private theorem spExecInv_writeResp32 {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
-    {ctx : SpatialLoadedCtx P} {s : VaneState} {shmBase : BitVec 64} {off : Nat}
-    (hInv : SpatialExecInv P ctx s P.L.numSlots shmBase) (hoff : off + 4 ≤ 64) (v : BitVec 32) :
-    let m' := s.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + off)) v
-    SpatialMemOk P ctx m' ∧ SpatialShmMappedOk P m' shmBase P.L.shmLayout.totalSize ∧
-    (∀ k < P.L.numSlots, m'.read64 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * k)) = BitVec.ofNat 64 (4 + k)) ∧
-    (∀ bOff < P.L.seg1MemSz, (bOff < P.L.reqBufBssOff + off ∨ P.L.reqBufBssOff + off + 4 ≤ bOff) →
-      m'.read8 (spBssAddr P.L bOff) = s.cpu.mem.read8 (spBssAddr P.L bOff)) ∧
-    (∀ k < P.L.shmLayout.totalSize, m'.read8 (shmBase + BitVec.ofNat 64 k) = s.cpu.mem.read8 (shmBase + BitVec.ofNat 64 k)) := by
+private theorem sp_store_resp20_run {target : TaskStream.Target} {chain vt buf srv}
+    {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
+    {done : VaneState → List VaneEffect → Prop} {shmBase : BitVec 64}
+    {s : VaneState} {tr : List VaneEffect}
+    (pc0 : Nat) (payReg : BitVec 5) (tag payload : UInt32) (reqId : UInt64)
+    (hPayNe : payReg ≠ 10#5 ∧ payReg ≠ 31#5)
+    (hInv : SpatialExecInv P ctx s P.L.numSlots shmBase)
+    (hPc : s.cpu.pc = pcAt pc0)
+    (hx15 : s.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff)
+    (hx10 : (s.cpu.readReg64 .x10).truncate 32 = tag.toBitVec)
+    (hPay : (s.cpu.readReg64 (.gpr payReg)).truncate 32 = payload.toBitVec)
+    (hReqId : s.cpu.mem.read64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) = reqId.toBitVec)
+    (h0 : pc0 + 4 < SP_START_INSTR_COUNT)
+    (f0 : asmInstrToArm64 (spatialServerStartInstrAt pc0) = .str .W32 .x10 (.Offset .x15 0x20#64))
+    (f1 : asmInstrToArm64 (spatialServerStartInstrAt (pc0 + 1)) = .str .W32 .xzr (.Offset .x15 0x24#64))
+    (f2 : asmInstrToArm64 (spatialServerStartInstrAt (pc0 + 2)) = .ldr .W64 .X64 false .x10 (.Offset .x15 8#64))
+    (f3 : asmInstrToArm64 (spatialServerStartInstrAt (pc0 + 3)) = .str .X64 .x10 (.Offset .x15 0x28#64))
+    (f4 : asmInstrToArm64 (spatialServerStartInstrAt (pc0 + 4)) = .str .W32 (.gpr payReg) (.Offset .x15 0x30#64))
+    (hcont : ∀ s',
+      SpatialExecInv P ctx s' P.L.numSlots shmBase →
+      s'.cpu.pc = pcAt (pc0 + 5) →
+      s'.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff →
+      s'.cpu.os = s.cpu.os → s'.dev = s.dev → shmUnchanged s s' →
+      s'.cpu.mem.readBytes (spBssAddr P.L (P.L.reqBufBssOff + 32)) 20 =
+        encodePacketHeader { tag := tag, flags := 0, reqId := reqId } ++ encodeU32LE payload →
+      VaneServerStepReachesTrace target done s' tr) :
+    VaneServerStepReachesTrace target done s tr := by
   have hB := spBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have hw : s.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + off)) 4 = true := hInv.memOk.canWrite_bss (by omega)
-  refine ⟨hInv.memOk.write32 v hw, hInv.shmMapped.write32 v, ?_, ?_, ?_⟩
-  · intro k hk; rw [← hInv.slotFdsMem k hk]; apply read64_eq_of_read8; intro b hb
-    rw [spBssAddr_add]; exact read8_write32_ne _ _ fun j hj => by rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)
-  · intro bOff hb hout; exact read8_write32_ne _ _ fun j hj => by rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)
-  · intro k hk; exact read8_write32_ne _ _ fun j hj => by rw [spBssAddr_add]; exact sp_shm_bss_addr_ne hInv.shmMapped hk (by omega)
+  let base := spBssAddr P.L (P.L.reqBufBssOff + 32)
+  have h36 : base + 4#64 = spBssAddr P.L (P.L.reqBufBssOff + 36) := spBssAddr_add P.L (P.L.reqBufBssOff + 32) 4
+  have h40 : base + 8#64 = spBssAddr P.L (P.L.reqBufBssOff + 40) := spBssAddr_add P.L (P.L.reqBufBssOff + 32) 8
+  have h48 : base + 16#64 = spBssAddr P.L (P.L.reqBufBssOff + 48) := spBssAddr_add P.L (P.L.reqBufBssOff + 32) 16
+  have hw1 : s.cpu.mem.canWrite base 4 = true := hInv.memOk.canWrite_bss (by omega)
+  let m1 := s.cpu.mem.write32 base tag.toBitVec
+  have hf1 : MemFramePreserved s.cpu.mem m1 := memFramePreserved_write32 _ hw1
+  have hw2 : m1.canWrite (base + 4#64) 4 = true := hf1.canWrite (by rw [h36]; exact hInv.memOk.canWrite_bss (by omega))
+  let m2 := m1.write32 (base + 4#64) 0#32
+  have hf2 : MemFramePreserved s.cpu.mem m2 := hf1.trans (memFramePreserved_write32 _ hw2)
+  have hw3 : m2.canWrite (base + 8#64) 8 = true := hf2.canWrite (by rw [h40]; exact hInv.memOk.canWrite_bss (by omega))
+  let m3 := m2.write64 (base + 8#64) reqId.toBitVec
+  have hf3 : MemFramePreserved s.cpu.mem m3 := hf2.trans (memFramePreserved_write64 _ hw3)
+  have hw4 : m3.canWrite (base + 16#64) 4 = true := hf3.canWrite (by rw [h48]; exact hInv.memOk.canWrite_bss (by omega))
+  let m4 := m3.write32 (base + 16#64) payload.toBitVec
+  have hf4 : MemFramePreserved s.cpu.mem m4 := hf3.trans (memFramePreserved_write32 _ hw4)
+  have hOut : ∀ a, (∀ j < 20, a ≠ base + BitVec.ofNat 64 j) → m4.read8 a = s.cpu.mem.read8 a := fun a ha => by
+    have hD : ∀ o l, o + l ≤ 20 → ∀ j < l, a ≠ base + BitVec.ofNat 64 o + BitVec.ofNat 64 j := fun o l hl j hj => by
+      rw [bv64_add_ofNat_eq]; exact ha (o + j) (by omega)
+    rw [read8_write32_ne m3 _ (hD 16 4 (by omega)), read8_write64_ne m2 _ (hD 8 8 (by omega)),
+        read8_write32_ne m1 _ (hD 4 4 (by omega)), read8_write32_ne s.cpu.mem _ (fun j hj => ha j (by omega))]
+  have hReqId2 : m2.read64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) = reqId.toBitVec := by
+    rw [← hReqId]; apply read64_eq_of_read8; intro b hb
+    rw [spBssAddr_add, read8_write32_ne m1 _ (fun j hj => by rw [h36, spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
+        read8_write32_ne s.cpu.mem _ (fun j hj => by rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega))]
+  refine sp_str32 pc0 .x10 .x15 0x20#64 base tag.toBitVec hInv.running hPc hInv.memOk.codeLoaded
+    (by rw [hx15]; exact spBssAddr_add P.L P.L.reqBufBssOff 32) hx10 hw1 ?_ (hidx := by omega) (heq := f0)
+  apply srv_with_state; intro s1 hs1
+  have h1_mem : s1.cpu.mem = m1 := by rw [hs1]; rfl
+  have h1_x15 : s1.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff := by rw [hs1]; simp [hx15]
+  refine sp_str32 (pc0 + 1) .xzr .x15 0x24#64 (base + 4#64) 0#32 (by rw [hs1]; exact hInv.running) (by rw [hs1]; rfl)
+    (h1_mem ▸ hInv.memOk.codeLoaded.of_keepsFrozen hf1.1)
+    (by rw [h1_x15, h36]; exact spBssAddr_add P.L P.L.reqBufBssOff 36) rfl (h1_mem ▸ hw2) ?_ (hidx := by omega) (heq := f1)
+  apply srv_with_state; intro s2 hs2
+  have h2_mem : s2.cpu.mem = m2 := by rw [hs2]; simp only [setPC_mem, setMem_mem, h1_mem]; rfl
+  have h2_x15 : s2.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff := by rw [hs2]; simp [h1_x15]
+  refine sp_ldr64 (pc0 + 2) .x10 .x15 8#64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) reqId.toBitVec
+    (by rw [hs2, hs1]; exact hInv.running) (by rw [hs2]; rfl) (h2_mem ▸ hInv.memOk.codeLoaded.of_keepsFrozen hf2.1)
+    (by rw [h2_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 8)
+    (h2_mem ▸ hf2.canRead (hInv.memOk.canRead_bss (by omega))) (h2_mem ▸ hReqId2) ?_ (hidx := by omega) (heq := f2)
+  refine sp_str64 (pc0 + 3) .x10 .x15 0x28#64 (base + 8#64) reqId.toBitVec
+    (by rw [hs2, hs1]; exact hInv.running) rfl (h2_mem ▸ hInv.memOk.codeLoaded.of_keepsFrozen hf2.1)
+    (by simp [readReg64_writeReg64_gpr, h2_x15, h40]; exact spBssAddr_add P.L P.L.reqBufBssOff 40)
+    (by simp [readReg64_writeReg64_gpr]) (by simpa [h2_mem] using hw3) ?_ (hidx := by omega) (heq := f3)
+  apply srv_with_state; intro s3 hs3
+  have h3_mem : s3.cpu.mem = m3 := by rw [hs3]; simp only [setPC_mem, setMem_mem, writeReg64_mem, h2_mem]; rfl
+  have h3_x15 : s3.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff := by rw [hs3]; simp [readReg64_writeReg64_gpr, h2_x15]
+  refine sp_str32 (pc0 + 4) (.gpr payReg) .x15 0x30#64 (base + 16#64) payload.toBitVec
+    (by rw [hs3, hs2, hs1]; exact hInv.running) (by rw [hs3]; rfl) (h3_mem ▸ hInv.memOk.codeLoaded.of_keepsFrozen hf3.1)
+    (by rw [h3_x15, h48]; exact spBssAddr_add P.L P.L.reqBufBssOff 48)
+    (by rw [hs3]; simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
+          beq_false_of_ne hPayNe.2, beq_false_of_ne hPayNe.1, Bool.false_eq_true, ↓reduceIte,
+          hs2, hs1, hPay])
+    (h3_mem ▸ hw4) ?_ (hidx := by omega) (heq := f4)
+  apply srv_with_state; intro s' hs'
+  have hs'_mem : s'.cpu.mem = m4 := by rw [hs']; simp only [setPC_mem, setMem_mem, h3_mem]; rfl
+  have hInv' : SpatialExecInv P ctx s' P.L.numSlots shmBase :=
+    spatialExecInv_of_mem_change hInv (by rw [hs', hs3, hs2, hs1]; exact hInv.running)
+      (hs'_mem ▸ hInv.memOk.of_perm_meta_frozen hf4.1 hf4.2.1 hf4.2.2)
+      (hs'_mem ▸ hInv.shmMapped.of_perm_meta hf4.2.1 hf4.2.2)
+      (fun k hk => by
+        rw [hs'_mem, ← hInv.slotFdsMem k hk]; apply read64_eq_of_read8; intro b hb
+        rw [spBssAddr_add]; exact hOut _ fun j hj => by rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega))
+      (by rw [hs', hs3, hs2, hs1]; rfl) (by rw [hs', hs3, hs2, hs1])
+      (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs', hs3, hs2, hs1, readReg64_writeReg64_gpr])
+  have hShmUnch : shmUnchanged s s' := sp_shmUnchanged_of_readBytes hInv hInv' fun k hk => by
+    rw [hs'_mem]; exact hOut _ fun j hj => by rw [spBssAddr_add]; exact sp_shm_bss_addr_ne hInv.shmMapped hk (by omega)
+  exact hcont s' hInv' (by rw [hs']; rfl) (by rw [hs']; simp [h3_x15])
+    (by rw [hs', hs3, hs2, hs1]; rfl) (by rw [hs', hs3, hs2, hs1]) hShmUnch
+    (by rw [hs'_mem]; exact sp_write_resp20_readBytes s.cpu.mem base tag payload reqId)
 
-private theorem spExecInv_writeResp64 {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
-    {ctx : SpatialLoadedCtx P} {s : VaneState} {shmBase : BitVec 64} {off : Nat}
-    (hInv : SpatialExecInv P ctx s P.L.numSlots shmBase) (hoff : off + 8 ≤ 64) (v : BitVec 64) :
-    let m' := s.cpu.mem.write64 (spBssAddr P.L (P.L.reqBufBssOff + off)) v
-    SpatialMemOk P ctx m' ∧ SpatialShmMappedOk P m' shmBase P.L.shmLayout.totalSize ∧
-    (∀ k < P.L.numSlots, m'.read64 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * k)) = BitVec.ofNat 64 (4 + k)) ∧
-    (∀ bOff < P.L.seg1MemSz, (bOff < P.L.reqBufBssOff + off ∨ P.L.reqBufBssOff + off + 8 ≤ bOff) →
-      m'.read8 (spBssAddr P.L bOff) = s.cpu.mem.read8 (spBssAddr P.L bOff)) ∧
-    (∀ k < P.L.shmLayout.totalSize, m'.read8 (shmBase + BitVec.ofNat 64 k) = s.cpu.mem.read8 (shmBase + BitVec.ofNat 64 k)) := by
-  have hB := spBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have hw : s.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + off)) 8 = true := hInv.memOk.canWrite_bss (by omega)
-  refine ⟨hInv.memOk.write64 v hw, hInv.shmMapped.write64 v, ?_, ?_, ?_⟩
-  · intro k hk; rw [← hInv.slotFdsMem k hk]; apply read64_eq_of_read8; intro b hb
-    rw [spBssAddr_add]; exact read8_write64_ne _ _ fun j hj => by rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)
-  · intro bOff hb hout; exact read8_write64_ne _ _ fun j hj => by rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)
-  · intro k hk; exact read8_write64_ne _ _ fun j hj => by rw [spBssAddr_add]; exact sp_shm_bss_addr_ne hInv.shmMapped hk (by omega)
+-- ============================================================================
+-- 2. Response Writers (`219`, `212`, `198`) & Packet Readers (`56 → 78`, `78 → 97`)
+-- ============================================================================
 
 theorem sp_send_resp_20_run {target : TaskStream.Target} {chain vt buf srv}
     {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
@@ -205,77 +261,26 @@ theorem sp_build_err_and_send_run {target : TaskStream.Target} {chain vt buf srv
         stdoutBytesOfTrace ev = encodeErrResponse reqId errCode ∧ stderrBytesOfTrace ev = []) →
       VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr := by
-  have hB := spBss_bounds P; have hcfg15 := spCfg_read64_at hInv.memOk 15 (P.L.seg1Vaddr + P.L.reqBufBssOff)
+  have hcfg15 := spCfg_read64_at hInv.memOk 15 (P.L.seg1Vaddr + P.L.reqBufBssOff)
   refine sp_ldr64 212 .x15 .x19 0x78#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 15)) (spBssAddr P.L P.L.reqBufBssOff)
     hInv.running hPc hInv.memOk.codeLoaded (by rw [hInv.x19_eq]; unfold CFG_VADDR; decide) hcfg15.2 hcfg15.1 ?_
   refine sp_movz 213 .x10 0xff#16 0 0xff#64 hInv.running rfl hInv.memOk.codeLoaded ?_
-  have hw32 : s.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 32)) 4 = true := hInv.memOk.canWrite_bss (by omega)
-  let m1 := s.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + 32)) TAG_ERR.toBitVec
-  rcases spExecInv_writeResp32 hInv (off := 32) (by omega) TAG_ERR.toBitVec with ⟨hMem1, hShm1, hFds1, hBss1, hShmRd1⟩
-  refine sp_str32 214 .x10 .x15 0x20#64 (spBssAddr P.L (P.L.reqBufBssOff + 32)) TAG_ERR.toBitVec
-    hInv.running rfl hInv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr]; exact spBssAddr_add P.L P.L.reqBufBssOff 32)
-    (by simp [readReg64_writeReg64_gpr]; rfl) hw32 ?_
-  apply srv_with_state; intro s215 hs215
-  have h215_mem : s215.cpu.mem = m1 := by rw [hs215]; rfl
-  have h215_x15 : s215.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff := by rw [hs215]; simp [readReg64_writeReg64_gpr]
-  have h215_x11 : s215.cpu.readReg64 .x11 = errCode.toBitVec.zeroExtend 64 := by rw [hs215]; simp [readReg64_writeReg64_gpr, hx11]
-  have hInv215 : SpatialExecInv P ctx s215 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv (by rw [hs215]; exact hInv.running) (h215_mem ▸ hMem1) (h215_mem ▸ hShm1)
-      (h215_mem ▸ hFds1) (by rw [hs215]; rfl) (by rw [hs215])
-      (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs215, readReg64_writeReg64_gpr])
-  have hw36 : s215.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 36)) 4 = true := hInv215.memOk.canWrite_bss (by omega)
-  let m2 := s215.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + 36)) 0#32
-  rcases spExecInv_writeResp32 hInv215 (off := 36) (by omega) 0#32 with ⟨hMem2, hShm2, hFds2, hBss2, hShmRd2⟩
-  refine sp_str32 215 .xzr .x15 0x24#64 (spBssAddr P.L (P.L.reqBufBssOff + 36)) 0#32
-    hInv215.running (by rw [hs215]; rfl) hInv215.memOk.codeLoaded (by rw [h215_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 36) rfl hw36 ?_
-  have hReqId2 : m2.read64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) = reqId.toBitVec := by
-    rw [← hReqId]; apply read64_eq_of_read8; intro b hb
-    rw [spBssAddr_add, hBss2 _ (by omega) (Or.inl (by omega)), h215_mem, hBss1 _ (by omega) (Or.inl (by omega))]
-  refine sp_ldr64 216 .x10 .x15 8#64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) reqId.toBitVec
-    hInv215.running rfl hMem2.codeLoaded (by simp [h215_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 8)
-    (hMem2.canRead_bss (by omega)) hReqId2 ?_
-  apply srv_with_state; intro s217 hs217
-  have h217_mem : s217.cpu.mem = m2 := by rw [hs217]; rfl
-  have hInv217 : SpatialExecInv P ctx s217 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv215 (by rw [hs217]; exact hInv215.running) (h217_mem ▸ hMem2) (h217_mem ▸ hShm2)
-      (h217_mem ▸ hFds2) (by rw [hs217]; rfl) (by rw [hs217])
-      (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs217, readReg64_writeReg64_gpr])
-  have hw40 : s217.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 40)) 8 = true := hInv217.memOk.canWrite_bss (by omega)
-  let m3 := s217.cpu.mem.write64 (spBssAddr P.L (P.L.reqBufBssOff + 40)) reqId.toBitVec
-  rcases spExecInv_writeResp64 hInv217 (off := 40) (by omega) reqId.toBitVec with ⟨hMem3, hShm3, hFds3, _, hShmRd3⟩
-  refine sp_str64 217 .x10 .x15 0x28#64 (spBssAddr P.L (P.L.reqBufBssOff + 40)) reqId.toBitVec
-    hInv217.running (by rw [hs217]; rfl) hInv217.memOk.codeLoaded
-    (by rw [hs217]; simp [readReg64_writeReg64_gpr, h215_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 40)
-    (by rw [hs217]; simp [readReg64_writeReg64_gpr]) hw40 ?_
-  apply srv_with_state; intro s218 hs218
-  have h218_mem : s218.cpu.mem = m3 := by rw [hs218]; rfl
-  have hInv218 : SpatialExecInv P ctx s218 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv217 (by rw [hs218]; exact hInv217.running) (h218_mem ▸ hMem3) (h218_mem ▸ hShm3)
-      (h218_mem ▸ hFds3) (by rw [hs218]; rfl) (by rw [hs218]) (fun _ _ => by rw [hs218]; rfl)
-  have hw48 : s218.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 48)) 4 = true := hInv218.memOk.canWrite_bss (by omega)
-  let m4 := s218.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + 48)) errCode.toBitVec
-  rcases spExecInv_writeResp32 hInv218 (off := 48) (by omega) errCode.toBitVec with ⟨hMem4, hShm4, hFds4, _, hShmRd4⟩
-  refine sp_str32 218 .x11 .x15 0x30#64 (spBssAddr P.L (P.L.reqBufBssOff + 48)) errCode.toBitVec
-    hInv218.running (by rw [hs218]; rfl) hInv218.memOk.codeLoaded
-    (by rw [hs218, hs217]; simp [readReg64_writeReg64_gpr, h215_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 48)
-    (by rw [hs218, hs217]; simp [readReg64_writeReg64_gpr, h215_x11]) hw48 ?_
-  apply srv_with_state; intro s219 hs219
-  have h219_mem : s219.cpu.mem = m4 := by rw [hs219]; rfl
-  have h219_inv : SpatialExecInv P ctx s219 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv218 (by rw [hs219]; exact hInv218.running) (h219_mem ▸ hMem4) (h219_mem ▸ hShm4)
-      (h219_mem ▸ hFds4) (by rw [hs219]; rfl) (by rw [hs219]) (fun _ _ => by rw [hs219]; rfl)
-  have h219_resp : s219.cpu.mem.readBytes (spBssAddr P.L (P.L.reqBufBssOff + 32)) 20 = encodeErrResponse reqId errCode := by
-    rw [h219_mem]; simpa [m4, m3, m2, m1, h218_mem, h217_mem, h215_mem, spBssAddr_add, encodeErrResponse, encodeVaneResponse] using
-      sp_write_resp20_readBytes s.cpu.mem (spBssAddr P.L (P.L.reqBufBssOff + 32)) TAG_ERR errCode reqId
-  refine sp_send_resp_20_run h219_inv (by rw [hs219]; rfl)
-    (by rw [hs219, hs218, hs217]; simp [readReg64_writeReg64_gpr, h215_x15]) h219_resp ?_
+  apply srv_with_state; intro s214 hs214
+  have hInv214 : SpatialExecInv P ctx s214 P.L.numSlots shmBase :=
+    spatialExecInv_of_unchanged hInv (by rw [hs214]; exact hInv.running) (by rw [hs214]; rfl) (by rw [hs214]; rfl)
+      (by rw [hs214]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs214, readReg64_writeReg64_gpr])
+  refine sp_store_resp20_run 214 11#5 TAG_ERR errCode reqId (by decide) hInv214 (by rw [hs214]; rfl)
+    (by rw [hs214]; simp [readReg64_writeReg64_gpr]) (by rw [hs214]; simp [readReg64_writeReg64_gpr]; rfl)
+    (by rw [hs214]; simp [readReg64_writeReg64_gpr, hx11]) (by rw [hs214]; exact hReqId)
+    (by decide) rfl rfl rfl rfl rfl ?_
+  intro s219 hInv219 hPc219 hx15_219 hOs219 hDev219 hShm219 hResp219
+  refine sp_send_resp_20_run hInv219 hPc219 hx15_219 hResp219 ?_
   intro s' hInv' hPc' hMem' hFs' hAne' ⟨ev, hTr', hOut', hErr'⟩
-  have hShmUnch : shmUnchanged s s' :=
-    sp_shmUnchanged_of_readBytes hInv hInv' fun k hk => by
-      rw [hMem', h219_mem, hShmRd4 k hk, h218_mem, hShmRd3 k hk, h217_mem, hShmRd2 k hk, h215_mem, hShmRd1 k hk]
-  exact hcont s' hInv' hPc' (hFs'.trans (by rw [hs219, hs218, hs217, hs215]; rfl))
-    (hAne'.trans (by rw [hs219, hs218, hs217, hs215])) hShmUnch
-    ⟨ev, by rw [hTr', hs219, hs218, hs217, hs215]; rfl, hOut', hErr'⟩
+  have hShm' := sp_shmUnchanged_trans hInv hInv219
+    (sp_shmUnchanged_trans hInv hInv214 (sp_shmUnchanged_of_readBytes hInv hInv214 fun _ _ => by rw [hs214]; rfl) hShm219)
+    (sp_shmUnchanged_of_readBytes hInv219 hInv' fun _ _ => by rw [hMem'])
+  exact hcont s' hInv' hPc' (hFs'.trans (by rw [hOs219, hs214]; rfl))
+    (hAne'.trans (by rw [hDev219, hs214])) hShm' ⟨ev, by rw [hTr', hOs219, hs214]; rfl, hOut', hErr'⟩
 
 theorem sp_build_slot_done_and_send_run {target : TaskStream.Target} {chain vt buf srv}
     {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
@@ -293,85 +298,38 @@ theorem sp_build_slot_done_and_send_run {target : TaskStream.Target} {chain vt b
         stdoutBytesOfTrace ev = encodeVaneResponse (.slotDone reqId shmSlotIdx) ∧ stderrBytesOfTrace ev = []) →
       VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr := by
-  have hB := spBss_bounds P
   refine sp_movz 198 .x10 0x81#16 0 0x81#64 hInv.running hPc hInv.memOk.codeLoaded ?_
-  have hw32 : s.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 32)) 4 = true := hInv.memOk.canWrite_bss (by omega)
-  let m1 := s.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + 32)) TAG_SLOT_DONE.toBitVec
-  rcases spExecInv_writeResp32 hInv (off := 32) (by omega) TAG_SLOT_DONE.toBitVec with ⟨hMem1, hShm1, hFds1, hBss1, hShmRd1⟩
-  refine sp_str32 199 .x10 .x15 0x20#64 (spBssAddr P.L (P.L.reqBufBssOff + 32)) TAG_SLOT_DONE.toBitVec
-    hInv.running rfl hInv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hx15]; exact spBssAddr_add P.L P.L.reqBufBssOff 32)
-    (by simp [readReg64_writeReg64_gpr]; rfl) hw32 ?_
-  apply srv_with_state; intro s200 hs200
-  have h200_mem : s200.cpu.mem = m1 := by rw [hs200]; rfl
-  have h200_x15 : s200.cpu.readReg64 .x15 = spBssAddr P.L P.L.reqBufBssOff := by rw [hs200]; simp [readReg64_writeReg64_gpr, hx15]
-  have h200_x9 : s200.cpu.readReg64 .x9 = shmSlotIdx.toBitVec.zeroExtend 64 := by rw [hs200]; simp [readReg64_writeReg64_gpr, hx9]
-  have hInv200 : SpatialExecInv P ctx s200 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv (by rw [hs200]; exact hInv.running) (h200_mem ▸ hMem1) (h200_mem ▸ hShm1)
-      (h200_mem ▸ hFds1) (by rw [hs200]; rfl) (by rw [hs200])
-      (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs200, readReg64_writeReg64_gpr])
-  have hw36 : s200.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 36)) 4 = true := hInv200.memOk.canWrite_bss (by omega)
-  let m2 := s200.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + 36)) 0#32
-  rcases spExecInv_writeResp32 hInv200 (off := 36) (by omega) 0#32 with ⟨hMem2, hShm2, hFds2, hBss2, hShmRd2⟩
-  refine sp_str32 200 .xzr .x15 0x24#64 (spBssAddr P.L (P.L.reqBufBssOff + 36)) 0#32
-    hInv200.running (by rw [hs200]; rfl) hInv200.memOk.codeLoaded (by rw [h200_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 36) rfl hw36 ?_
-  have hReqId2 : m2.read64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) = reqId.toBitVec := by
-    rw [← hReqId]; apply read64_eq_of_read8; intro b hb
-    rw [spBssAddr_add, hBss2 _ (by omega) (Or.inl (by omega)), h200_mem, hBss1 _ (by omega) (Or.inl (by omega))]
-  refine sp_ldr64 201 .x10 .x15 8#64 (spBssAddr P.L (P.L.reqBufBssOff + 8)) reqId.toBitVec
-    hInv200.running rfl hMem2.codeLoaded (by simp [h200_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 8)
-    (hMem2.canRead_bss (by omega)) hReqId2 ?_
-  apply srv_with_state; intro s202 hs202
-  have h202_mem : s202.cpu.mem = m2 := by rw [hs202]; rfl
-  have hInv202 : SpatialExecInv P ctx s202 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv200 (by rw [hs202]; exact hInv200.running) (h202_mem ▸ hMem2) (h202_mem ▸ hShm2)
-      (h202_mem ▸ hFds2) (by rw [hs202]; rfl) (by rw [hs202])
-      (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs202, readReg64_writeReg64_gpr])
-  have hw40 : s202.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 40)) 8 = true := hInv202.memOk.canWrite_bss (by omega)
-  let m3 := s202.cpu.mem.write64 (spBssAddr P.L (P.L.reqBufBssOff + 40)) reqId.toBitVec
-  rcases spExecInv_writeResp64 hInv202 (off := 40) (by omega) reqId.toBitVec with ⟨hMem3, hShm3, hFds3, _, hShmRd3⟩
-  refine sp_str64 202 .x10 .x15 0x28#64 (spBssAddr P.L (P.L.reqBufBssOff + 40)) reqId.toBitVec
-    hInv202.running (by rw [hs202]; rfl) hInv202.memOk.codeLoaded
-    (by rw [hs202]; simp [readReg64_writeReg64_gpr, h200_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 40)
-    (by rw [hs202]; simp [readReg64_writeReg64_gpr]) hw40 ?_
-  apply srv_with_state; intro s203 hs203
-  have h203_mem : s203.cpu.mem = m3 := by rw [hs203]; rfl
-  have hInv203 : SpatialExecInv P ctx s203 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv202 (by rw [hs203]; exact hInv202.running) (h203_mem ▸ hMem3) (h203_mem ▸ hShm3)
-      (h203_mem ▸ hFds3) (by rw [hs203]; rfl) (by rw [hs203]) (fun _ _ => by rw [hs203]; rfl)
-  have hw48 : s203.cpu.mem.canWrite (spBssAddr P.L (P.L.reqBufBssOff + 48)) 4 = true := hInv203.memOk.canWrite_bss (by omega)
-  let m4 := s203.cpu.mem.write32 (spBssAddr P.L (P.L.reqBufBssOff + 48)) shmSlotIdx.toBitVec
-  rcases spExecInv_writeResp32 hInv203 (off := 48) (by omega) shmSlotIdx.toBitVec with ⟨hMem4, hShm4, hFds4, _, hShmRd4⟩
-  refine sp_str32 203 .x9 .x15 0x30#64 (spBssAddr P.L (P.L.reqBufBssOff + 48)) shmSlotIdx.toBitVec
-    hInv203.running (by rw [hs203]; rfl) hInv203.memOk.codeLoaded
-    (by rw [hs203, hs202]; simp [readReg64_writeReg64_gpr, h200_x15]; exact spBssAddr_add P.L P.L.reqBufBssOff 48)
-    (by rw [hs203, hs202]; simp [readReg64_writeReg64_gpr, h200_x9]) hw48 ?_
-  refine sp_b 204 219 0x3c#64 hInv203.running rfl hMem4.codeLoaded ?_
+  apply srv_with_state; intro s199 hs199
+  have hInv199 : SpatialExecInv P ctx s199 P.L.numSlots shmBase :=
+    spatialExecInv_of_unchanged hInv (by rw [hs199]; exact hInv.running) (by rw [hs199]; rfl) (by rw [hs199]; rfl)
+      (by rw [hs199]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs199, readReg64_writeReg64_gpr])
+  refine sp_store_resp20_run 199 9#5 TAG_SLOT_DONE shmSlotIdx reqId (by decide) hInv199 (by rw [hs199]; rfl)
+    (by rw [hs199]; simp [readReg64_writeReg64_gpr, hx15]) (by rw [hs199]; simp [readReg64_writeReg64_gpr]; rfl)
+    (by rw [hs199]; simp [readReg64_writeReg64_gpr, hx9]) (by rw [hs199]; exact hReqId)
+    (by decide) rfl rfl rfl rfl rfl ?_
+  intro s204 hInv204 hPc204 hx15_204 hOs204 hDev204 hShm204 hResp204
+  refine sp_b 204 219 0x3c#64 hInv204.running hPc204 hInv204.memOk.codeLoaded ?_
   apply srv_with_state; intro s219 hs219
-  have h219_mem : s219.cpu.mem = m4 := by rw [hs219]; rfl
-  have h219_inv : SpatialExecInv P ctx s219 P.L.numSlots shmBase :=
-    spatialExecInv_of_mem_change hInv203 (by rw [hs219]; exact hInv203.running) (h219_mem ▸ hMem4) (h219_mem ▸ hShm4)
-      (h219_mem ▸ hFds4) (by rw [hs219]; rfl) (by rw [hs219]) (fun _ _ => by rw [hs219]; rfl)
-  have h219_resp : s219.cpu.mem.readBytes (spBssAddr P.L (P.L.reqBufBssOff + 32)) 20 =
-      encodeVaneResponse (.slotDone reqId shmSlotIdx) := by
-    rw [h219_mem]; simpa [m4, m3, m2, m1, h203_mem, h202_mem, h200_mem, spBssAddr_add, encodeVaneResponse] using
-      sp_write_resp20_readBytes s.cpu.mem (spBssAddr P.L (P.L.reqBufBssOff + 32)) TAG_SLOT_DONE shmSlotIdx reqId
-  refine sp_send_resp_20_run h219_inv (by rw [hs219]; rfl)
-    (by rw [hs219, hs203, hs202]; simp [readReg64_writeReg64_gpr, h200_x15]) h219_resp ?_
+  have hInv219 : SpatialExecInv P ctx s219 P.L.numSlots shmBase :=
+    spatialExecInv_of_unchanged hInv204 (by rw [hs219]; exact hInv204.running) (by rw [hs219]; rfl)
+      (by rw [hs219]; rfl) (by rw [hs219]) (fun _ _ => by rw [hs219]; rfl)
+  refine sp_send_resp_20_run (respBytes := encodeVaneResponse (.slotDone reqId shmSlotIdx))
+    hInv219 (by rw [hs219]; rfl) (by rw [hs219]; exact hx15_204)
+    (by rw [hs219]; exact hResp204) ?_
   intro s' hInv' hPc' hMem' hFs' hAne' ⟨ev, hTr', hOut', hErr'⟩
-  have hShmUnch : shmUnchanged s s' :=
-    sp_shmUnchanged_of_readBytes hInv hInv' fun k hk => by
-      rw [hMem', h219_mem, hShmRd4 k hk, h203_mem, hShmRd3 k hk, h202_mem, hShmRd2 k hk, h200_mem, hShmRd1 k hk]
-  exact hcont s' hInv' hPc' (hFs'.trans (by rw [hs219, hs203, hs202, hs200]; rfl))
-    (hAne'.trans (by rw [hs219, hs203, hs202, hs200])) hShmUnch
-    ⟨ev, by rw [hTr', hs219, hs203, hs202, hs200]; rfl, hOut', hErr'⟩
+  have hShm' := sp_shmUnchanged_trans hInv hInv204
+    (sp_shmUnchanged_trans hInv hInv199 (sp_shmUnchanged_of_readBytes hInv hInv199 fun _ _ => by rw [hs199]; rfl) hShm204)
+    (sp_shmUnchanged_of_readBytes hInv204 hInv' fun _ _ => by rw [hMem', hs219]; rfl)
+  have hOs219 : s219.cpu.os = s.cpu.os := by rw [hs219]; change s204.cpu.os = _; rw [hOs204, hs199]; rfl
+  exact hcont s' hInv' hPc' (by rw [hFs', hOs219]) (by rw [hAne', hs219, hDev204, hs199]) hShm'
+    ⟨ev, by rw [hTr', hOs219], hOut', hErr'⟩
 
 private theorem sp_readBytes16_parts {m : Arm64.Memory} {base : BitVec 64} {hdr : VanePacketHeader}
     (hr : m.readBytes base 16 = encodePacketHeader hdr) :
     m.read32 base = hdr.tag.toBitVec ∧ m.read64 (base + 8#64) = hdr.reqId.toBitVec := by
-  have ha8 : base + 4#64 + 4#64 = base + 8#64 := by rw [BitVec.add_assoc]; rfl
   have hsp : m.readBytes base 16 = (m.readBytes base 4 ++ m.readBytes (base + 4#64) 4) ++ m.readBytes (base + 8#64) 8 := by
     rw [show (16 : Nat) = 4 + 12 by decide, readBytes_append_split, show (12 : Nat) = 4 + 8 by decide, readBytes_append_split,
-        show (BitVec.ofNat 64 4) = 4#64 from rfl, ha8, List.append_assoc]
+        show (BitVec.ofNat 64 4) = 4#64 from rfl, show base + 4#64 + 4#64 = base + 8#64 by rw [BitVec.add_assoc]; rfl, List.append_assoc]
   have htag4 : m.readBytes base 4 = encodeU32LE hdr.tag := by
     have h := congrArg (List.take 4) hr
     rw [hsp, List.append_assoc, List.take_append_of_le_length (by rw [readBytes_len]; omega),

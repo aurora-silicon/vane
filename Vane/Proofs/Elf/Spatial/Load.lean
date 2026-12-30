@@ -2,25 +2,25 @@ module
 
 public import Vane.Proofs.Elf.Spatial.Loader
 import Vane.Proofs.Elf.Spatial.Leaf
+import Vane.Proofs.Elf.Core.LeafMem
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.Server.LoadLoop
 import Vane.Proofs.Elf.Server.Rodata
-import Vane.Proofs.Elf.Core.SyscallRules
 import all Vane.Proofs.Elf.Spatial.Loader
 import all Vane.Sections
 
 public section
 
 /-!
-# Spatially Tiled `VaneServer` Startup Load Loop & Close Loop (`Vane.Proofs.Elf.SpatialServerLoad`)
+# Spatially Tiled `VaneServer` Startup Load Loop (`Vane.Proofs.Elf.SpatialServerLoad`)
 
 Proves:
 1. Phase 0 config loads (`sp_startup_open_run`, `pcAt 0 → 9`).
 2. `SpPreMmapInv` and Phase 1 load loop (`sp_load_loop_run`, `pcAt 9 → 45`), opening
    `/dev/accel/accel0`, zeroing `H16LoadExtArgs` via `fn_memzero8`, and invoking
-   `IOCTL_ANE_H16_LOAD_EXT` once per spatial tile program slot.
-3. Shutdown ANE fd close loop (`sp_close_fds_loop_run`, `pcAt 246 → 254`).
+   `IOCTL_ANE_H16_LOAD_EXT` once per spatial tile program slot, delegating load-arg
+   readout, section readout, and `writeH16LoadExtSurfaceInfo` framing to `Core.LeafMem`.
 -/
 
 namespace Vane.Proofs.Elf.SpatialServerLoad
@@ -40,7 +40,6 @@ open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
-open Vane.Proofs.Elf.SyscallRules
 open Vane.Proofs.Elf.ServerStepComb
 open Vane.Proofs.Elf.ServerSyscalls
 open Vane.Proofs.Elf.ServerLoadLoop
@@ -53,7 +52,7 @@ open Vane.Proofs.Elf.SpatialServerLoader
 open Vane.Proofs.Elf.SpatialServerLeaf
 
 -- ============================================================================
--- 1. `.bss` / `.rodata` Helpers for `H16_LOAD_EXT`
+-- 1. `.bss` / `.rodata` Helpers for `H16_LOAD_EXT` (via `Core.LeafMem`)
 -- ============================================================================
 
 private theorem spRead8_write64_outside_bss {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
@@ -80,9 +79,7 @@ private theorem spRodata_userRangeOk {chain buf srv} (L : SpatialServerLayout ch
   have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
   have hSeg1 : SEG0_VADDR + L.seg0Len ≤ L.seg1Vaddr := by rw [L.seg1Vaddr_eq]; exact alignUp_ge _ _
   have hSeg0 : SEG0_VADDR = 0x400000 := rfl
-  unfold userRangeOk rodataAddr
-  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  simp; omega
+  unfold userRangeOk rodataAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; simp; omega
 
 private theorem spBss_userRangeOk {chain buf srv} (L : SpatialServerLayout chain buf srv)
     {off len : Nat} (hfit : off + len ≤ L.seg1MemSz) :
@@ -91,76 +88,18 @@ private theorem spBss_userRangeOk {chain buf srv} (L : SpatialServerLayout chain
   have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
   have hSeg1 : SEG0_VADDR + L.seg0Len ≤ L.seg1Vaddr := by rw [L.seg1Vaddr_eq]; exact alignUp_ge _ _
   have hSeg0 : SEG0_VADDR = 0x400000 := rfl
-  unfold userRangeOk spBssAddr
-  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  simp; omega
-
-private theorem spMemOk_writeU32s {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
-    {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (h : SpatialMemOk P ctx m)
-    {base : BitVec 64} (ws : List (BitVec 32)) (hw : m.canWrite base (4 * ws.length) = true) :
-    SpatialMemOk P ctx (writeU32List m base ws) ∧ ∀ a, (writeU32List m base ws).perm a = m.perm a := by
-  induction ws generalizing m base with
-  | nil => exact ⟨h, fun _ => rfl⟩
-  | cons w rest ih =>
-    have hlen : 4 * (w :: rest).length = 4 + 4 * rest.length := by simp; omega
-    have h4 : m.canWrite base 4 = true := by
-      simpa using canWrite_subrange (len := 4 * (w :: rest).length) hw (off := 0) (sub := 4) (by simp; omega)
-    have hr : m.canWrite (base + 4#64) (4 * rest.length) = true :=
-      canWrite_subrange (len := 4 * (w :: rest).length) hw (off := 4) (sub := 4 * rest.length) (by omega)
-    have hp : ∀ a, (m.write32 base w).perm a = m.perm a := fun _ => by unfold Mem.write32; simp only [write8_perm]
-    have hrec := ih (h.write32 w h4) (by rw [canWrite_eq_of_perm_eq hp]; exact hr)
-    exact ⟨hrec.1, fun a => (hrec.2 a).trans (hp a)⟩
-
-private theorem spMemOk_writeU64s {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
-    {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (h : SpatialMemOk P ctx m)
-    {base : BitVec 64} (ws : List (BitVec 64)) (hw : m.canWrite base (8 * ws.length) = true) :
-    SpatialMemOk P ctx (writeU64List m base ws) ∧ ∀ a, (writeU64List m base ws).perm a = m.perm a := by
-  induction ws generalizing m base with
-  | nil => exact ⟨h, fun _ => rfl⟩
-  | cons w rest ih =>
-    have hlen : 8 * (w :: rest).length = 8 + 8 * rest.length := by simp; omega
-    have h8 : m.canWrite base 8 = true := by
-      simpa using canWrite_subrange (len := 8 * (w :: rest).length) hw (off := 0) (sub := 8) (by simp; omega)
-    have hr : m.canWrite (base + 8#64) (8 * rest.length) = true :=
-      canWrite_subrange (len := 8 * (w :: rest).length) hw (off := 8) (sub := 8 * rest.length) (by omega)
-    have hp : ∀ a, (m.write64 base w).perm a = m.perm a := fun _ => by unfold Mem.write64; simp only [write8_perm]
-    have hrec := ih (h.write64 w h8) (by rw [canWrite_eq_of_perm_eq hp]; exact hr)
-    exact ⟨hrec.1, fun a => (hrec.2 a).trans (hp a)⟩
+  unfold userRangeOk spBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; simp; omega
 
 private theorem spMemOk_writeLoadExtInfo {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (h : SpatialMemOk P ctx m)
     {argPtr : BitVec 64} (surfaces : Array ValidatedSurface)
     (hw : m.canWrite argPtr H16_LOAD_EXT_ARGS_SIZE = true) :
     SpatialMemOk P ctx (writeH16LoadExtSurfaceInfo m argPtr surfaces) ∧
-    ∀ a, (writeH16LoadExtSurfaceInfo m argPtr surfaces).perm a = m.perm a := by
-  unfold writeH16LoadExtSurfaceInfo; dsimp only []
-  let p1 := (surfaces.toList.take ANE_MAX_SURFACES).map (fun s => BitVec.ofNat 64 s.span.toNat) ++
-    List.replicate (ANE_MAX_SURFACES - ((surfaces.toList.take ANE_MAX_SURFACES).map fun s => BitVec.ofNat 64 s.span.toNat).length) 0#64
-  let p2 := (surfaces.toList.take ANE_MAX_SURFACES).map (fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat) ++
-    List.replicate (ANE_MAX_SURFACES - ((surfaces.toList.take ANE_MAX_SURFACES).map fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat).length) 0#32
-  let p3 := ((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map (fun s => BitVec.ofNat 64 s.span.toNat) ++
-    List.replicate (ANE_MAX_SURFACES_EXT - (((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map fun s => BitVec.ofNat 64 s.span.toNat).length) 0#64
-  let p4 := ((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map (fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat) ++
-    List.replicate (ANE_MAX_SURFACES_EXT - (((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat).length) 0#32
-  have h1 := h.write32 (BitVec.ofNat 32 surfaces.toList.length) (canWrite_subrange hw (off := 0x20) (sub := 4) (by decide))
-  have hp1 : ∀ a, (m.write32 (argPtr + 0x20#64) (BitVec.ofNat 32 surfaces.toList.length)).perm a = m.perm a :=
-    fun _ => by unfold Mem.write32; simp only [write8_perm]
-  obtain ⟨h2, hp2⟩ := spMemOk_writeU64s h1 p1 (by
-    rw [canWrite_eq_of_perm_eq hp1, show 8 * p1.length = 32 by simp [p1, ANE_MAX_SURFACES]; omega]
-    exact canWrite_subrange hw (off := 0x28) (sub := 32) (by decide))
-  have hp2' : ∀ a, _ = m.perm a := fun a => (hp2 a).trans (hp1 a)
-  obtain ⟨h3, hp3⟩ := spMemOk_writeU32s h2 p2 (by
-    rw [canWrite_eq_of_perm_eq hp2', show 4 * p2.length = 16 by simp [p2, ANE_MAX_SURFACES]; omega]
-    exact canWrite_subrange hw (off := 0x48) (sub := 16) (by decide))
-  have hp3' : ∀ a, _ = m.perm a := fun a => (hp3 a).trans (hp2' a)
-  obtain ⟨h4, hp4⟩ := spMemOk_writeU64s h3 p3 (by
-    rw [canWrite_eq_of_perm_eq hp3', show 8 * p3.length = 96 by simp [p3, ANE_MAX_SURFACES_EXT]; omega]
-    exact canWrite_subrange hw (off := 0x58) (sub := 96) (by decide))
-  have hp4' : ∀ a, _ = m.perm a := fun a => (hp4 a).trans (hp3' a)
-  obtain ⟨h5, hp5⟩ := spMemOk_writeU32s h4 p4 (by
-    rw [canWrite_eq_of_perm_eq hp4', show 4 * p4.length = 48 by simp [p4, ANE_MAX_SURFACES_EXT]; omega]
-    exact canWrite_subrange hw (off := 0xb8) (sub := 48) (by decide))
-  exact ⟨h5, fun a => (hp5 a).trans (hp4' a)⟩
+    (∀ a, (writeH16LoadExtSurfaceInfo m argPtr surfaces).perm a = m.perm a) ∧
+    (∀ a, (∀ k < H16_LOAD_EXT_ARGS_SIZE, a ≠ argPtr + BitVec.ofNat 64 k) →
+      (writeH16LoadExtSurfaceInfo m argPtr surfaces).read8 a = m.read8 a) := by
+  obtain ⟨hf, hout⟩ := Vane.Proofs.Elf.Core.LeafMem.memFramePreserved_writeLoadExtInfo surfaces hw
+  exact ⟨h.of_perm_meta_frozen hf.1 hf.2.1 hf.2.2, hf.2.1, hout⟩
 
 private theorem spRodata_read32 {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (hmem : SpatialMemOk P ctx m)
@@ -186,16 +125,12 @@ private theorem spRodata_read32 {chain vt buf srv} {P : SpatialServerPlan chain 
   by_cases h1 : i < 8
   · simp [h1, hmask i h1]
   · by_cases h2 : i < 16
-    · have ha : i - 8 < 8 := by omega
-      simp [h1, ha, hmask (i - 8) ha, show 8 + (i - 8) = i by omega]
+    · simp [h1, show i - 8 < 8 by omega, hmask (i - 8) (by omega), show 8 + (i - 8) = i by omega]
     · by_cases h3 : i < 24
-      · have ha : ¬(i - 8 < 8) := by omega
-        have hb : i - 8 - 8 < 8 := by omega
-        simp [h1, ha, hb, hmask (i - 8 - 8) hb, show 16 + (i - 8 - 8) = i by omega]
-      · have ha : ¬(i - 8 < 8) := by omega
-        have hb : ¬(i - 8 - 8 < 8) := by omega
-        have hc : i - 8 - 8 - 8 < 8 := by omega
-        simp [h1, ha, hb, hc, hmask (i - 8 - 8 - 8) hc, show 24 + (i - 8 - 8 - 8) = i by omega]
+      · simp [h1, show ¬(i - 8 < 8) by omega, show i - 8 - 8 < 8 by omega,
+          hmask (i - 8 - 8) (by omega), show 16 + (i - 8 - 8) = i by omega]
+      · simp [h1, show ¬(i - 8 < 8) by omega, show ¬(i - 8 - 8 < 8) by omega,
+          show i - 8 - 8 - 8 < 8 by omega, hmask (i - 8 - 8 - 8) (by omega), show 24 + (i - 8 - 8 - 8) = i by omega]
 
 private theorem spRodata_read_slotEntry {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (hmem : SpatialMemOk P ctx m)
@@ -260,66 +195,36 @@ private theorem spReadLoadSections_of_slot {chain vt buf srv} {P : SpatialServer
   rcases P.L.slot_blobs_at k hkS hkH with ⟨_, hGenSz, hOpSz, hProcSz, hTpropSz, _, hGenAt, hOpAt, hProcAt, hTpropAt, hSecAt⟩
   rcases (P.prog_valid k hk).1 with ⟨_, _, _, _, _, _, _, _, hGenV, hOpV, hProcV, hTpropV, _⟩
   have hSeg0Len : srv.elfBytes.length = P.L.seg0Len := by rw [P.L.elfBytes_eq, baBytes_length, P.L.buf_size]
-  have hSecLen : (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
+  let secEntries : List (Nat × Nat × Nat) :=
+    [(1, lay.genSize, SEG0_VADDR + lay.genOff), (2, lay.opSize, SEG0_VADDR + lay.opOff),
+     (3, lay.procSize, SEG0_VADDR + lay.procOff), (4, lay.tpropSize, SEG0_VADDR + lay.tpropOff)]
+  have hSecFlat : h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
       h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff) ++
       h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff) ++
-      h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)).length = 64 := rfl
+      h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff) =
+      secEntries.flatMap (fun t => h16SectionBytes t.1 t.2.1 t.2.2) := by
+    simp only [secEntries, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc]
+  have hSecAtF : BytesAt srv.elfBytes lay.secTableOff (secEntries.flatMap (fun t => h16SectionBytes t.1 t.2.1 t.2.2)) :=
+    hSecFlat ▸ hSecAt
+  have hSecLen : (secEntries.flatMap (fun t => h16SectionBytes t.1 t.2.1 t.2.2)).length = 64 := rfl
   have hSecRng : userRangeOk (rodataAddr lay.secTableOff) (4 * H16_SECTION_SIZE) = true :=
-    spRodata_userRangeOk P.L (by have := hSecAt.1; rw [hSeg0Len, hSecLen] at this; unfold H16_SECTION_SIZE; omega)
+    spRodata_userRangeOk P.L (by have := hSecAtF.1; rw [hSeg0Len, hSecLen] at this; unfold H16_SECTION_SIZE; omega)
   have hSecRd : m.canRead (rodataAddr lay.secTableOff) (4 * H16_SECTION_SIZE) = true := by
-    have hrb := (sp_seg0_bytesAt_mem hmem hSecAt).2.1; rw [hSecLen] at hrb; exact hrb
-  have hS0 : BytesAt srv.elfBytes lay.secTableOff (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff)) := by
-    have hs : BytesAt (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
-        h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff) ++
-        h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff) ++
-        h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)) 0
-        (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff)) := by
-      simp only [List.append_assoc]; exact (show BytesAt _ 0 _ from ⟨by simp, fun _ _ => by simp⟩).append_left
-    simpa using hSecAt.trans hs
-  have hS1 : BytesAt srv.elfBytes (lay.secTableOff + 16) (h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff)) := by
-    have hs : BytesAt (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
-        h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff) ++
-        h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff) ++
-        h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)) 16
-        (h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff)) := by
-      simpa [h16SectionBytes, u32NatBytesLE, u64BytesLE, List.append_assoc] using
-        (BytesAt.self_right (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff))
-          (h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff))).append_left
-          (b := h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff) ++
-                h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff))
-    exact hSecAt.trans hs
-  have hS2 : BytesAt srv.elfBytes (lay.secTableOff + 32) (h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff)) := by
-    have hs : BytesAt (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
-        h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff) ++
-        h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff) ++
-        h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)) 32
-        (h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff)) := by
-      simpa [h16SectionBytes, u32NatBytesLE, u64BytesLE, List.append_assoc] using
-        (BytesAt.self_right (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
-          h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff))
-          (h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff))).append_left
-          (b := h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff))
-    exact hSecAt.trans hs
-  have hS3 : BytesAt srv.elfBytes (lay.secTableOff + 48) (h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)) := by
-    have hs : BytesAt (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
-        h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff) ++
-        h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff) ++
-        h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)) 48
-        (h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff)) := by
-      simpa [h16SectionBytes, u32NatBytesLE, u64BytesLE, List.append_assoc] using
-        BytesAt.self_right (h16SectionBytes 1 lay.genSize (SEG0_VADDR + lay.genOff) ++
-          h16SectionBytes 2 lay.opSize (SEG0_VADDR + lay.opOff) ++
-          h16SectionBytes 3 lay.procSize (SEG0_VADDR + lay.procOff))
-          (h16SectionBytes 4 lay.tpropSize (SEG0_VADDR + lay.tpropOff))
-    exact hSecAt.trans hs
+    have hrb := (sp_seg0_bytesAt_mem hmem hSecAtF).2.1; rw [hSecLen] at hrb; exact hrb
+  have hS0 := hSecAtF.trans (flatMap_fixed_BytesAt secEntries (fun t => h16SectionBytes t.1 t.2.1 t.2.2) 16 (fun _ _ => rfl) 0 (by simp [secEntries]))
+  have hS1 := hSecAtF.trans (flatMap_fixed_BytesAt secEntries (fun t => h16SectionBytes t.1 t.2.1 t.2.2) 16 (fun _ _ => rfl) 1 (by simp [secEntries]))
+  have hS2 := hSecAtF.trans (flatMap_fixed_BytesAt secEntries (fun t => h16SectionBytes t.1 t.2.1 t.2.2) 16 (fun _ _ => rfl) 2 (by simp [secEntries]))
+  have hS3 := hSecAtF.trans (flatMap_fixed_BytesAt secEntries (fun t => h16SectionBytes t.1 t.2.1 t.2.2) 16 (fun _ _ => rfl) 3 (by simp [secEntries]))
   have hList : readH16Sections m (rodataAddr lay.secTableOff) 4 =
       [ { kind := 1#32, size := BitVec.ofNat 32 lay.genSize, dataPtr := rodataAddr lay.genOff },
         { kind := 2#32, size := BitVec.ofNat 32 lay.opSize, dataPtr := rodataAddr lay.opOff },
         { kind := 3#32, size := BitVec.ofNat 32 lay.procSize, dataPtr := rodataAddr lay.procOff },
         { kind := 4#32, size := BitVec.ofNat 32 lay.tpropSize, dataPtr := rodataAddr lay.tpropOff } ] := by
     simp only [readH16Sections, rodataAddr_add]
-    rw [spReadH16Section_of_bytesAt hmem hS0, spReadH16Section_of_bytesAt hmem hS1,
-        spReadH16Section_of_bytesAt hmem hS2, spReadH16Section_of_bytesAt hmem hS3]; rfl
+    rw [spReadH16Section_of_bytesAt hmem (by simpa using hS0),
+        spReadH16Section_of_bytesAt hmem (by simpa using hS1),
+        spReadH16Section_of_bytesAt hmem (by simpa using hS2),
+        spReadH16Section_of_bytesAt hmem (by simpa using hS3)]; rfl
   have hFind : ∀ (ba : ByteArray) (secOff secSz : Nat) (kind : BitVec 32),
       secSz = ba.size → SectionBytesValid ba → BytesAt srv.elfBytes secOff (baBytes ba) →
       ∀ (l : List H16Section),
@@ -328,94 +233,16 @@ private theorem spReadLoadSections_of_slot {chain vt buf srv} {P : SpatialServer
     intro ba secOff secSz kind hsz hv hat l hf
     obtain ⟨hrd, hcr, _⟩ := sp_seg0_bytesAt_mem hmem hat
     rw [baBytes_length] at hrd hcr
-    unfold findSectionByKind; rw [hf]; dsimp only []
-    rcases hv with ⟨hmin, hmax, hmod⟩
-    have hmax32 : ba.size < 2 ^ 32 := by unfold maxSectionSize at hmax; omega
-    have htoNat : (BitVec.ofNat 32 secSz).toNat = ba.size := by rw [hsz, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hmax32]
-    have hbad : (decide (ba.size < minSectionSize) || decide (ba.size > maxSectionSize) || ba.size % 4 != 0) = false := by
-      simp [show ¬(ba.size < minSectionSize) by omega, show ¬(ba.size > maxSectionSize) by omega, hmod]
-    have hrng : userRangeOk (rodataAddr secOff) ba.size = true :=
-      spRodata_userRangeOk P.L (by have := hat.1; rw [hSeg0Len, baBytes_length] at this; omega)
-    unfold rodataAddr at hrng ⊢
-    simp only [htoNat, hbad, hrng, hcr, Bool.not_true, Bool.or_false, Bool.false_eq_true, ↓reduceIte, hrd,
-      bytesToByteArray_baBytes]
+    exact Vane.Proofs.Elf.Core.LeafMem.findSectionByKind_of_readBytes hsz hv
+      (by have := hv.2.1; unfold maxSectionSize at this; omega)
+      (spRodata_userRangeOk P.L (by have := hat.1; rw [hSeg0Len, baBytes_length] at this; omega))
+      hcr (by unfold rodataAddr; rw [hrd, bytesToByteArray_baBytes]) hf
   refine ⟨hSecRng, hSecRd, ?_⟩
   unfold readLoadSections; rw [hList]
   rw [hFind vh.sections.generic lay.genOff lay.genSize SECTION_GENERIC hGenSz hGenV hGenAt _ rfl,
       hFind vh.sections.operation lay.opOff lay.opSize SECTION_OPERATION hOpSz hOpV hOpAt _ rfl,
       hFind vh.sections.procedure lay.procOff lay.procSize SECTION_PROCEDURE hProcSz hProcV hProcAt _ rfl,
       hFind vh.sections.textProperties lay.tpropOff lay.tpropSize SECTION_TEXT_PROPERTIES hTpropSz hTpropV hTpropAt _ rfl]
-
-private theorem spReadH16LoadExtArgs_populated {chain vt buf srv} (P : SpatialServerPlan chain vt buf srv)
-    {m : Arm64.Memory} {off : Nat} (hbound : off + 248 ≤ P.L.seg1MemSz)
-    (hzero : ∀ k < 248, m.read8 (spBssAddr P.L (off + k)) = 0#8)
-    (hwxPtr hwxSize sectionsPtr : BitVec 64) :
-    let base := spBssAddr P.L off
-    let m4 := (((m.write64 base hwxPtr).write64 (base + 8#64) hwxSize).write64
-      (base + 16#64) sectionsPtr).write64 (base + 24#64) 4#64
-    let args := readH16LoadExtArgs m4 base
-    args.hwxPtr = hwxPtr ∧ args.hwxSize = hwxSize ∧ args.sectionsPtr = sectionsPtr ∧
-    args.sectionCount = SECTIONS_COUNT ∧ args.flags = 0#32 ∧
-    args.bankCount = 0#8 ∧ args.reserved = [0#8, 0#8, 0#8] ∧
-    args.externalSurfacesPtr = 0#64 ∧ args.externalSurfaceCount = 0#32 ∧ args.externalPad = 0#32 := by
-  intro base m4 args
-  have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have hbase : base = BitVec.ofNat 64 (P.L.seg1Vaddr + off) := rfl
-  have hb8 : base + 8#64 = BitVec.ofNat 64 (P.L.seg1Vaddr + off + 8) := spBssAddr_add P.L off 8
-  have hb16 : base + 16#64 = BitVec.ofNat 64 (P.L.seg1Vaddr + off + 16) := spBssAddr_add P.L off 16
-  have hb24 : base + 24#64 = BitVec.ofNat 64 (P.L.seg1Vaddr + off + 24) := spBssAddr_add P.L off 24
-  have htail8 : ∀ k, 32 ≤ k → k < 248 → m4.read8 (base + BitVec.ofNat 64 k) = 0#8 := by
-    intro k hk1 hk2; rw [spBssAddr_add]
-    have hm4 : m4 = (((m.write64 (BitVec.ofNat 64 (P.L.seg1Vaddr + off)) hwxPtr).write64
-        (BitVec.ofNat 64 (P.L.seg1Vaddr + off + 8)) hwxSize).write64
-        (BitVec.ofNat 64 (P.L.seg1Vaddr + off + 16)) sectionsPtr).write64
-        (BitVec.ofNat 64 (P.L.seg1Vaddr + off + 24)) 4#64 := by
-      simp only [m4]; rw [hb8, hb16, hb24, hbase]
-    rw [hm4]
-    rw [read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega))]
-    exact hzero k hk2
-  have hTail64 : ∀ k, 32 ≤ k → k + 8 ≤ 248 → m4.read64 (base + BitVec.ofNat 64 k) = 0#64 := by
-    intro k hk1 hk2; unfold Mem.read64
-    have ha : ∀ j < 8, base + BitVec.ofNat 64 k + BitVec.ofNat 64 j = base + BitVec.ofNat 64 (k + j) :=
-      fun j _ => by rw [BitVec.add_assoc, bv64_add_ofNat]
-    rw [ha 0 (by omega), ha 1 (by omega), ha 2 (by omega), ha 3 (by omega),
-        ha 4 (by omega), ha 5 (by omega), ha 6 (by omega), ha 7 (by omega),
-        htail8 (k + 0) (by omega) (by omega), htail8 (k + 1) (by omega) (by omega),
-        htail8 (k + 2) (by omega) (by omega), htail8 (k + 3) (by omega) (by omega),
-        htail8 (k + 4) (by omega) (by omega), htail8 (k + 5) (by omega) (by omega),
-        htail8 (k + 6) (by omega) (by omega), htail8 (k + 7) (by omega) (by omega)]; rfl
-  have hTail32 : ∀ k, 32 ≤ k → k + 4 ≤ 248 → m4.read32 (base + BitVec.ofNat 64 k) = 0#32 := by
-    intro k hk1 hk2; unfold Mem.read32
-    have ha : ∀ j < 4, base + BitVec.ofNat 64 k + BitVec.ofNat 64 j = base + BitVec.ofNat 64 (k + j) :=
-      fun j _ => by rw [BitVec.add_assoc, bv64_add_ofNat]
-    rw [ha 0 (by omega), ha 1 (by omega), ha 2 (by omega), ha 3 (by omega),
-        htail8 (k + 0) (by omega) (by omega), htail8 (k + 1) (by omega) (by omega),
-        htail8 (k + 2) (by omega) (by omega), htail8 (k + 3) (by omega) (by omega)]; rfl
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · simp only [args, readH16LoadExtArgs, m4]; rw [hb8, hb16, hb24, hbase]
-    rw [read64_write64_disjoint _ _ (by omega) (by omega) (by omega),
-        read64_write64_disjoint _ _ (by omega) (by omega) (by omega),
-        read64_write64_disjoint _ _ (by omega) (by omega) (by omega), read64_write64_self]
-  · simp only [args, readH16LoadExtArgs, m4]; rw [hb8, hb16, hb24, hbase]
-    rw [read64_write64_disjoint _ _ (by omega) (by omega) (by omega),
-        read64_write64_disjoint _ _ (by omega) (by omega) (by omega), read64_write64_self]
-  · simp only [args, readH16LoadExtArgs, m4]; rw [hb8, hb16, hb24, hbase]
-    rw [read64_write64_disjoint _ _ (by omega) (by omega) (by omega), read64_write64_self]
-  · simp only [args, readH16LoadExtArgs, m4]; rw [read32_write64_lo]; rfl
-  · simp only [args, readH16LoadExtArgs, m4]
-    have h28 : base + 28#64 = base + 24#64 + 4#64 := by rw [BitVec.add_assoc]; rfl
-    rw [h28, read32_write64_hi]; rfl
-  · exact htail8 36 (by omega) (by omega)
-  · simp only [args, readH16LoadExtArgs, Mem.readBytes]
-    have h38 : base + 37#64 + 1#64 = base + BitVec.ofNat 64 38 := by rw [BitVec.add_assoc]; rfl
-    have h39 : base + 37#64 + 1#64 + 1#64 = base + BitVec.ofNat 64 39 := by simp [BitVec.add_assoc]
-    rw [h39, h38, htail8 37 (by omega) (by omega), htail8 38 (by omega) (by omega), htail8 39 (by omega) (by omega)]
-  · exact hTail64 232 (by omega) (by omega)
-  · exact hTail32 240 (by omega) (by omega)
-  · exact hTail32 244 (by omega) (by omega)
 
 -- ============================================================================
 -- 2. `SpPreMmapInv`, Phase 0 (`pcAt 0 → 9`), & Phase 1 Load Loop (`pcAt 9 → 45`)
@@ -669,8 +496,7 @@ private theorem spLoadLoop_populate_args {target : TaskStream.Target} {chain vt 
   have hS8 := (spRodata_read_slotEntry hmemA1 hkS).2.1
   refine sp_ldr64 29 .x9 .x26 8#64 (rodataAddr (P.L.slotTableOff + 32 * k + 8)) (BitVec.ofNat 64 lay.hwxSize)
     hrun rfl hmemA1.codeLoaded (by simp [readReg64_writeReg64_gpr, hx26, rodataAddr_add]) hS8.2 hS8.1 ?_
-  have hwA8 : mA1.canWrite (spBssAddr P.L P.L.loadArgsBssOff + 8#64) 8 = true := by
-    rw [spBssAddr_add]; exact hmemA1.canWrite_bss (by omega)
+  have hwA8 : mA1.canWrite (spBssAddr P.L P.L.loadArgsBssOff + 8#64) 8 = true := by rw [spBssAddr_add]; exact hmemA1.canWrite_bss (by omega)
   let mA2 := mA1.write64 (spBssAddr P.L P.L.loadArgsBssOff + 8#64) (BitVec.ofNat 64 lay.hwxSize)
   have hmemA2 : SpatialMemOk P ctx mA2 := hmemA1.write64 _ hwA8
   refine sp_str64 30 .x9 .x23 8#64 (spBssAddr P.L P.L.loadArgsBssOff + 8#64) (BitVec.ofNat 64 lay.hwxSize)
@@ -678,15 +504,13 @@ private theorem spLoadLoop_populate_args {target : TaskStream.Target} {chain vt 
   have hS16 := (spRodata_read_slotEntry hmemA2 hkS).2.2
   refine sp_ldr64 31 .x9 .x26 16#64 (rodataAddr (P.L.slotTableOff + 32 * k + 16)) (rodataAddr lay.secTableOff)
     hrun rfl hmemA2.codeLoaded (by simp [readReg64_writeReg64_gpr, hx26, rodataAddr_add]) hS16.2 hS16.1 ?_
-  have hwA16 : mA2.canWrite (spBssAddr P.L P.L.loadArgsBssOff + 16#64) 8 = true := by
-    rw [spBssAddr_add]; exact hmemA2.canWrite_bss (by omega)
+  have hwA16 : mA2.canWrite (spBssAddr P.L P.L.loadArgsBssOff + 16#64) 8 = true := by rw [spBssAddr_add]; exact hmemA2.canWrite_bss (by omega)
   let mA3 := mA2.write64 (spBssAddr P.L P.L.loadArgsBssOff + 16#64) (rodataAddr lay.secTableOff)
   have hmemA3 : SpatialMemOk P ctx mA3 := hmemA2.write64 _ hwA16
   refine sp_str64 32 .x9 .x23 16#64 (spBssAddr P.L P.L.loadArgsBssOff + 16#64) (rodataAddr lay.secTableOff)
     hrun rfl hmemA2.codeLoaded (by simp [readReg64_writeReg64_gpr, hx23]) (by simp [readReg64_writeReg64_gpr]) hwA16 ?_
   refine sp_movz 33 .x9 4#16 0 4#64 hrun rfl hmemA3.codeLoaded ?_
-  have hwA24 : mA3.canWrite (spBssAddr P.L P.L.loadArgsBssOff + 24#64) 8 = true := by
-    rw [spBssAddr_add]; exact hmemA3.canWrite_bss (by omega)
+  have hwA24 : mA3.canWrite (spBssAddr P.L P.L.loadArgsBssOff + 24#64) 8 = true := by rw [spBssAddr_add]; exact hmemA3.canWrite_bss (by omega)
   let mA4 := mA3.write64 (spBssAddr P.L P.L.loadArgsBssOff + 24#64) 4#64
   have hmemA4 : SpatialMemOk P ctx mA4 := hmemA3.write64 _ hwA24
   refine sp_str64 34 .x9 .x23 24#64 (spBssAddr P.L P.L.loadArgsBssOff + 24#64) 4#64
@@ -758,7 +582,8 @@ theorem sp_load_loop_run {target : TaskStream.Target} {chain vt buf srv}
     have hPreL_memEq : sPreL.cpu.mem = mA4 := by rw [hsPreL]; exact hA4_memEq
     have hPreL_osEq : sPreL.cpu.os = sZ.cpu.os := by rw [hsPreL]; exact hA4_os
     have hPreL_devEq : sPreL.dev = sZ.dev := by rw [hsPreL]; exact hA4_dev
-    rcases spReadH16LoadExtArgs_populated P (off := P.L.loadArgsBssOff) (by omega) hZ_zero
+    rcases Vane.Proofs.Elf.Core.LeafMem.readH16LoadExtArgs_populated (base := spBssAddr P.L P.L.loadArgsBssOff)
+      (fun j hj => by rw [spBssAddr_add]; exact hZ_zero j hj)
       (rodataAddr lay.hwxOff) (BitVec.ofNat 64 lay.hwxSize) (rodataAddr lay.secTableOff) with
       ⟨hAp1, hAp2, hAp3, hAp4, hAp5, hAp6, hAp7, hAp8, hAp9, hAp10⟩
     rcases P.L.slot_blobs_at k hkS hkH with ⟨hHwxSzEq, _, _, _, _, hHwxAt, _, _, _, _, _⟩
@@ -789,8 +614,7 @@ theorem sp_load_loop_run {target : TaskStream.Target} {chain vt buf srv}
         rw [hs0] at ha; rw [hs1] at hb; cases ha; cases hb; rfl
       | [] | [_] | _ :: _ :: _ :: _ => simp [hl] at hlen
     have hOut1 : vh.info.surfaces.toList.foldl (fun n sf => if sf.direction == .output then n + 1 else n) 0 = 1 := by
-      rw [hSurfList]
-      rcases hDirs with ⟨_, hd0, hd1, _⟩ | ⟨_, hd0, hd1, _⟩ <;> simp [hd0, hd1] <;> decide
+      rw [hSurfList]; rcases hDirs with ⟨_, hd0, hd1, _⟩ | ⟨_, hd0, hd1, _⟩ <;> simp [hd0, hd1] <;> decide
     have hMaxFileLt : maxFileSize < 2 ^ 64 := by decide
     have hHwxSzToNat : (BitVec.ofNat 64 lay.hwxSize).toNat = vh.hwx.size := by
       rw [hHwxSzEq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
@@ -815,8 +639,7 @@ theorem sp_load_loop_run {target : TaskStream.Target} {chain vt buf srv}
       hPreL_run hPreL_pc (hPreL_pc ▸ (hPreL_memEq ▸ hmemA4).codeLoaded.fetch 40 (by decide))
       (by rw [hsPreL]; simp [readReg64_writeReg64_gpr])
       (by rw [hPreL_x0]; exact hFdNonneg) (by rw [hPreL_x0]; exact hFdZE)
-      (by rw [hPreL_osEq, hZ_os]; unfold isAneFd
-          simp [AsmCore.LinuxOsState.setFs, AsmCore.FsState.setFd]; decide)
+      (by rw [hPreL_osEq, hZ_os]; unfold isAneFd; simp [AsmCore.LinuxOsState.setFs, AsmCore.FsState.setFd]; decide)
       (by rw [hsPreL]; simp [readReg64_writeReg64_gpr]; decide)
       (by rw [hsPreL]; simp [readReg64_writeReg64_gpr])
       (by rw [hPreL_devEq, hZ_dev]; simp [VaneDeviceState.setAne, AneDeviceState.setSlot])
@@ -834,7 +657,7 @@ theorem sp_load_loop_run {target : TaskStream.Target} {chain vt buf srv}
       (by rw [hPreL_memEq, hAp1, hAp2, hHwxSzToNat, hHwxBA])
       hValHwx hVhTgt (by dsimp only [vh]; omega) (by dsimp only [vh]; unfold ANE_MAX_SURFACES; omega) hOut1 hVerFps hValSecs ?_
     intro sve2 _
-    rcases spMemOk_writeLoadExtInfo hmemA4 vh.info.surfaces hArgWr with ⟨hmemL, hpL⟩
+    rcases spMemOk_writeLoadExtInfo hmemA4 vh.info.surfaces hArgWr with ⟨hmemL, hpL, houtL⟩
     apply srv_with_state; intro sL hsL
     have hL_run : sL.cpu.status = .Running := by rw [hsL]; exact hPreL_run
     have hL_memEq : sL.cpu.mem = writeH16LoadExtSurfaceInfo mA4 (spBssAddr P.L P.L.loadArgsBssOff) vh.info.surfaces := by
@@ -875,23 +698,17 @@ theorem sp_load_loop_run {target : TaskStream.Target} {chain vt buf srv}
     have hEnd_read8_outside_load : ∀ off < P.L.seg1MemSz,
         (off < P.L.loadArgsBssOff ∨ P.L.loadArgsBssOff + 248 ≤ off) →
         sEnd.cpu.mem.read8 (spBssAddr P.L off) = mFd.read8 (spBssAddr P.L off) := fun off hoff hout => by
-      rw [hEnd_mem]
-      have h1 := read8_writeH16LoadExtSurfaceInfo_ne mA4 vh.info.surfaces (argPtr := P.L.seg1Vaddr + P.L.loadArgsBssOff)
-        (a := P.L.seg1Vaddr + off) (by unfold H16_LOAD_EXT_ARGS_SIZE; omega)
-        (by unfold H16_LOAD_EXT_ARGS_SIZE; omega) (by omega)
-      change (writeH16LoadExtSurfaceInfo mA4 (BitVec.ofNat 64 (P.L.seg1Vaddr + P.L.loadArgsBssOff)) vh.info.surfaces).read8
-          (BitVec.ofNat 64 (P.L.seg1Vaddr + off)) = _
-      rw [h1]
-      have h4 := spRead8_write64_outside_bss mA3 4#64 (wOff := P.L.loadArgsBssOff + 24) (by omega) hoff (by omega)
-      have h3 := spRead8_write64_outside_bss mA2 (rodataAddr lay.secTableOff) (wOff := P.L.loadArgsBssOff + 16) (by omega) hoff (by omega)
-      have h2 := spRead8_write64_outside_bss mA1 (BitVec.ofNat 64 lay.hwxSize) (wOff := P.L.loadArgsBssOff + 8) (by omega) hoff (by omega)
-      have h0 := spRead8_write64_outside_bss sZ.cpu.mem (rodataAddr lay.hwxOff) (wOff := P.L.loadArgsBssOff) (by omega) hoff (by omega)
+      rw [hEnd_mem, houtL _ (fun j hj => by
+        rw [spBssAddr_add]; unfold H16_LOAD_EXT_ARGS_SIZE at hj
+        exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega))]
       have hmA : mA4.read8 (spBssAddr P.L off) = sZ.cpu.mem.read8 (spBssAddr P.L off) := by
         have e4 : mA4 = mA3.write64 (spBssAddr P.L (P.L.loadArgsBssOff + 24)) 4#64 := by simp only [mA4, spBssAddr_add]
         have e3 : mA3 = mA2.write64 (spBssAddr P.L (P.L.loadArgsBssOff + 16)) (rodataAddr lay.secTableOff) := by simp only [mA3, spBssAddr_add]
         have e2 : mA2 = mA1.write64 (spBssAddr P.L (P.L.loadArgsBssOff + 8)) (BitVec.ofNat 64 lay.hwxSize) := by simp only [mA2, spBssAddr_add]
-        rw [e4, h4, e3, h3, e2, h2]; exact h0
-      change mA4.read8 (spBssAddr P.L off) = _
+        rw [e4, spRead8_write64_outside_bss mA3 _ (by omega) hoff (by omega),
+            e3, spRead8_write64_outside_bss mA2 _ (by omega) hoff (by omega),
+            e2, spRead8_write64_outside_bss mA1 _ (by omega) hoff (by omega)]
+        exact spRead8_write64_outside_bss sZ.cpu.mem _ (by omega) hoff (by omega)
       rw [hmA, hZ_pres off hoff (by omega)]
     have hEnd_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 → r ≠ 9#5 → r ≠ 26#5 →
         sEnd.cpu.readReg64 (.gpr r) = sZ.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 h9 h26 => by
