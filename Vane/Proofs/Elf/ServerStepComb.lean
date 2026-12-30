@@ -2,6 +2,7 @@ module
 
 public import Vane.Proofs.Elf.ServerLoader
 public import Vane.Proofs.Elf.StepRules
+import Vane.Proofs.Elf.Core.StepComb
 
 public section
 
@@ -41,6 +42,7 @@ open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.ServerLayout
 open Vane.Proofs.Elf.ServerLoader
+open Vane.Proofs.Elf.Core.StepComb
 
 -- ============================================================================
 -- 1. `VaneServerStepReachesTrace` Combinators & `ProcessRunsTo` Bridge
@@ -49,41 +51,27 @@ open Vane.Proofs.Elf.ServerLoader
 theorem srv_reaches_refl {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     {s : VaneState} {tr : List VaneEffect} (h : done s tr) :
     VaneServerStepReachesTrace target done s tr :=
-  .here h
+  reaches_refl h
 
 theorem srv_reaches_mono {target : TaskStream.Target} {P Q : VaneState → List VaneEffect → Prop}
     {s : VaneState} {tr : List VaneEffect}
     (h : VaneServerStepReachesTrace target P s tr) (himp : ∀ s' tr', P s' tr' → Q s' tr') :
-    VaneServerStepReachesTrace target Q s tr := by
-  induction h with
-  | here hd => exact .here (himp _ _ hd)
-  | step hrun hprog _ ih => exact .step hrun hprog (fun s' effs hst => ih s' effs hst)
+    VaneServerStepReachesTrace target Q s tr :=
+  reaches_mono h himp
 
 theorem srv_with_state {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     {s : VaneState} {tr : List VaneEffect}
     (h : ∀ s', s' = s → VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr :=
-  h s rfl
+  with_state h
 
 theorem srvStepEff_det_cpu {target : TaskStream.Target} {s s' : VaneState} {inst : Instr}
     {effs : List VaneEffect}
     (hfetch : baseCpuProgram.fetchMem s.cpu.mem s.cpu.pc = some inst)
     (hnotsvc : inst ≠ .system false 0#16)
     (hstep : VaneServerStepEff target s s' effs) :
-    s' = { cpu := execInstPure inst s.cpu, dev := s.dev } ∧ effs = [] := by
-  cases hstep with
-  | exec_cpu _ hf _ hcpu =>
-    rw [hfetch] at hf; injection hf with hi; subst hi
-    cases hcpu with
-    | exec _ hf' _ =>
-      rw [hfetch] at hf'; injection hf' with hi'; subst hi'
-      exact ⟨rfl, rfl⟩
-    | exec_svc _ hf' _ =>
-      rw [hfetch] at hf'; injection hf' with hi'; exact absurd hi' hnotsvc
-    | halt_unmapped _ hf' => rw [hfetch] at hf'; cases hf'
-  | exec_svc _ hf _ =>
-    rw [hfetch] at hf; injection hf with hi; exact absurd hi hnotsvc
-  | halt_unmapped _ hf => rw [hfetch] at hf; cases hf
+    s' = { cpu := execInstPure inst s.cpu, dev := s.dev } ∧ effs = [] :=
+  stepEff_det_cpu hfetch hnotsvc hstep
 
 theorem srv_reaches_det_cpu {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     {s : VaneState} {tr : List VaneEffect} {inst : Instr}
@@ -91,25 +79,14 @@ theorem srv_reaches_det_cpu {target : TaskStream.Target} {done : VaneState → L
     (hfetch : baseCpuProgram.fetchMem s.cpu.mem s.cpu.pc = some inst)
     (hnotsvc : inst ≠ .system false 0#16)
     (hnext : VaneServerStepReachesTrace target done { cpu := execInstPure inst s.cpu, dev := s.dev } tr) :
-    VaneServerStepReachesTrace target done s tr := by
-  apply VaneServerStepReachesTrace.step hrun
-  · exact ⟨{ cpu := execInstPure inst s.cpu, dev := s.dev }, [],
-      .exec_cpu hrun hfetch hnotsvc (.exec hrun hfetch hnotsvc)⟩
-  · intro s' effs hst
-    rcases srvStepEff_det_cpu hfetch hnotsvc hst with ⟨rfl, rfl⟩
-    simpa using hnext
+    VaneServerStepReachesTrace target done s tr :=
+  reaches_det_cpu hrun hfetch hnotsvc hnext
 
 theorem srvStepEff_svc_iff {target : TaskStream.Target} {s s' : VaneState} {effs : List VaneEffect}
     (hrun : s.cpu.status = .Running)
     (hfetch : baseCpuProgram.fetchMem s.cpu.mem s.cpu.pc = some (.system false 0#16)) :
-    VaneServerStepEff target s s' effs ↔ evalVaneServerSvcRel target s s' effs := by
-  constructor
-  · intro h
-    cases h with
-    | exec_cpu _ hf hns _ => rw [hfetch] at hf; cases hf; exact absurd rfl hns
-    | exec_svc _ _ hsvc => exact hsvc
-    | halt_unmapped _ hf => rw [hfetch] at hf; cases hf
-  · intro hsvc; exact .exec_svc hrun hfetch hsvc
+    VaneServerStepEff target s s' effs ↔ evalVaneServerSvcRel target s s' effs :=
+  stepEff_svc_iff hrun hfetch
 
 theorem srv_reaches_svc {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     {s : VaneState} {tr : List VaneEffect}
@@ -120,14 +97,8 @@ theorem srv_reaches_svc {target : TaskStream.Target} {done : VaneState → List 
       VaneServerStepReachesTrace target done
         { cpu := { wrapSvcState s.cpu sRaw.cpu with sve := sve' }, dev := sRaw.dev }
         (tr ++ effs)) :
-    VaneServerStepReachesTrace target done s tr := by
-  apply VaneServerStepReachesTrace.step hrun
-  · rcases hprog with ⟨sRaw, effs, hrel⟩
-    exact ⟨{ cpu := { wrapSvcState s.cpu sRaw.cpu with sve := s.cpu.sve }, dev := sRaw.dev }, effs,
-      (srvStepEff_svc_iff hrun hfetch).mpr ⟨sRaw, s.cpu.sve, hrel, rfl, rfl⟩⟩
-  · intro s' effs hst
-    rcases (srvStepEff_svc_iff hrun hfetch).mp hst with ⟨sRaw, sve', hrel, hvl, rfl⟩
-    exact hnext sRaw sve' effs hrel hvl
+    VaneServerStepReachesTrace target done s tr :=
+  reaches_svc hrun hfetch hprog hnext
 
 /-- Construct `ProcessTerminatedOutcome (vaneServerMachine target)` from `.Exited code`. -/
 theorem srv_processTerminatedOutcome_exited {target : TaskStream.Target} {s : VaneState} {code : BitVec 64}
@@ -144,7 +115,7 @@ theorem srv_processRunsTo_of_reaches {target : TaskStream.Target} {s0 : VaneStat
         tracePost (ProcessOutcome.ofOsState code s'.cpu.os) tr')
       s0 []) :
     ProcessRunsTo (vaneServerMachine target) () s0 (post := post) (tracePost := tracePost) :=
-  srv_reaches_mono h fun _ _ ⟨code, hStat, hPost, hTr⟩ =>
+  reaches_mono h fun _ _ ⟨code, hStat, hPost, hTr⟩ =>
     Or.inl ⟨ProcessOutcome.ofOsState code _, srv_processTerminatedOutcome_exited hStat, hPost, hTr⟩
 
 -- ============================================================================
@@ -236,9 +207,8 @@ theorem ss_movz {target : TaskStream.Target} {chain buf srv} {P : CompiledServer
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .moveWide .W64 .MOVZ rd imm16 hw := by rfl)
     (hv : imm16.zeroExtend 64 <<< hw = v := by decide) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execMoveWide, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hv] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_movz idx rd imm16 hw v hrun hpc (fetch_serverStart_eq hmem hidx heq) hnext hv
 
 theorem ss_movk {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -249,9 +219,8 @@ theorem ss_movk {target : TaskStream.Target} {chain buf srv} {P : CompiledServer
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .moveWide .W64 .MOVK rd imm16 hw := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execMoveWide, CpuState.readReg, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_movk idx rd imm16 hw v hrun hpc (fetch_serverStart_eq hmem hidx heq) hval hnext
 
 theorem ss_movn {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -262,9 +231,8 @@ theorem ss_movn {target : TaskStream.Target} {chain buf srv} {P : CompiledServer
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .moveWide .W64 .MOVN rd imm16 hw := by rfl)
     (hv : ~~~(imm16.zeroExtend 64 <<< hw) = v := by decide) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execMoveWide, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hv] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_movn idx rd imm16 hw v hrun hpc (fetch_serverStart_eq hmem hidx heq) hnext hv
 
 theorem ss_movReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -275,10 +243,8 @@ theorem ss_movReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .logicalShift .W64 .ORR rd .xzr rm .LSL 0 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execLogicalShift, evalLogical, shiftVal, shift64,
-    CpuState.readReg, show cpu.readReg64 .xzr = 0#64 from rfl, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hrm] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_movReg idx rd rm v hrun hpc (fetch_serverStart_eq hmem hidx heq) hrm hnext
 
 theorem ss_addImm {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -289,10 +255,8 @@ theorem ss_addImm {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .addSubImm .W64 .ADD rd rn imm12 shift12 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execAddSubImm, evalAddSub, addWithCarry64_res_add,
-    CpuState.readReg, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_addImm idx rd rn imm12 shift12 v hrun hpc (fetch_serverStart_eq hmem hidx heq) hval hnext
 
 theorem ss_subImm {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -303,10 +267,8 @@ theorem ss_subImm {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .addSubImm .W64 .SUB rd rn imm12 shift12 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execAddSubImm, evalAddSub, addWithCarry64_res_sub,
-    CpuState.readReg, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_subImm idx rd rn imm12 shift12 v hrun hpc (fetch_serverStart_eq hmem hidx heq) hval hnext
 
 theorem ss_addRegLsl {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -317,10 +279,8 @@ theorem ss_addRegLsl {target : TaskStream.Target} {chain buf srv} {P : CompiledS
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .addSubShift .W64 .ADD rd rn rm .LSL sh := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execAddSubShift, evalAddSub, shiftVal, shift64, addWithCarry64_res_add,
-    CpuState.readReg, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_addRegLsl idx rd rn rm sh v hrun hpc (fetch_serverStart_eq hmem hidx heq) hval hnext
 
 theorem ss_subReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -331,10 +291,8 @@ theorem ss_subReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .addSubShift .W64 .SUB rd rn rm .LSL 0 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execAddSubShift, evalAddSub, shiftVal, shift64, addWithCarry64_res_sub,
-    CpuState.readReg, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_subReg idx rd rn rm v hrun hpc (fetch_serverStart_eq hmem hidx heq) hval hnext
 
 theorem ss_andReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -345,10 +303,8 @@ theorem ss_andReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
     (hnext : VaneServerStepReachesTrace target done ⟨(cpu.writeReg64 rd v).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .logicalShift .W64 .AND rd rn rm .LSL 0 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execLogicalShift, evalLogical, shiftVal, shift64,
-    CpuState.readReg, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_andReg idx rd rn rm v hrun hpc (fetch_serverStart_eq hmem hidx heq) hval hnext
 
 theorem ss_cmpImm {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -359,10 +315,8 @@ theorem ss_cmpImm {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
       ⟨(cpu.setPState (AddWithCarry64 (cpu.readReg64 rn) (~~~(if shift12 then imm12.zeroExtend 64 <<< 12 else imm12.zeroExtend 64)) true).2).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .addSubImm .W64 .SUBS .xzr rn imm12 shift12 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execAddSubImm, evalAddSub, CpuState.readReg, CpuState.writeReg,
-    CpuState.writeReg64, CpuState.setPState, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_cmpImm idx rn imm12 shift12 hrun hpc (fetch_serverStart_eq hmem hidx heq) hnext
 
 theorem ss_cmpReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -373,10 +327,8 @@ theorem ss_cmpReg {target : TaskStream.Target} {chain buf srv} {P : CompiledServ
       ⟨(cpu.setPState (AddWithCarry64 (cpu.readReg64 rn) (~~~(cpu.readReg64 rm)) true).2).setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .addSubShift .W64 .SUBS .xzr rn rm .LSL 0 := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execAddSubShift, evalAddSub, shiftVal, shift64,
-    CpuState.readReg, CpuState.writeReg, CpuState.writeReg64, CpuState.setPState, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_cmpReg idx rn rm hrun hpc (fetch_serverStart_eq hmem hidx heq) hnext
 
 theorem ss_ldr64 {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -389,11 +341,8 @@ theorem ss_ldr64 {target : TaskStream.Target} {chain buf srv} {P : CompiledServe
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .ldr .W64 .W64 false rt (.Offset rn off) := by rfl)
     (hsp : checkRegSPAligned cpu rn = true := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execLdr, checkAddrSPAligned, AddrMode.baseReg, evalAddrMode,
-    MemWidth.bytes, Mem.readSized, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4,
-    hsp, haddr, hrd, hval] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_ldr64 idx rt rn off addr v hrun hpc (fetch_serverStart_eq hmem hidx heq) haddr hrd hval hnext hsp
 
 theorem ss_str64 {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -406,10 +355,8 @@ theorem ss_str64 {target : TaskStream.Target} {chain buf srv} {P : CompiledServe
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .str .W64 rt (.Offset rn off) := by rfl)
     (hsp : checkRegSPAligned cpu rn = true := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execStr, checkAddrSPAligned, AddrMode.baseReg, evalAddrMode,
-    MemWidth.bytes, Mem.writeSized, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hsp, haddr, hval, hwr] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_str64 idx rt rn off addr v hrun hpc (fetch_serverStart_eq hmem hidx heq) haddr hval hwr hnext hsp
 
 theorem ss_ldr32 {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -422,13 +369,8 @@ theorem ss_ldr32 {target : TaskStream.Target} {chain buf srv} {P : CompiledServe
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .ldr .W32 .W32 false rt (.Offset rn off) := by rfl)
     (hsp : checkRegSPAligned cpu rn = true := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  have htrunc : ((v.zeroExtend 64).truncate 32).zeroExtend 64 = v.zeroExtend 64 := by
-    apply BitVec.eq_of_toNat_eq; simp
-  simpa [execInstPure, execLdr, checkAddrSPAligned, AddrMode.baseReg, evalAddrMode,
-    MemWidth.bytes, Mem.readSized, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4,
-    hsp, haddr, hrd, hval, htrunc] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_ldr32 idx rt rn off addr v hrun hpc (fetch_serverStart_eq hmem hidx heq) haddr hrd hval hnext hsp
 
 theorem ss_str32 {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -441,10 +383,8 @@ theorem ss_str32 {target : TaskStream.Target} {chain buf srv} {P : CompiledServe
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .str .W32 rt (.Offset rn off) := by rfl)
     (hsp : checkRegSPAligned cpu rn = true := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, execStr, checkAddrSPAligned, AddrMode.baseReg, evalAddrMode,
-    MemWidth.bytes, Mem.writeSized, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4, hsp, haddr, hval, hwr] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_str32 idx rt rn off addr v hrun hpc (fetch_serverStart_eq hmem hidx heq) haddr hval hwr hnext hsp
 
 theorem ss_ldrh {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -457,13 +397,8 @@ theorem ss_ldrh {target : TaskStream.Target} {chain buf srv} {P : CompiledServer
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .ldr .W32 .H16 false rt (.Offset rn off) := by rfl)
     (hsp : checkRegSPAligned cpu rn = true := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  have htrunc : ((v.zeroExtend 64).truncate 32).zeroExtend 64 = v.zeroExtend 64 := by
-    apply BitVec.eq_of_toNat_eq; simp
-  simpa [execInstPure, execLdr, checkAddrSPAligned, AddrMode.baseReg, evalAddrMode,
-    MemWidth.bytes, Mem.readSized, CpuState.writeReg, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4,
-    hsp, haddr, hrd, hval, htrunc] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_ldrh idx rt rn off addr v hrun hpc (fetch_serverStart_eq hmem hidx heq) haddr hrd hval hnext hsp
 
 theorem ss_b {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -474,9 +409,8 @@ theorem ss_b {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPla
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .b off := by rfl)
     (hdst : pcAt idx + off = pcAt dst := by decide) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, hpc, hdst] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_b idx dst off hrun hpc (fetch_serverStart_eq hmem hidx heq) hnext hdst
 
 theorem ss_bCond_true {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -488,9 +422,8 @@ theorem ss_bCond_true {target : TaskStream.Target} {chain buf srv} {P : Compiled
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .bCond cond off := by rfl)
     (hdst : pcAt idx + off = pcAt dst := by decide) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, hcond, hpc, hdst] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_bCond_true idx dst cond off hrun hpc (fetch_serverStart_eq hmem hidx heq) hcond hnext hdst
 
 theorem ss_bCond_false {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -501,9 +434,8 @@ theorem ss_bCond_false {target : TaskStream.Target} {chain buf srv} {P : Compile
     (hnext : VaneServerStepReachesTrace target done ⟨cpu.setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .bCond cond off := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, hcond, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_bCond_false idx cond off hrun hpc (fetch_serverStart_eq hmem hidx heq) hcond hnext
 
 theorem ss_cbz_true {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -515,9 +447,8 @@ theorem ss_cbz_true {target : TaskStream.Target} {chain buf srv} {P : CompiledSe
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .cbz .W64 false rt off := by rfl)
     (hdst : pcAt idx + off = pcAt dst := by decide) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, CpuState.readReg, hz, hpc, hdst] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_cbz_true idx dst rt off hrun hpc (fetch_serverStart_eq hmem hidx heq) hz hnext hdst
 
 theorem ss_cbz_false {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -528,9 +459,8 @@ theorem ss_cbz_false {target : TaskStream.Target} {chain buf srv} {P : CompiledS
     (hnext : VaneServerStepReachesTrace target done ⟨cpu.setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .cbz .W64 false rt off := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, CpuState.readReg, beq_false_of_ne hnz, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_cbz_false idx rt off hrun hpc (fetch_serverStart_eq hmem hidx heq) hnz hnext
 
 theorem ss_cbnz_true {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -542,9 +472,8 @@ theorem ss_cbnz_true {target : TaskStream.Target} {chain buf srv} {P : CompiledS
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .cbz .W64 true rt off := by rfl)
     (hdst : pcAt idx + off = pcAt dst := by decide) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, CpuState.readReg, hnz, hpc, hdst] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_cbnz_true idx dst rt off hrun hpc (fetch_serverStart_eq hmem hidx heq) hnz hnext hdst
 
 theorem ss_cbnz_false {target : TaskStream.Target} {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {done : VaneState → List VaneEffect → Prop}
@@ -555,9 +484,8 @@ theorem ss_cbnz_false {target : TaskStream.Target} {chain buf srv} {P : Compiled
     (hnext : VaneServerStepReachesTrace target done ⟨cpu.setPC (pcAt (idx + 1)), dev⟩ tr)
     (hidx : idx < 278 := by decide)
     (heq : asmInstrToArm64 (serverStartInstrAt idx) = .cbz .W64 true rt off := by rfl) :
-    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr := by
-  apply srv_reaches_det_cpu hrun (hpc ▸ fetch_serverStart_eq hmem hidx heq) (by intro h; cases h)
-  simpa [execInstPure, CpuState.readReg, hz, CpuState.advancePC, CpuState.setPC, hpc, pcAt_add4] using hnext
+    VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
+  step_cbnz_false idx rt off hrun hpc (fetch_serverStart_eq hmem hidx heq) hz hnext
 
 
 
