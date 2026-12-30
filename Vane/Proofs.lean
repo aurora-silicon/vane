@@ -229,6 +229,11 @@ public import Vane.Proofs.Elf.Layout
 public import Vane.Proofs.Elf.Loader
 public import Vane.Proofs.Elf.StepRules
 public import Vane.Proofs.Elf.Core.StepComb
+public import Vane.Proofs.Elf.Core.VaneSep.RA
+public import Vane.Proofs.Elf.Core.VaneSep.Model
+public import Vane.Proofs.Elf.Core.VaneSep.Frame
+public import Vane.Proofs.Elf.Core.VaneSep.Hoare
+public import Vane.Proofs.Elf.Core.VaneSep
 public import Vane.Proofs.Elf.SyscallRules
 public import Vane.Proofs.Elf.Padding
 public import Vane.Proofs.Elf.GuardBridge

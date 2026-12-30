@@ -113,13 +113,14 @@
             };
           };
 
-          # Untrusted ProofLib solver cores (`ProofLibSolversCore` +
-          # `ProofLibBVCore` from `ProofLib/Core/lakefile.toml`), built as a
-          # separate derivation so `arm64-semantics-pkg` stays cached and
-          # minimal. `ProofLib/Core` depends ONLY on `asm-core` (zero Mathlib,
-          # zero external binaries); only the two `*Core` libs are built, not
-          # `Iris` / `ProofLibCore`. Exposed ONLY to untrusted `Vane/Proofs/`
-          # (see `checkProofLibImportsPure` in `Test/Audit.lean`).
+          # Untrusted ProofLib solver + Iris-free IPM/Sep/StructPack cores from
+          # `ProofLib/Core/lakefile.toml`, built as a separate derivation so
+          # `arm64-semantics-pkg` stays cached and minimal. `ProofLib/Core`
+          # depends ONLY on `asm-core` (zero Mathlib, zero external binaries);
+          # only the two `*Core` libs and the exact Iris-free/LinuxWorld-free
+          # IPM/Sep/StructPack/MachineSemanticsCore modules are built, never
+          # `Iris` or full `ProofLibCore`. Exposed ONLY to untrusted
+          # `Vane/Proofs/` (see `checkProofLibImportsPure` in `Test/Audit.lean`).
           prooflib-solvers-pkg = pkgs.stdenv.mkDerivation {
             pname = "prooflib-solvers";
             version = "0.90.1";
@@ -135,15 +136,21 @@
               # Upstream lakefiles pin `-j4`; cap to 2 jobs to match
               # LEAN_NUM_THREADS=2 on shared hosts (see scripts/lean-mem-policy).
               sed -i 's/"-j4"/"-j2"/g' ProofLib/Core/lakefile.toml AsmCore/lakefile.toml
-              TERM=dumb lake -d ProofLib/Core build ProofLibSolversCore ProofLibBVCore
+              TERM=dumb lake -d ProofLib/Core build \
+                ProofLibSolversCore ProofLibBVCore \
+                ProofLib.IPM.CorePkg \
+                ProofLib.Sep.ArrayCore ProofLib.Sep.ArrayCore:dynlib \
+                ProofLib.Sep.StackFrameCore ProofLib.Sep.StackFrameCore:dynlib \
+                ProofLib.ABI.StructPack ProofLib.ABI.StructPack:dynlib \
+                ProofLib.Core.MachineSemanticsCore
               runHook postBuild
             '';
 
             installPhase = ''
               runHook preInstall
               mkdir -p "$out/lib/lean"
-              # Install ONLY the ProofLib solver cores. NEVER scoop up the
-              # rebuilt `asm-core` path dependency (`AsmCore/` /
+              # Install ONLY the ProofLib solver/IPM/Sep cores. NEVER scoop up
+              # the rebuilt `asm-core` path dependency (`AsmCore/` /
               # `*asm_x2dcore*.so`): the trusted `arm64-semantics-pkg` already
               # provides `AsmCore`, and a second copy here would overwrite
               # its symlinks in `lean4WithArm64`.
@@ -153,7 +160,7 @@
             '';
 
             meta = with pkgs.lib; {
-              description = "Untrusted ProofLib solver cores (ProofLibSolversCore + ProofLibBVCore) for Vane/Proofs only";
+              description = "Untrusted ProofLib solver + Iris-free IPM/Sep/StructPack cores for Vane/Proofs only";
               license = licenses.asl20;
               platforms = systems;
             };
