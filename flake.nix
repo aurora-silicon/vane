@@ -40,6 +40,21 @@
         fileset = goFileset;
       };
 
+      # Narrow source trees for `lean-tests` and `ort-diff` so edits to unrelated
+      # files (e.g. specs, docs, flake.nix) never invalidate their inputs.
+      leanTestSrc = fs.toSource {
+        root = ./.;
+        fileset = ./tests/models;
+      };
+
+      ortDiffSrc = fs.toSource {
+        root = ./.;
+        fileset = fs.unions [
+          ./tests/models
+          ./tests/ort_diff_test.py
+        ];
+      };
+
       # Repo files inspected by vane-audit (--root) and sha256sum -c:
       # specs, 6-module TCB, pinned CLI/serializer/parser, governance files,
       # pinned real ONNX models, and spec-pins.sha256.
@@ -227,11 +242,17 @@
             buildPhase = ''
               runHook preBuild
               export HOME="$TMPDIR"
-              # Fixed safe default for the Nix sandbox (no host-adaptive
-              # input is available here, unlike `scripts/lean-mem-policy`
-              # `--jobs` in a dev shell): cap Lake at 2 jobs, overridable
-              # only by an explicit LEAN_NUM_THREADS in the build env.
-              export LEAN_NUM_THREADS="''${LEAN_NUM_THREADS:-2}"
+              # Use up to 4 Nix build cores inside sandboxed Lean builds (matching
+              # 4-vCPU / 16 GiB CI runners while keeping peak RSS bounded),
+              # overridable via an explicit LEAN_NUM_THREADS in the build env.
+              if [ -z "''${LEAN_NUM_THREADS:-}" ]; then
+                cores="''${NIX_BUILD_CORES:-0}"
+                case "$cores" in ""|*[!0-9]*) cores=0 ;; esac
+                if [ "$cores" -eq 0 ]; then cores="$(nproc)"; fi
+                if [ "$cores" -gt 4 ]; then cores=4; fi
+                if [ "$cores" -lt 1 ]; then cores=1; fi
+                export LEAN_NUM_THREADS="$cores"
+              fi
               lake build
               runHook postBuild
             '';
@@ -316,7 +337,7 @@
         in
         {
           lean-tests = pkgs.runCommand "vane-lean-tests" { } ''
-            cd ${tcbSrc}
+            cd ${leanTestSrc}
             ${vanePkg}/bin/vane-test
             touch $out
           '';
@@ -364,14 +385,12 @@
               }
             ')"
             # Partition minimal roots into sequential (-P 1) for prefix
-            # umbrellas and high-RSS ELF layout/loader modules (~6.2 GiB peak)
-            # vs parallel (-P 2) for all remaining single-module leaves.
+            # umbrellas vs parallel (-P 2) for all remaining single-module
+            # leaves (keeping total concurrency within 4 vCPUs when CI runs
+            # checks in parallel under max-jobs = auto).
             seq_roots="$(printf '%s\n' "$roots" | awk -v all="$all_mods" '
               BEGIN {
                 n = split(all, a, "\n"); for (i = 1; i <= n; i++) m[a[i]] = 1
-                heavy["Vane.Proofs.Elf.SpatialServerLayout"] = 1
-                heavy["Vane.Proofs.Elf.SpatialServerLoader"] = 1
-                heavy["Vane.Proofs.Elf.ServerLoader"] = 1
               }
               {
                 pref = $0 "."
@@ -379,7 +398,7 @@
                 for (k in m) {
                   if (index(k, pref) == 1) { has_child = 1; break }
                 }
-                if (has_child || ($0 in heavy)) print $0
+                if (has_child) print $0
               }
             ')"
             par_leaves="$(printf '%s\n' "$roots" | awk -v seq="$seq_roots" '
@@ -533,7 +552,7 @@
               (pkgs.python3.withPackages (ps: [ ps.onnxruntime ps.numpy ]))
             ];
           } ''
-            python3 ${tcbSrc}/tests/ort_diff_test.py --vane ${vanePkg}/bin/vane --repo-root ${tcbSrc}
+            python3 ${ortDiffSrc}/tests/ort_diff_test.py --vane ${vanePkg}/bin/vane --repo-root ${ortDiffSrc}
             touch $out
           '';
 
