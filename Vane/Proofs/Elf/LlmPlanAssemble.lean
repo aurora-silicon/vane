@@ -327,7 +327,6 @@ private theorem assembleLlmBundle_unpack {spec : LlmModelSpec}
     · obtain ⟨⟨⟩, _, h'⟩ := eb_ok h; exact h'
   exact hAux fnPlan (hJp hb4)
 
-set_option maxHeartbeats 400000 in
 /-- Master extraction theorem: every `compileLlmToServerElf spec = .ok srv` yields a complete
     semantic compilation plan `CompiledLlmPlan spec buf srv`. -/
 theorem compileLlmToServerElf_plan {spec : LlmModelSpec} {srv : CompiledLlmServer}

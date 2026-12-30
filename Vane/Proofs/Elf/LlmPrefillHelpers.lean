@@ -76,7 +76,6 @@ theorem writeKVPrefillBlock_canonicalize (cache newKV : Machine.Surface UInt16)
       · rfl
     · rfl
 
-set_option maxHeartbeats 500000 in
 theorem llmSlotMatchesMem_after_writeKVPrefill {spec buf srv} (P : CompiledLlmPlan spec buf srv)
     {m0 m1 : Arm64.Memory} {slotIdx p0 layerStart layerCount : Nat}
     {kCache vCache outs : Array (Machine.Surface UInt16)}
