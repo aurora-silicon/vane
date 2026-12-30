@@ -47,10 +47,6 @@ jobs:
       - name: Run Lean, proof, TCB and Go checks
         run: nix flake check --no-update-lock-file --print-build-logs
 
-      - name: Build static arm64 runner
-        if: matrix.os == 'ubuntu-24.04'
-        run: nix build --no-update-lock-file --no-link --print-build-logs .#vane-runner-arm64
-
   dco:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04

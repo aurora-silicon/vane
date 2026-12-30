@@ -27,9 +27,7 @@
         ./go.mod
         (fs.maybeMissing ./go.sum)
         (fs.fileFilter (f: f.hasExt "go") ./.)
-        ./cmd
-        ./internal
-        ./tests/models
+        ./pkg
       ];
 
       leanSrc = fs.toSource {
@@ -44,7 +42,7 @@
 
       # Repo files inspected by vane-audit (--root) and sha256sum -c:
       # specs, 6-module TCB, pinned CLI/serializer/parser, governance files,
-      # Go runner sources, pinned real ONNX models, and spec-pins.sha256.
+      # pinned real ONNX models, and spec-pins.sha256.
       tcbSrc = fs.toSource {
         root = ./.;
         fileset = fs.unions [
@@ -55,10 +53,6 @@
           ./lakefile.toml
           ./flake.nix
           ./flake.lock
-          ./cmd/vane-runner
-          ./internal/ane
-          ./internal/fp16
-          ./internal/ref
           ./tests/models
           ./tests/ort_diff_test.py
           ./spec-pins.sha256
@@ -260,60 +254,13 @@
               platforms = systems;
             };
           };
-
-          vane-runner = pkgs.buildGoModule {
-            pname = "vane-runner";
-            version = "0.1.0";
-            src = goSrc;
-            vendorHash = null;
-            subPackages = [ "cmd/vane-runner" ];
-            env.CGO_ENABLED = "0";
-            doCheck = false;
-
-            meta = with pkgs.lib; {
-              description = "Zero-dependency Go device runner and reference harness for Linux accel/ane";
-              mainProgram = "vane-runner";
-              license = licenses.mit;
-              platforms = systems;
-            };
-          };
-
-          vane-runner-arm64 = pkgs.stdenv.mkDerivation {
-            pname = "vane-runner-arm64";
-            version = "0.1.0";
-            src = goSrc;
-
-            nativeBuildInputs = [ pkgs.go ];
-            dontConfigure = true;
-
-            buildPhase = ''
-              runHook preBuild
-              export HOME="$TMPDIR"
-              export GOCACHE="$TMPDIR/go-cache"
-              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o vane-runner ./cmd/vane-runner
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              install -Dm755 vane-runner "$out/bin/vane-runner"
-              runHook postInstall
-            '';
-
-            meta = with pkgs.lib; {
-              description = "Static Linux arm64 device runner for Linux accel/ane";
-              mainProgram = "vane-runner";
-              license = licenses.mit;
-              platforms = systems;
-            };
-          };
         in
         {
           default = vane;
           arm64-semantics = arm64-semantics-pkg;
           prooflib-solvers = prooflib-solvers-pkg;
           lean4-with-arm64 = lean4WithArm64;
-          inherit vane vane-runner vane-runner-arm64;
+          inherit vane;
         });
 
       devShells = forAllSystems (system: pkgs:

@@ -28,7 +28,7 @@ In the age of AI slop, it is easy to ship a compiler that *looks* fast on one de
 
 - **No bad results** — every op, bit-exact fusion, tiling, schedule, and emitted static AArch64 Linux ELF64 server binary is proved end-to-end in Lean 4 (6 pinned monomorphic closure theorems, zero `sorry`, standard axioms only): `compileOnnxBytes_e2e_sound` from raw FP16 &amp; quantized/palettized `.onnx` bytes to sealed `.hwx` chains, and `compileOnnxToServerElf_e2e_sound` / `compileLlmToServerElf_e2e_sound` down to static ELF64 machine bytes over `arm64-semantics` (`Arm64` + `AsmCore`), tied byte-for-byte (`0 ULP`) to real M4 (`h16`) &amp; M5 (`h17`) silicon. If it cannot be proved, it fails closed at compile time.
 - **No hangs** — `Vane.Verify` plus a frozen 5-module static safety verifier TCB (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`) checks every bitfield, tile geometry, 2 MiB L2 SRAM footprint, DMA extent, and S1–S5 multi-task hazard before any task touches `/dev/accel/accel0`; emitted `VaneServer` and `LlmServer` executables are proved Apple Silicon 16 KiB page-safe (`Elf16KPageSafe`), fail-closed on device faults, responsive under partial `read`/`write` + `-EINTR`, and guarded against NaN/`-0.0` inputs.
-- **No ceiling on hardware utilization** — direct bare-metal HWX emission with bit-exact L1 `Conv+Act` fusion, rolling 2 MiB L2 strips, 2D spatial tiling (including verified on-CPU crop/stitch in `VaneServer`), SOK channel splits, and standalone zero-dependency static AArch64 ELF64 servers (`VaneServer` for single/multi-stage/spatial-tiled ONNX graphs, `LlmServer` for multi-slot autoregressive LLM prefill/decode + KV-cache + exact Top-K) talking directly to `/dev/accel/accel0` via Linux syscalls, `SHM_SLOT` (`fd 3`), and external weights (`fd 4`), paired with thin zero-dependency Go host clients ([`pkg/vaneserver/`](pkg/vaneserver/)) and [`cmd/vane-runner/`](cmd/vane-runner/).
+- **No ceiling on hardware utilization** — direct bare-metal HWX emission with bit-exact L1 `Conv+Act` fusion, rolling 2 MiB L2 strips, 2D spatial tiling (including verified on-CPU crop/stitch in `VaneServer`), SOK channel splits, and standalone zero-dependency static AArch64 ELF64 servers (`VaneServer` for single/multi-stage/spatial-tiled ONNX graphs, `LlmServer` for multi-slot autoregressive LLM prefill/decode + KV-cache + exact Top-K) talking directly to `/dev/accel/accel0` via Linux syscalls, `SHM_SLOT` (`fd 3`), and external weights (`fd 4`), paired with thin zero-dependency Go host packages ([`pkg/vaneserver/`](pkg/vaneserver/) and [`pkg/fp16/`](pkg/fp16/)).
 
 ## Architecture &amp; Verification
 
@@ -53,7 +53,7 @@ In the age of AI slop, it is easy to ship a compiler that *looks* fast on one de
 
 ```bash
 nix flake check                            # Lean tests, vane-audit (4 gates), leanchecker, lake-shake, Go lint & tests, ORT diff, export tests
-nix build .#vane .#vane-runner-arm64       # Lean compiler + static Linux arm64 device runner
+nix build .#vane                           # Lean compiler, verifier, simulator & ELF64 server emitter
 ```
 
 ### Compile Verified Static AArch64 ELF64 Servers
@@ -70,9 +70,9 @@ vane compile-llm-server --manifest llm/onnx_manifest.json \
                         --max-slots 4 --top-k 64 --jobs 4
 ```
 
-Both servers run directly on Apple Silicon Linux talking to `/dev/accel/accel0` via Linux syscalls, inherited `SHM_SLOT` (`fd 3`), optional external weights (`fd 4` for `LlmServer`), and a 16-byte framed binary protocol over `stdin`/`stdout`. Drive them from Go with zero external dependencies using [`pkg/vaneserver/`](pkg/vaneserver/) (`Open` / `StartLlm`).
+Both servers run directly on Apple Silicon Linux talking to `/dev/accel/accel0` via Linux syscalls, inherited `SHM_SLOT` (`fd 3`), optional external weights (`fd 4` for `LlmServer`), and a 16-byte framed binary protocol over `stdin`/`stdout`. Drive them and probe Linux `accel/ane` devices from Go with zero external dependencies using [`pkg/vaneserver/`](pkg/vaneserver/) (`Open` / `StartLlm` / `ProbeDevice` / `ProbeDevices`) and [`pkg/fp16/`](pkg/fp16/).
 
-### Compile, Simulate &amp; Validate `.hwx` Bundles
+### Compile, Simulate, Validate &amp; Compare `.hwx` Bundles
 
 ```bash
 # Compile a self-contained static-shape FP16 ONNX model directly in Lean 4
@@ -83,13 +83,9 @@ vane sim-hwx --hwx out/program.hwx --input input0.bin --out sim_out.bin
 
 # Re-verify HWX container, LOAD sections, and whole-program S1–S5 safety
 vane validate --hwx out/program.hwx --check-tasks
-```
 
-### Run `.hwx` Chains on Linux `accel/ane`
-
-```bash
-vane-runner probe --json
-vane-runner run-chain --chain out/chain.json --input input0.bin --output-out actual.bin --runs 4
+# Compare strided FP16 surface outputs against a reference surface using manifest.json
+vane compare-surface --manifest out/manifest.json --actual actual.bin --expected sim_out.bin --max-ulp 0 --json
 ```
 
 ## How to Tell This Is Real
@@ -99,11 +95,11 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 | Skeptical Question | Where to Look |
 | --- | --- |
 | **Are the theorem statements real, not tautologies?** | Read the frozen ONNX → HWX contract in [`Vane/Spec/FrozenE2E.lean`](Vane/Spec/FrozenE2E.lean) (`S_compileOnnxBytes_e2e_sound`), whole-graph FP16 ONNX semantics in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean) (`evalOnnxBytes`) and [`Vane/Spec/CoreFp16Sem.lean`](Vane/Spec/CoreFp16Sem.lean), and the unbroken HWX proof in [`Vane/Proofs/E2E.lean`](Vane/Proofs/E2E.lean) (`compileOnnxBytes_e2e_sound`). For static AArch64 ELF64 executables, read the Linux syscall / ANE driver / server specs in [`Vane/Spec/VaneMachine.lean`](Vane/Spec/VaneMachine.lean), [`Vane/Spec/Drivers/AneH17.lean`](Vane/Spec/Drivers/AneH17.lean), [`Vane/Spec/VaneServer.lean`](Vane/Spec/VaneServer.lean), and [`Vane/Spec/LlmServer.lean`](Vane/Spec/LlmServer.lean) (built over `arm64-semantics` `Arm64` + `AsmCore.Process.Responsive`), and the whole-process proofs in [`Vane/Proofs/Elf/ServerE2E.lean`](Vane/Proofs/Elf/ServerE2E.lean) (`compileOnnxToServerElf_e2e_sound`, covering single-stage, multi-stage DAG, and 2D spatial-tiled crop/stitch) and [`Vane/Proofs/Elf/LlmServerE2E.lean`](Vane/Proofs/Elf/LlmServerE2E.lean) (`compileLlmToServerElf_e2e_sound`, covering prefill/decode, KV-cache, exact Top-K, per-slot NaN auto-reset, and `BatchNonInterference`). |
-| **Could a PR silently weaken a spec or theorem?** | **76** spec, TCB, ELF, CLI, governance, Go runner, ORT-diff, and ONNX fixture files are SHA-256 pinned in [`spec-pins.sha256`](spec-pins.sha256), and [`Test/Audit.lean`](Test/Audit.lean) pins all **6** monomorphic transitive-closure SHA-256 digests (`compileOnnxBytes_e2e_sound`, `compileOnnxToServerElf_e2e_sound`, `compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf`, `compileLlmToServerElf_e2e_sound`, `compileLlmToVerifiedServerElf_eq_compileLlmToServerElf`, and `assembleVerifiedLlmServerElf_eq_compileLlmToServerElf`), stopping only at the 6 compiler entrypoints under proof. [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`) differentially tests `evalOnnxBytes` / `sim-hwx` against ONNX Runtime. |
+| **Could a PR silently weaken a spec or theorem?** | **55** spec, TCB, ELF, CLI, governance, ORT-diff, and ONNX fixture files are SHA-256 pinned in [`spec-pins.sha256`](spec-pins.sha256), and [`Test/Audit.lean`](Test/Audit.lean) pins all **6** monomorphic transitive-closure SHA-256 digests (`compileOnnxBytes_e2e_sound`, `compileOnnxToServerElf_e2e_sound`, `compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf`, `compileLlmToServerElf_e2e_sound`, `compileLlmToVerifiedServerElf_eq_compileLlmToServerElf`, and `assembleVerifiedLlmServerElf_eq_compileLlmToServerElf`), stopping only at the 6 compiler entrypoints under proof. [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`) differentially tests `evalOnnxBytes` / `sim-hwx` against ONNX Runtime. |
 | **Are there hidden `sorry`s, axioms, or untrusted tactics?** | [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit`, zero `Vane.*` compile-time imports) runs 4 gates (`proof-audit`, `boundary-audit`, `repo-pins`, `dead-code`) across every `Vane.*` + `Main` `.olean`: standard axioms only (`propext`, `Classical.choice`, `Quot.sound`), zero `axiom`/`opaque`/`partial`/`unsafe`/`@[implemented_by]`/`@[extern]`/`@[csimp]`, zero syntax/macro/elab/`bv_decide`, strict `Vane.Proofs` isolation, untrusted `ProofLib` solver cores restricted strictly to private imports inside `Vane.Proofs.*` submodules, and compile-cone `Lean.Loop.forIn` restricted to the TCB + `Vane.Float16`. [`flake.nix`](flake.nix) replays every declaration through the independent Lean kernel (`leanchecker Vane Vane.Proofs Main Arm64`). |
 | **Could the CLI bypass verification when writing `.hwx` or ELF64?** | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) is the sole authorized compiler disk writer and exports **only** `writeVerifiedUnifiedChain`, `writeVerifiedElf`, and `writeVerifiedLlmServer`, accepting sealed private-`mk` tokens (`VerifiedUnifiedChain`, `VerifiedElf`, `VerifiedLlmServerElf`); [`Test/Audit.lean`](Test/Audit.lean) pins those exact 3 public signatures and rejects any other disk write or subprocess spawn in `Vane.*` + `Main` (except `sim-hwx`'s raw output write in [`Vane/Cli/Inspect.lean`](Vane/Cli/Inspect.lean)). |
-| **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit --tcb-and-pins`) pins its real `.olean` transitive import closure strictly to `Init.*` plus `Vane.Verify` and the frozen 5-module verifier TCB (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and `sha256sum -c spec-pins.sha256` cross-checks all 76 pins. |
-| **Does `Machine.lean` actually match real M4/M5 silicon?** | Check [`Vane/Spec/Machine.lean`](Vane/Spec/Machine.lean) + [`Vane/Spec/ConcurrentMachine.lean`](Vane/Spec/ConcurrentMachine.lean) against [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md) (**105** hardware evidence rows across M4 `h16` &amp; M5 `h17`, pinned to `Machine.lean`'s SHA-256), or run `vane sim-hwx` alongside `vane-runner` / `VaneServer` on your own hardware. |
+| **How big is the static safety TCB?** | Inspect [`Vane/Verify.lean`](Vane/Verify.lean) — [`Test/Audit.lean`](Test/Audit.lean) (`vane-audit --tcb-and-pins`) pins its real `.olean` transitive import closure strictly to `Init.*` plus `Vane.Verify` and the frozen 5-module verifier TCB (`Binary`, `TaskStream`, `Hwx`, `Register`, `Reach`), and `sha256sum -c spec-pins.sha256` cross-checks all 55 pins. |
+| **Does `Machine.lean` actually match real M4/M5 silicon?** | Check [`Vane/Spec/Machine.lean`](Vane/Spec/Machine.lean) + [`Vane/Spec/ConcurrentMachine.lean`](Vane/Spec/ConcurrentMachine.lean) against [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md) (**105** hardware evidence rows across M4 `h16` &amp; M5 `h17`, pinned to `Machine.lean`'s SHA-256), or run `vane sim-hwx` alongside `VaneServer` and `vane compare-surface` on your own hardware. |
 
 <details>
 <summary><strong>Semantic boundaries, ELF64 server proofs &amp; bit-exact fusion</strong></summary>
@@ -111,7 +107,7 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 - **Unbroken ONNX → HWX pipeline:** `vane compile-onnx` compiles self-contained static-shape FP16 &amp; quantized/palettized `.onnx` bytes via `compileOnnxBytes`, running only passes composed into `compileOnnxBytes_e2e_sound`: `layoutLiftCore` → `fuseConvActBitExactCore` → `dce` → `viewSimplify` → `fuseMatmulTransposeBitExactLoop` → `lowerCoreToAne` → `VerifiedUnifiedChain`.
 - **Unbroken ONNX → Static AArch64 ELF64 (`VaneServer`):** `vane compile-server-elf` emits a 2-segment static `aarch64-linux` ELF64 (`ET_EXEC`, `EM_AARCH64`, `p_align = 0x10000`) directly from `VerifiedUnifiedChain` — supporting single-stage graphs, multi-stage `--partition` DAGs, and 2D `--spatial-tile` graphs with verified on-CPU crop/stitch and canonical zero-padded row strides. `compileOnnxToServerElf_e2e_sound` proves `Elf16KPageSafe`, load-once startup via `/dev/accel/accel0` (`IOCTL_ANE_H16_LOAD_EXT`), fail-closed `deviceFault` exit, per-request `AsmCore.Process.Responsive` streaming under arbitrary short `read`/`write` splits and `-EINTR`, runtime `ERR_FP16_NAN` / `ERR_FP16_NENORM` guards keeping the server alive via in-band `TAG_ERR`, ping-pong `SHM_SLOT` (`fd 3`) disjoint slot preservation, clean `EOF` shutdown (`exit 0`, all ANE/dmabuf/sync fds closed), and truncated-frame shutdown (`exit 1`, zero spurious execs).
 - **Unbroken LLM → Static AArch64 ELF64 (`LlmServer`):** `vane compile-llm-server` compiles prefill chunks (optional), decode chunks, optional `final_norm`, and vocab-sharded `lm_head` chunks plus compile-time clean embed/RoPE/mask tables into a compact static AArch64 ELF64 + 16 KiB-aligned external weights bundle (`fd 4`, `WEIGHTS_FD`). `compileLlmToServerElf_e2e_sound` proves `Elf16KPageSafe`, all 6 reactive server clauses over `vaneServerMachine .h17`, `-0.0 → +0.0` canonicalization, per-slot FP16 NaN detection &amp; auto-reset, exact IEEE-754 binary16 total-order Top-K selection into `SHM_SLOT` (`fd 3`), and full multi-slot `BatchNonInterference` (KV-cache + `SHM_SLOT` isolation and singleton-batch equivalence). Both sequential (`compileLlmToVerifiedServerElf`) and parallel (`assembleVerifiedLlmServerElf`) CLI paths are locked by pinned sealing-equivalence theorems to `compileLlmToServerElf`.
-- **Explicit FP16 / ANE `neNorm` domain:** `compileOnnxBytes_e2e_sound` makes `InputsNonNaN` and `InputsNeNorm` (no `NaN` / no `-0.0`) explicit conditional preconditions keyed on `requires_non_nan_inputs` and `requires_ne_norm_inputs`. Both `VaneServer` ELFs (directly in verified AArch64 assembly before ANE dispatch) and `vane-runner` enforce those flags on runtime inputs.
+- **Explicit FP16 / ANE `neNorm` domain:** `compileOnnxBytes_e2e_sound` makes `InputsNonNaN` and `InputsNeNorm` (no `NaN` / no `-0.0`) explicit conditional preconditions keyed on `requires_non_nan_inputs` and `requires_ne_norm_inputs`. `VaneServer` ELFs enforce those flags directly in verified AArch64 assembly before ANE dispatch (returning in-band `ERR_FP16_NAN` / `ERR_FP16_NENORM`), and [`pkg/fp16/`](pkg/fp16/) provides IEEE-754 binary16 canonicalization helpers on the Go host side.
 - **Bit-exact fusion &amp; selective layout lifting:** `layoutLiftCore` selectively lifts static-weight 3D `MatMul([1, S, D], const [D, F])` into channels-first `1×1 Conv` over `[1, D, 1, S]` while tracking channels-first twins across commuting elementwise/view ops so intermediate transposes cancel automatically via `dce`; `fuseConvActBitExactCore` fuses `Conv + Act` only when `isBitExactConvAct` holds (`Conv + Relu`/`Clip`/`Sigmoid`/`Tanh`/`HardSigmoid(alpha ≥ 0.2, 0.5)`), and `fuseMatmulTransposeBitExactLoop` fuses 4D `MatMul + Transpose([0,1,3,2])` into `trA`/`trB` only when `GraphBitExactMatmul4D` holds, preserving `0 ULP` equivalence end-to-end; non-bit-exact pairs (such as `Conv + HardSigmoid(1/6, 0.5)` inside `HardSwish`) stay unfused at `0 ULP`.
 - **Offline preprocessing boundary:** Lossy or host-`Float64` preprocessing (`FP32 → FP16` weight casting, `BatchNorm` folding into `Conv`, post-training quantization/palettization) lives outside `vane` before the verified ONNX boundary, and [`tests/ort_diff_test.py`](tests/ort_diff_test.py) (`ort-diff`) differentially validates `evalOnnxBytes` and `sim-hwx` against ONNX Runtime.
 
@@ -121,7 +117,7 @@ You don't need to trust the compiler, the optimizer, or this README. Every guara
 
 ### End-to-End Verified Operators (56 ONNX Ops, 9 Native Quant/Pal Formats)
 
-All 56 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` and through static AArch64 ELF64 emission in `Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound` (backed by 6 pinned closure theorems, 105 silicon evidence rows in [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md), and 76 pins in [`spec-pins.sha256`](spec-pins.sha256)):
+All 56 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spec/OnnxGraphSem.lean), lowered in [`Vane/Frontend/Lower.lean`](Vane/Frontend/Lower.lean), differentially tested against ONNX Runtime in [`tests/ort_diff_test.py`](tests/ort_diff_test.py), and proved unbroken in `Vane.Proofs.E2E.compileOnnxBytes_e2e_sound` and through static AArch64 ELF64 emission in `Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound` (backed by 6 pinned closure theorems, 105 silicon evidence rows in [`Vane/Spec/EVIDENCE.md`](Vane/Spec/EVIDENCE.md), and 55 pins in [`spec-pins.sha256`](spec-pins.sha256)):
 
 | Category | End-to-End Verified in `compile-onnx`, `compile-server-elf` &amp; `compile-llm-server` |
 | --- | --- |
@@ -165,7 +161,7 @@ All 56 operators below are specified in [`Vane/Spec/OnnxGraphSem.lean`](Vane/Spe
 ## CLI Reference
 
 <details>
-<summary><strong>Full <code>vane</code> &amp; <code>vane-runner</code> commands, Lean projection-hint API, plus non-Nix build</strong></summary>
+<summary><strong>Full <code>vane</code> CLI commands, Lean projection-hint API, Go packages &amp; non-Nix build</strong></summary>
 
 ### `vane` (Lean 4 Compiler, ELF64 Emitter, Verifier &amp; Simulator)
 
@@ -193,6 +189,10 @@ vane validate --hwx <path> [--check-tasks]
 
 # Simulate a compiled HWX program bit-exactly against Vane/Spec/Machine.lean
 vane sim-hwx --hwx <program.hwx> --input <input.bin> [--input <input2.bin>] --out <out.bin>
+
+# Compare strided FP16 actual vs. expected output surfaces described by manifest.json
+vane compare-surface --manifest <path> --actual <path> --expected <path> \
+                     [--atol 1e-3] [--rtol 1e-3] [--max-ulp N] [--json]
 ```
 
 ### Reuse a Verified Projection Schedule in Lean
@@ -226,23 +226,9 @@ current ONNX graph for every hint. The serialized entrypoint uses the same
 theorem after parsing. Both paths check the emitted bytes against the current
 program, including task safety and donation constraints.
 
-### `vane-runner` (Minimal Go Linux `accel/ane` ABI v3 Device Runner)
+### Go Packages (`pkg/vaneserver` &amp; `pkg/fp16`)
 
-```bash
-# Probe Linux accel/ane ABI v3 devices
-vane-runner probe [--abi N] [--device PATH] [--json]
-
-# Execute a semantically verified chain.json (v2) on Linux accel/ane ABI v3
-# (--in-place uses 16 KiB aligned mmap; --alt-input checks multi-input determinism)
-vane-runner run-chain --chain out/chain.json --input input0.bin [--alt-input input0_alt.bin] \
-                      [--output-out actual.bin] [--expected sim_out.bin] [--runs 4] [--warmup 1] \
-                      [--in-place] [--pipeline] [--atol 1e-3] [--rtol 1e-3] [--max-ulp 0] \
-                      [--device PATH] [--json] [--json-out report.json]
-
-# Compare strided FP16 surface outputs against a reference surface using manifest.json
-vane-runner compare-surface --manifest out/manifest.json --actual actual.bin --expected sim_out.bin \
-                            [--atol 1e-3] [--rtol 1e-3] [--max-ulp 0] [--json]
-```
+Zero-dependency (`CGO_ENABLED=0`) Go packages for probing Linux `accel/ane` ABI v3 devices (`vaneserver.ProbeDevice`, `vaneserver.ProbeDevices`), driving verified static `VaneServer` and `LlmServer` ELF64 workers (`vaneserver.Open`, `vaneserver.OpenWithMetaFile`, `vaneserver.OpenWithWeights`, `vaneserver.StartLlm`, plus Top-K sampling via `vaneserver.Greedy` / `vaneserver.Sample`), and converting/canonicalizing IEEE-754 binary16 tensors (`pkg/fp16`).
 
 ### Building Inside `nix develop` (or with Prebuilt `arm64-semantics`)
 
@@ -258,7 +244,6 @@ LEAN_PATH=.lake/build/lib/lean leanchecker Vane Vane.Proofs Main Arm64
 lake shake Vane Vane.Proofs Main && lake shake Test.Main && lake shake Test.Audit
 VANE_BIN=.lake/build/bin/vane go test -race -v ./...
 python3 tests/ort_diff_test.py --vane .lake/build/bin/vane --repo-root .
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 ```
 
 </details>
@@ -277,11 +262,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o vane-runner ./cmd/vane-runner
 | [`Vane/Elf/`](Vane/Elf/) | Pure-Lean static `aarch64-linux` ELF64 emitters (`AArch64Emit.lean`, `Elf64Emit.lean`, `ServerEmit.lean`, `SpatialServerEmit.lean`, `LlmBundle.lean`, `LlmServerAsm.lean`, `LlmServerEmit.lean`) for verified `VaneServer` (`vane compile-server-elf`) and `LlmServer` (`vane compile-llm-server`) binaries |
 | [`Vane/Proofs/`](Vane/Proofs/) | Kernel-checked soundness proofs: ONNX → HWX (`E2E.lean`) and whole-process static AArch64 ELF64 proofs (`Elf/ServerE2E.lean`, `Elf/SpatialServerE2E.lean`, `Elf/LlmServerE2E.lean`), 0 `sorry`, standard axioms only |
 | [`Vane/Cli/Emit.lean`](Vane/Cli/Emit.lean) | Sole authorized disk writer exporting exactly 3 sealed writers (`writeVerifiedUnifiedChain`, `writeVerifiedElf`, `writeVerifiedLlmServer`) over private-`mk` tokens (checked by `vane-audit`) |
-| [`pkg/vaneserver/`](pkg/vaneserver/) &amp; [`pkg/fp16/`](pkg/fp16/) | Public zero-dependency (`CGO_ENABLED=0`) Go host client for verified static `VaneServer` / `LlmServer` ELF64 workers (`SHM_SLOT` fd 3, external weights fd 4, Top-K sampler) and IEEE-754 FP16 conversion |
-| [`cmd/vane-runner/`](cmd/vane-runner/) | Minimal zero-dependency Go Linux `accel/ane` ABI v3 device runner (`probe`, `run-chain`, `compare-surface`) |
+| [`Vane/Cli/Inspect.lean`](Vane/Cli/Inspect.lean) | Pure-Lean HWX validation, bit-exact simulation, and strided FP16 surface comparison (`vane validate`, `vane sim-hwx`, `vane compare-surface`) |
+| [`pkg/vaneserver/`](pkg/vaneserver/) &amp; [`pkg/fp16/`](pkg/fp16/) | Public zero-dependency (`CGO_ENABLED=0`) Go host client for verified static `VaneServer` / `LlmServer` ELF64 workers (`Open`, `StartLlm`, `SHM_SLOT` fd 3, external weights fd 4, Top-K sampler), Linux `accel/ane` device probing (`ProbeDevice`, `ProbeDevices`), and IEEE-754 FP16 conversion |
 | [`scripts/`](scripts/) | Offline verified ONNX and `--server-elf` exporters ([`export_llm_decoder.py`](scripts/export_llm_decoder.py), [`export_kokoro.py`](scripts/export_kokoro.py), [`export_parakeet.py`](scripts/export_parakeet.py), [`export_whisper.py`](scripts/export_whisper.py), [`export_moonshine.py`](scripts/export_moonshine.py), [`export_deit_tiny.py`](scripts/export_deit_tiny.py), [`export_selfie_segmentation.py`](scripts/export_selfie_segmentation.py), [`export_face_landmarker.py`](scripts/export_face_landmarker.py)) |
 | [`tests/models/`](tests/models/) &amp; [`tests/ort_diff_test.py`](tests/ort_diff_test.py) | 6 pinned FP16 ONNX fixtures and ONNX Runtime differential test suite (`ort-diff`) |
-| [`spec-pins.sha256`](spec-pins.sha256) | SHA-256 pin table locking 76 spec, TCB, ELF, CLI, governance, runner, ORT-diff, and model fixture files |
+| [`spec-pins.sha256`](spec-pins.sha256) | SHA-256 pin table locking 55 spec, TCB, ELF, CLI, governance, ORT-diff, and model fixture files |
 | [`Test/Audit.lean`](Test/Audit.lean) | Compiled `.olean` auditor (`vane-audit`): 4 gates (`proof-audit`, `boundary-audit`, `repo-pins`, `dead-code`), 6 pinned E2E/sealing closure hashes, TCB/ProofLib/ONNX-seal/CLI-emit/loop guards, and `spec-pins.sha256` + `EVIDENCE.md` verification |
 
 See [VerifyRoadmap.md](VerifyRoadmap.md) for the v3 end-to-end verification architecture and completed milestones, [ROADMAP.md](ROADMAP.md) for broader project history and upcoming work, and [AGENTS.md](AGENTS.md) for contributor &amp; CI guidelines. Licensed under [MIT](LICENSE).

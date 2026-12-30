@@ -88,7 +88,7 @@
   <rect x="670" y="170" width="172" height="61" rx="7" fill="#f6f8fa" stroke="#059669" stroke-width="1.4" />
   <text x="756" y="190" text-anchor="middle" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.5" font-weight="700">Linux /dev/accel/accel0</text>
   <text x="756" y="206" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="8.9">syscalls · SHM fd 3 · fd 4</text>
-  <text x="756" y="221" text-anchor="middle" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="9.4">pkg/vaneserver · vane-runner</text>
+  <text x="756" y="221" text-anchor="middle" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="9.4">pkg/vaneserver · pkg/fp16</text>
 
   <!-- ROW 2: Verified Executable & Bundle Outputs (y=248..340) -->
   <rect x="18" y="248" width="266" height="92" rx="7" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
@@ -116,7 +116,7 @@
   <text x="589" y="287" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.3">1-step, K-step DAG &amp; T-step tiled chains</text>
   <text x="589" y="302" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.3">H/W L2 strips · SOK · bit-exact sim-hwx</text>
   <rect x="588" y="311" width="242" height="21" rx="4.5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="709" y="325" text-anchor="middle" fill="#b45309" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.1">vane compile-onnx · vane-runner</text>
+  <text x="709" y="325" text-anchor="middle" fill="#b45309" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.1">vane compile-onnx · compare-surface</text>
 
   <!-- ROW 3: End-to-End Trust Boundary (y=356..506) -->
   <rect x="18" y="356" width="824" height="150" rx="8" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1.2" stroke-dasharray="5 3.5" />
@@ -140,7 +140,7 @@
   <text x="430" y="435" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="8.6" font-weight="700">arm64-semantics · VaneMachine</text>
   <text x="430" y="449" text-anchor="middle" fill="#1d4ed8" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="8.6" font-weight="700">VaneServer · LlmServer specs</text>
   <rect x="326" y="459" width="208" height="23" rx="4.5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="430" y="474" text-anchor="middle" fill="#1d4ed8" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.0">spec-pins.sha256 (76 files)</text>
+  <text x="430" y="474" text-anchor="middle" fill="#1d4ed8" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.0">spec-pins.sha256 (55 files)</text>
 
   <line x1="550" y1="440" x2="592" y2="440" stroke="#059669" stroke-width="1.7" marker-start="url(#arr-ok)" marker-end="url(#arr-ok)" />
   <text x="571" y="431" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.2">0 ULP</text>

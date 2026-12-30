@@ -1685,10 +1685,6 @@ def legacyOnnxOpsRel : String := "Vane/Frontend/legacy-onnx-ops.txt"
 /-- Directories whose every file must be pinned in `spec-pins.sha256`. -/
 def pinnedDirs : List String := [
   "Vane/Spec",
-  "cmd/vane-runner",
-  "internal/ane",
-  "internal/fp16",
-  "internal/ref",
   "tests/models"
 ]
 
@@ -2343,17 +2339,16 @@ def boundariesSelfTest : Except String Unit := do
   let baseOnDisk : Array (String × String) :=
     #[("Vane/Spec/Machine.lean", hA),
       ("Vane/Spec/EVIDENCE.md", hB),
-      ("cmd/vane-runner/main.go", hA),
-      ("internal/ane/chain.go", hA),
-      ("internal/fp16/fp16.go", hA),
-      ("internal/ref/ref.go", hA),
       ("tests/models/relu_fp16.onnx", hA)] ++
     (pinnedFixedFiles.toArray.map fun p => (p, hA))
   let goodPins := String.intercalate "\n" (baseOnDisk.toList.map fun (p, h) => s!"{h}  {p}") ++ "\n"
   assertNoErr "spec-pins valid" (verifySpecPinsPure goodPins baseOnDisk)
-  assertErrContains "spec-pins tampered file"
-    (verifySpecPinsPure goodPins (baseOnDisk.set! 2 ("cmd/vane-runner/main.go", hB)))
-    "cmd/vane-runner/main.go has SHA-256"
+  assertErrContains "spec-pins tampered model file"
+    (verifySpecPinsPure goodPins (baseOnDisk.set! 2 ("tests/models/relu_fp16.onnx", hB)))
+    "tests/models/relu_fp16.onnx has SHA-256"
+  assertErrContains "spec-pins tampered fixed file"
+    (verifySpecPinsPure goodPins (baseOnDisk.set! 3 ("Main.lean", hB)))
+    "Main.lean has SHA-256"
   assertErrContains "spec-pins unpinned spec file"
     (verifySpecPinsPure goodPins (baseOnDisk.push ("Vane/Spec/New.lean", hA)))
     "Vane/Spec/New.lean is not pinned"

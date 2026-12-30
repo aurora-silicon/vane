@@ -51,6 +51,7 @@ import Test.ServerEmit
 import Test.LlmServerSpec
 import Test.LlmServerEmit
 import Test.VerifyHangZoo
+import Test.CompareSurface
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -151,6 +152,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => LlmServerSpecTests.runLlmServerSpecTests parallel),
     timedSuite "LlmServerEmitTests.runLlmServerEmitTests"
       (fun () => LlmServerEmitTests.runLlmServerEmitTests parallel),
+    timedSuite "CompareSurfaceTests.runCompareSurfaceTests"
+      (fun () => CompareSurfaceTests.runCompareSurfaceTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites
