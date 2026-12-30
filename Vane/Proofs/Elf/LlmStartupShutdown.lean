@@ -1,15 +1,15 @@
 module
 
-import Vane.Proofs.Elf.ServerSyscalls
+import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.ServerStepComb
-import all Vane.Proofs.Elf.LlmLoader
+import all Vane.Proofs.Elf.Llm.Loader
 import all Vane.Elf.ServerEmit
-import all Vane.Proofs.Elf.LlmStepRules
-import Vane.Proofs.Elf.ServerInv
-public import Vane.Proofs.Elf.LlmInv
-import all Vane.Proofs.Elf.LlmInv
-import Vane.Proofs.Elf.LlmStartupShutdownLoadLoop
-import Vane.Proofs.Elf.LlmStartupShutdownSyscalls
+import all Vane.Proofs.Elf.Llm.StepRules
+import Vane.Proofs.Elf.Server.Inv
+public import Vane.Proofs.Elf.Llm.Inv
+import all Vane.Proofs.Elf.Llm.Inv
+import Vane.Proofs.Elf.Llm.StartupShutdownLoadLoop
+import Vane.Proofs.Elf.Llm.StartupShutdownSyscalls
 
 public section
 

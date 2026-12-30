@@ -2,7 +2,7 @@ module
 
 import all Vane.Proofs.Elf.Core.VaneSep.RA
 import all Vane.Proofs.Elf.Core.VaneSep.Model
-import Vane.Proofs.Elf.StepRules
+import Vane.Proofs.Elf.Core.StepRules
 
 /-!
 # Vane Separation-Logic Adequacy & Spatial Write Frame Rules (`Vane.Proofs.Elf.Core.VaneSep.Frame`)

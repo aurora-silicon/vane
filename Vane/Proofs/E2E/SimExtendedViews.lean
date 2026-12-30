@@ -5,7 +5,7 @@ public import Vane.Proofs.E2E.SimExtendedViews.Helpers
 public import Vane.Proofs.E2E.SimExtendedViews.ReshapeTranspose
 public import Vane.Proofs.E2E.SimExtendedViews.UnsqueezeSqueeze
 import Vane.Proofs.E2E.SimExtendedBase
-import Vane.Proofs.E2E.SimExtendedBaseLiftFinal
+import Vane.Proofs.E2E.SimExtendedBase.LiftFinal
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedRuntime.State

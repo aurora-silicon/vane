@@ -3,16 +3,16 @@ module
 public import Vane.Elf.ServerEmit
 public import Vane.Elf.Elf64Emit
 
-import Vane.Proofs.Elf.ServerTarget
-import Vane.Proofs.Elf.ServerResp
-import Vane.Proofs.Elf.ServerRequest
+import Vane.Proofs.Elf.Server.Target
+import Vane.Proofs.Elf.Server.Resp
+import Vane.Proofs.Elf.Server.Request
 import Vane.Proofs.Elf.SpatialServerE2E
-import Vane.Proofs.Elf.SpatialServerLayout
+import Vane.Proofs.Elf.Spatial.Layout
 import Vane.Proofs.Elf.OutputPadding
 import Vane.Proofs.E2E
 import Vane.Proofs.VerifyChain
 import Vane.Proofs.ConcurrentSync.Core
-import all Vane.Proofs.Elf.Plan
+import all Vane.Proofs.Elf.Core.Plan
 import all Vane.Elf.ServerEmit
 import all Vane.Elf.Elf64Emit
 import all Vane.UnifiedChain

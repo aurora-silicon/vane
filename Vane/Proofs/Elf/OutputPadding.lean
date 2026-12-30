@@ -4,12 +4,12 @@ public import Vane.Spec.FrozenVerifyChain
 public import Vane.Spec.VaneMachine
 import all Vane.Backend.ValidateDag
 import all Vane.VerifyChain
-import Vane.Proofs.Elf.Padding
-import Vane.Proofs.Elf.OutputPaddingPres
-import Vane.Proofs.Elf.OutputPaddingOps
-import Vane.Proofs.Elf.OutputPaddingTasks
-import Vane.Proofs.Elf.OutputPaddingDag
-import Vane.Proofs.Elf.OutputPaddingMultiDag
+import Vane.Proofs.Elf.Core.Padding
+import Vane.Proofs.Elf.OutputPadding.Pres
+import Vane.Proofs.Elf.OutputPadding.Ops
+import Vane.Proofs.Elf.OutputPadding.Tasks
+import Vane.Proofs.Elf.OutputPadding.Dag
+import Vane.Proofs.Elf.OutputPadding.MultiDag
 import Vane.Proofs.ProofHelpers
 public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag

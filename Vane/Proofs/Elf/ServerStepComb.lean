@@ -1,7 +1,7 @@
 module
 
-public import Vane.Proofs.Elf.ServerLoader
-public import Vane.Proofs.Elf.StepRules
+public import Vane.Proofs.Elf.Server.Loader
+public import Vane.Proofs.Elf.Core.StepRules
 import Vane.Proofs.Elf.Core.StepComb
 
 public section
