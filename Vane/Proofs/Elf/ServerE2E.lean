@@ -6,6 +6,8 @@ public import Vane.Elf.Elf64Emit
 import Vane.Proofs.Elf.ServerTarget
 import Vane.Proofs.Elf.ServerResp
 import Vane.Proofs.Elf.ServerRequest
+import Vane.Proofs.Elf.SpatialServerE2E
+import Vane.Proofs.Elf.SpatialServerLayout
 import Vane.Proofs.Elf.OutputPadding
 import Vane.Proofs.E2E
 import Vane.Proofs.VerifyChain
@@ -340,7 +342,13 @@ theorem compileOnnxToServerElf_e2e_sound :
   obtain ⟨chain, hComp, h1⟩ := Layout.except_bind_ok hCompile
   obtain ⟨⟨buf, srv'⟩, hRaw, h2⟩ := Layout.except_bind_ok h1
   cases h2
-  have P : CompiledServerPlan chain buf srv := Classical.choice (compileChainToServerElfRaw_plan hRaw)
+  cases hKind : chain.kind with
+  | spatialTile vt =>
+    unfold compileChainToServerElfRaw at hRaw
+    rw [hKind] at hRaw
+    exact Vane.Proofs.Elf.SpatialServerE2E.compileSpatialTiled_server_e2e_sound hComp hKind hRaw
+  | dag vc =>
+  have P : CompiledServerPlan chain buf srv := Classical.choice (compileChainToServerElfRaw_plan hKind hRaw)
   have hTarget := compileOnnxBytes_dag_target hComp P.kind_eq
   have hShmF := srvShmLayout_fields P
   have hReqNN : srv.reqNonNaN = P.L.reqNonNaN := P.L.reqNonNaN_srv
@@ -362,7 +370,7 @@ theorem compileOnnxToServerElf_e2e_sound :
     exact ⟨outSurfs, hEv,
       by rw [hShmEq, hShmF.2.2.1]; exact (srv_inLayout_frame_props P hSz hBy).1,
       by rw [hShmEq, hShmF.2.2.2]; exact srvWitness_outBytes_eq W⟩
-  · refine ⟨compileChainToServerElfRaw_elf16KPageSafe hRaw, ?_, ?_, ServerInv P, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · refine ⟨compileChainToServerElfRaw_elf16KPageSafe hKind hRaw, ?_, ?_, ServerInv P, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     -- Non-vacuity: concrete all-zero valid frame `frame0` accepted on slot 0
     · obtain ⟨model, inSpecs, _, hParse, hInSpecs, _, _, _⟩ := compileOnnxBytes_dag_desc_inputs hComp P.kind_eq
       let frame0 : Array (Surface UInt16) :=
@@ -454,16 +462,24 @@ theorem compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf
     | ok pair =>
       rcases pair with ⟨buf, srv⟩
       simp only [hRaw] at h
-      cases hMeta : extractDagIoMeta chain with
+      cases hMeta : extractDagIoMeta chain srv.shmSlotLayout.outBytes with
       | error e => simp [hMeta] at h
       | ok ioMeta =>
         rcases ioMeta with ⟨inputs, outputs⟩
         simp only [hMeta, pure, Except.pure, Except.ok.injEq] at h
         subst h
-        obtain ⟨P⟩ := compileChainToServerElfRaw_plan hRaw
-        refine ⟨srv, ?_, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        have hElfBytes : srv.elfBytes = buf.data.toList.map (fun b => BitVec.ofNat 8 b.toNat) := by
+          cases hKind : chain.kind with
+          | dag vc =>
+            obtain ⟨P⟩ := compileChainToServerElfRaw_plan hKind hRaw
+            exact P.L.elfBytes_eq
+          | spatialTile vt =>
+            unfold compileChainToServerElfRaw at hRaw
+            rw [hKind] at hRaw
+            obtain ⟨P⟩ := Vane.Proofs.Elf.SpatialServerLayout.compileSpatialTiledToServerElfRaw_plan hRaw
+            exact P.L.elfBytes_eq
+        refine ⟨srv, ?_, hElfBytes, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
         · unfold compileOnnxToServerElf
           simp only [hComp, hRaw, bind, Except.bind, pure, Except.pure]
-        · exact P.L.elfBytes_eq
 
 end Vane.Proofs.Elf.ServerE2E

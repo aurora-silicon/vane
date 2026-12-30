@@ -59,6 +59,7 @@ public import Vane.UnifiedChain
 public import Vane.WeightTemplate
 public import Vane.Elf.AArch64Emit
 public import Vane.Elf.Common
+public import Vane.Elf.SpatialServerEmit
 public import Vane.Elf.ServerEmit
 public import Vane.Elf.Elf64Emit
 public import Vane.Elf.LlmBundle
