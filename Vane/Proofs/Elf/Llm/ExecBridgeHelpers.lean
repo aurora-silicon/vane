@@ -4,7 +4,6 @@ public import Vane.Proofs.Elf.Core.Padding
 public import Vane.Proofs.Elf.Llm.Loader
 public import Vane.Spec.FrozenVerifyChain
 import all Vane.Proofs.Elf.Server.ExecBridge
-import all Vane.Elf.LlmBundle
 import Vane.Proofs.Elf.OutputPadding
 import Vane.Proofs.Elf.Core.OutputSize
 import Vane.Proofs.E2E

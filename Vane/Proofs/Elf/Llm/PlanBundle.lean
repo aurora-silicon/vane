@@ -1,10 +1,7 @@
 module
 
-import all Vane.Proofs.Elf.Llm.Layout
 import all Vane.Proofs.Elf.Core.Layout
 import all Vane.Elf.LlmBundle
-import all Vane.VerifiedHwx
-import all Vane.Hwx
 
 import Vane.Proofs.Elf.Llm.PlanChunk
 

@@ -1,7 +1,6 @@
 module
 
 
-import all Vane.Proofs.Elf.Llm.StepRules
 public import Vane.Proofs.Elf.Llm.Inv
 import all Vane.Proofs.Elf.Llm.Inv
 import Vane.Proofs.Elf.Llm.RequestHelpers

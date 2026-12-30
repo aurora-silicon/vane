@@ -2,12 +2,7 @@ module
 
 public import Vane.Proofs.Elf.Spatial.Plan
 public import Vane.Proofs.Elf.Spatial.Decode
-import all Vane.Elf.SpatialServerEmit
-import all Vane.TaskStream
-import all Vane.Proofs.Elf.Core.Layout
 import all Vane.Proofs.Elf.Core.Loader
-import all Vane.Proofs.Elf.Core.Plan
-import all Vane.Proofs.Elf.Spatial.Decode
 import all Vane.Proofs.Elf.Spatial.Plan
 
 public section

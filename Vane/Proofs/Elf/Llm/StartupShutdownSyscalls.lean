@@ -6,7 +6,6 @@ import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.LoadLoop
 import all Vane.Proofs.Elf.Llm.Loader
-import all Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Server.Inv
 
 public section

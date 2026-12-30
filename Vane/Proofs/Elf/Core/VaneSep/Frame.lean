@@ -1,6 +1,6 @@
 module
 
-import all Vane.Proofs.Elf.Core.VaneSep.RA
+import Vane.Proofs.Elf.Core.VaneSep.RA
 import all Vane.Proofs.Elf.Core.VaneSep.Model
 import Vane.Proofs.Elf.Core.StepRules
 

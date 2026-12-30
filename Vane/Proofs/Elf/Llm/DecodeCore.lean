@@ -1,7 +1,6 @@
 module
 
 import all Vane.Proofs.Elf.Llm.StepRules
-import all Vane.Elf.LlmServerEmit
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Llm.HostPack
 import all Vane.Proofs.Elf.Llm.TopKProps

@@ -4,7 +4,6 @@ public import Vane.Proofs.Elf.Core.Layout
 public import Vane.Elf.SpatialServerEmit
 import all Vane.Elf.SpatialServerEmit
 import all Vane.Hwx
-import all Vane.Proofs.Elf.Core.Layout
 import all Vane.Proofs.Elf.Core.Plan
 
 public section

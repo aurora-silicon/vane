@@ -12,10 +12,8 @@ import Vane.Proofs.Elf.Core.OutputSize
 import Vane.Proofs.ConcurrentSync.Core
 import Vane.Proofs.VerifyTile
 import all Vane.Proofs.E2E
-import all Vane.Proofs.VerifyTileView
+import Vane.Proofs.VerifyTileView
 import all Vane.Proofs.Elf.Spatial.Layout
-import all Vane.Proofs.Elf.Spatial.Surface
-import all Vane.UnifiedChain
 
 public section
 

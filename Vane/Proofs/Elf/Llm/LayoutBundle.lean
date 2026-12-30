@@ -3,7 +3,6 @@ module
 public import Vane.Proofs.Elf.Llm.LayoutRodata
 public import Vane.Proofs.Elf.Llm.LayoutBss
 import all Vane.Elf.LlmBundle
-import all Vane.Elf.LlmServerEmit
 import all Vane.Proofs.Elf.Core.Layout
 import Vane.Proofs.Elf.Llm.TopKProps
 public import Vane.Proofs.Elf.Llm.StepRules

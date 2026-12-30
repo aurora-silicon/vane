@@ -2,7 +2,6 @@ module
 
 
 import all Vane.Proofs.Elf.Llm.StepRules
-import all Vane.Elf.LlmBundle
 import Vane.Proofs.Elf.Llm.Inv
 import Vane.Proofs.Elf.Core.StepRules
 

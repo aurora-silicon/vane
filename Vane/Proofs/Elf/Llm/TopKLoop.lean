@@ -3,7 +3,6 @@ module
 public import Vane.Proofs.Elf.Llm.TopKProps
 import all Vane.Proofs.Elf.Llm.TopKProps
 import Vane.Proofs.Elf.Server.Inv
-import all Vane.Proofs.Elf.Llm.StepRules
 import all Vane.Proofs.Elf.Llm.LeafLoops
 import Vane.Proofs.Elf.ServerStepComb
 public import Vane.Proofs.Elf.Llm.TopKLoopHelpers

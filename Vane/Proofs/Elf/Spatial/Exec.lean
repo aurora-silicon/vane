@@ -9,8 +9,8 @@ import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Server.ExecBridge
 import all Vane.Proofs.Elf.Core.Padding
 import Vane.Proofs.ConcurrentSync.Core
-import all Vane.Proofs.Elf.Spatial.Loader
-import all Vane.Proofs.Elf.Spatial.Inv
+import all Vane.Proofs.Elf.Spatial.Decode
+import all Vane.Proofs.Elf.Spatial.Plan
 import all Vane.UnifiedChain
 
 public section

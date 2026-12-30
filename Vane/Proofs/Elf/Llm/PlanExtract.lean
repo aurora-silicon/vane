@@ -3,8 +3,6 @@ module
 
 import all Vane.Proofs.Elf.Llm.PlanBundle
 import all Vane.Proofs.Elf.Llm.PlanRodata
-import all Vane.Elf.LlmBundle
-import all Vane.VerifiedHwx
 
 import Vane.Proofs.Elf.Llm.PlanBundle
 

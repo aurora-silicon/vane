@@ -2,9 +2,6 @@ module
 
 public import Vane.Proofs.Elf.Spatial.Inv
 import all Vane.Proofs.Elf.Spatial.Decode
-import all Vane.Proofs.Elf.Spatial.Layout
-import all Vane.Proofs.Elf.Core.Decode
-import all Vane.Proofs.Elf.Core.Plan
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.Server.Inv

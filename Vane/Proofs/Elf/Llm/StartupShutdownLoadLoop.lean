@@ -6,9 +6,6 @@ import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.LoadLoop
 import Vane.Proofs.Elf.Server.Rodata
 import all Vane.Proofs.Elf.Llm.Loader
-import all Vane.VerifiedHwx
-import all Vane.Verify
-import all Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Llm.Inv
 

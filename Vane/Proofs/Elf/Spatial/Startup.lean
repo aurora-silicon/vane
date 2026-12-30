@@ -9,9 +9,8 @@ import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.Server.LoadLoop
 import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Server.StartupShutdown
-import all Vane.Proofs.Elf.Spatial.Loader
+import all Vane.Proofs.Elf.Spatial.Decode
 import all Vane.Proofs.Elf.Spatial.Inv
-import all Vane.Proofs.Elf.Server.Inv
 
 public section
 
