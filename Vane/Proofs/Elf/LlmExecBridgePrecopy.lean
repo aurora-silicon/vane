@@ -104,7 +104,6 @@ theorem readH16Buffers_eq_of_read8 {m1 m2 : Arm64.Memory} {base : BitVec 64} {n 
         exact h (16 + j) (by omega)
     rw [h0, hrest]
 
-set_option maxHeartbeats 600000 in
 /-- Single iteration of `chunk_precopy_loop` (`pcAt 680 → 680` when `copyRem > 0`). -/
 private theorem chunk_precopy_step {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
@@ -440,7 +439,6 @@ theorem chunk_precopy_loop_run {spec buf srv} {P : CompiledLlmPlan spec buf srv}
       rw [hOut2 a (fun c hc j hj => ha c (by rw [hDrop]; exact List.mem_cons_of_mem _ hc) j hj)]
       exact hOut1 a (fun j hj => ha cp0 (by rw [hDrop]; exact List.mem_cons_self) j hj)
 
-set_option maxHeartbeats 600000 in
 /-- Single iteration of `chunk_buf_loop` (`pcAt 703 → 703` when `bufRem > 0`). -/
 private theorem chunk_buf_step {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
@@ -765,7 +763,182 @@ private theorem read64_split_u32 (m' : Arm64.Memory) (a : BitVec 64) (v : Nat) (
   · apply BitVec.eq_of_toNat_eq
     simp [BitVec.truncate, Nat.shiftRight_eq_div_pow, Nat.mod_eq_of_lt (show v < 2 ^ 64 by omega), Nat.div_eq_of_lt hv]
 
-set_option maxHeartbeats 800000 in
+/-- Phase 1 of `chunk_prep_exec_args`: write `H16ExecArgs` (`buffersPtr`, `count`, `flags = 0`)
+    at `loadArgs + 320` (`pcAt 719 → 723`). -/
+private theorem chunk_prep_exec_mem {spec buf srv} {P : CompiledLlmPlan spec buf srv}
+    {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
+    {s : VaneState} {tr : List VaneEffect}
+    {stepAddr : BitVec 64} {bufCount : Nat}
+    (hBufLe4 : bufCount ≤ 4)
+    (hrun : s.cpu.status = .Running) (hpc : s.cpu.pc = pcAt 719)
+    (hmem : LlmMemOk P.L ctx s.cpu.mem)
+    (hRdCnt : FrozenRead64 s.cpu.mem (stepAddr + 16#64) (BitVec.ofNat 64 bufCount))
+    (hx7 : s.cpu.readReg64 .x7 = stepAddr)
+    (hx23 : s.cpu.readReg64 (.gpr 23#5) = llmBssAddr P.L P.L.bundle.bss.loadArgsOff)
+    (hcont : ∀ s1,
+      s1.cpu.status = .Running →
+      s1.cpu.pc = pcAt 723 →
+      MemFramePreserved s.cpu.mem s1.cpu.mem →
+      (readH16ExecArgs s1.cpu.mem (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))).buffersPtr =
+        llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336) →
+      (readH16ExecArgs s1.cpu.mem (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))).count = BitVec.ofNat 32 bufCount →
+      (readH16ExecArgs s1.cpu.mem (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))).flags = 0#32 →
+      (∀ a, (∀ k < 16, a ≠ llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320 + k)) →
+        s1.cpu.mem.read8 a = s.cpu.mem.read8 a) →
+      s1.cpu.os = s.cpu.os →
+      s1.dev = s.dev →
+      (∀ r : BitVec 5, r ≠ 11#5 → r ≠ 12#5 →
+        s1.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
+      VaneServerStepReachesTrace .h17 done s1 tr) :
+    VaneServerStepReachesTrace .h17 done s tr := by
+  have hcode := hmem.codeLoaded
+  have hTotLe := llmBss_total_le_seg1MemSz P.L
+  have hLALe := P.L.bssBounds.region_le_total .loadArgsBlock
+  simp only [LlmBssBounds.regionRange] at hLALe
+  have hcw0 : s.cpu.mem.canWrite (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64) 8 = true := by
+    rw [show (320#64 : BitVec 64) = BitVec.ofNat 64 320 from rfl, llmBssAddr_add]; exact hmem.canWrite_bss (by omega)
+  refine ls_addImm 719 (.gpr 12#5) (.gpr 23#5) 336#12 false (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) hrun hpc hcode
+    (by simp only [hx23, Bool.false_eq_true, ↓reduceIte, show BitVec.zeroExtend 64 336#12 = BitVec.ofNat 64 336 from rfl, llmBssAddr_add]) ?_
+  refine ls_str64 720 (.gpr 12#5) (.gpr 23#5) 320#64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
+    (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) (by simp [hrun]) rfl hcode
+    (by simp [readReg64_writeReg64_gpr, hx23]) (by simp [readReg64_writeReg64_gpr]) hcw0 ?_
+  have hf1 := memFramePreserved_write64 (m := s.cpu.mem) (addr := llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
+    (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) hcw0
+  have hcode1 := hf1.codeLoaded hcode
+  have hRdCnt1 := hRdCnt.of_frame hf1
+  refine ls_ldr64 721 (.gpr 11#5) .x7 16#64 (stepAddr + 16#64) (BitVec.ofNat 64 bufCount) (by simp [hrun]) rfl
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode1)
+    (by simp [readReg64_writeReg64_gpr, hx7])
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hRdCnt1.1)
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hRdCnt1.2.1) ?_
+  have hcw1 : (s.cpu.mem.write64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
+      (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336))).canWrite
+      (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64) 8 = true := by
+    apply hf1.canWrite; rw [show (328#64 : BitVec 64) = BitVec.ofNat 64 328 from rfl, llmBssAddr_add]
+    exact hmem.canWrite_bss (by omega)
+  refine ls_str64 722 (.gpr 11#5) (.gpr 23#5) 328#64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64)
+    (BitVec.ofNat 64 bufCount) (by simp [hrun]) rfl
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode1)
+    (by simp [readReg64_writeReg64_gpr, hx23]) (by simp [readReg64_writeReg64_gpr])
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcw1) ?_
+  have hf2 := memFramePreserved_write64
+    (m := s.cpu.mem.write64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
+      (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)))
+    (addr := llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64) (BitVec.ofNat 64 bufCount) hcw1
+  let m2 := (s.cpu.mem.write64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
+      (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336))).write64
+    (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64) (BitVec.ofNat 64 bufCount)
+  have hOut12 : ∀ a, (∀ k < 16, a ≠ llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320 + k)) →
+      m2.read8 a = s.cpu.mem.read8 a := fun a ha => by
+    dsimp only [m2]
+    rw [read8_write64_ne _ _ fun k hk => by
+          rw [show (328#64 : BitVec 64) = BitVec.ofNat 64 328 from rfl, llmBssAddr_add, llmBssAddr_add,
+              show P.L.bundle.bss.loadArgsOff + 328 + k = P.L.bundle.bss.loadArgsOff + 320 + (8 + k) by omega]
+          exact ha (8 + k) (by omega),
+        read8_write64_ne _ _ fun k hk => by
+          rw [show (320#64 : BitVec 64) = BitVec.ofNat 64 320 from rfl, llmBssAddr_add, llmBssAddr_add]
+          exact ha k (by omega)]
+  have hEA := readH16Buffer_write_pair (m := s.cpu.mem)
+    (addr := llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))
+    (ptr := llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) (sz := BitVec.ofNat 64 bufCount)
+  have hAddr320 : llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64 = llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) := by
+    rw [show (320#64 : BitVec 64) = BitVec.ofNat 64 320 from rfl, llmBssAddr_add]
+  have hAddr328 : llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64 = llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64 := by
+    rw [show (328#64 : BitVec 64) = BitVec.ofNat 64 328 from rfl, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl,
+        llmBssAddr_add, llmBssAddr_add]
+  have hR64_0 : m2.read64 (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320)) =
+      llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336) := by
+    dsimp only [m2]; rw [hAddr320, hAddr328]; exact congrArg H16Buffer.ptr hEA
+  have hR64_8 : m2.read64 (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64) =
+      BitVec.ofNat 64 bufCount := by
+    dsimp only [m2]; rw [hAddr320, hAddr328]; exact congrArg H16Buffer.size hEA
+  have hS32 := read64_split_u32 m2 (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64) bufCount (by omega) hR64_8
+  have h12eq : llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 12#64 =
+      llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64 + 4#64 := by rw [BitVec.add_assoc]; rfl
+  exact hcont _ (by simp [hrun]) rfl
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hf1.trans hf2)
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; unfold readH16ExecArgs; exact hR64_0)
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; unfold readH16ExecArgs; exact hS32.1)
+    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; unfold readH16ExecArgs; rw [h12eq]; exact hS32.2)
+    (fun a ha => by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hOut12 a ha) rfl rfl
+    (fun r h11 h12 => by
+      by_cases h31 : r = 31#5
+      · subst h31; rfl
+      · simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
+          beq_false_of_ne h31, beq_false_of_ne h11, beq_false_of_ne h12,
+          Bool.false_eq_true, ↓reduceIte])
+
+/-- Phase 2 of `chunk_prep_exec_args`: load `slotFd` and ioctl arguments into `x0, x1, x2, x8`
+    without modifying memory (`pcAt 723 → 730`). -/
+private theorem chunk_prep_exec_regs {spec buf srv} {P : CompiledLlmPlan spec buf srv}
+    {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
+    {s : VaneState} {tr : List VaneEffect}
+    {stepAddr : BitVec 64} {progIdx : Nat}
+    (hProgLt : progIdx < P.L.bundle.numProgs)
+    (hrun : s.cpu.status = .Running) (hpc : s.cpu.pc = pcAt 723)
+    (hmem : LlmMemOk P.L ctx s.cpu.mem)
+    (hRdProg : FrozenRead64 s.cpu.mem stepAddr (BitVec.ofNat 64 progIdx))
+    (hSlotFd : s.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx)) = BitVec.ofNat 64 (5 + progIdx))
+    (hx7 : s.cpu.readReg64 .x7 = stepAddr)
+    (hx20 : s.cpu.readReg64 (.gpr 20#5) = llmBssAddr P.L P.L.bundle.bss.slotFdsOff)
+    (hx23 : s.cpu.readReg64 (.gpr 23#5) = llmBssAddr P.L P.L.bundle.bss.loadArgsOff)
+    (hcont : ∀ s',
+      s'.cpu.status = .Running →
+      s'.cpu.pc = pcAt 730 →
+      s'.cpu.mem = s.cpu.mem →
+      s'.cpu.os = s.cpu.os →
+      s'.dev = s.dev →
+      s'.cpu.readReg64 .x0 = BitVec.ofNat 64 (5 + progIdx) →
+      (s'.cpu.readReg64 .x1).truncate 32 = IOCTL_ANE_H16_EXEC →
+      s'.cpu.readReg64 .x2 = llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) →
+      s'.cpu.readReg64 .x8 = SYS_IOCTL →
+      (∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 → r ≠ 10#5 →
+        s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
+      VaneServerStepReachesTrace .h17 done s' tr) :
+    VaneServerStepReachesTrace .h17 done s tr := by
+  have hcode := hmem.codeLoaded
+  have hTotLe := llmBss_total_le_seg1MemSz P.L
+  have hLALe := P.L.bssBounds.region_le_total .loadArgsBlock
+  simp only [LlmBssBounds.regionRange] at hLALe
+  have hSfLe := llmBss_slotFds_le_loadArgs P.L.bssBounds
+  have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
+  have hNPLe := P.L.numProgs_le; have hNPEq := P.L.numProgs_eq; have hMaxP : LLM_MAX_PROGRAM_SLOTS = 1019 := rfl
+  refine ls_ldr64 723 (.gpr 10#5) .x7 0#64 stepAddr (BitVec.ofNat 64 progIdx) hrun hpc hcode
+    (by simp [hx7]) hRdProg.1 hRdProg.2.1 ?_
+  refine ls_addRegLsl 724 (.gpr 10#5) (.gpr 20#5) (.gpr 10#5) 3
+    (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx)) (by simp [hrun]) rfl hcode
+    (by simp only [setPC_readReg64, readReg64_writeReg64_gpr,
+          show (20#5 == 31#5) = false by decide, show (20#5 == 10#5) = false by decide,
+          show (10#5 == 31#5) = false by decide, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, hx20]
+        have hsh : (BitVec.ofNat 64 progIdx) <<< 3 = BitVec.ofNat 64 (8 * progIdx) := by
+          apply BitVec.eq_of_toNat_eq; simp [Nat.shiftLeft_eq, Nat.mod_eq_of_lt (show progIdx < 2 ^ 64 by omega), Nat.mul_comm]
+        rw [hsh, llmBssAddr_add]) ?_
+  refine ls_ldr64 725 .x0 (.gpr 10#5) 0#64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx))
+    (BitVec.ofNat 64 (5 + progIdx)) (by simp [hrun]) rfl hcode
+    (by simp [readReg64_writeReg64_gpr])
+    (hmem.canRead_bss (by omega)) hSlotFd ?_
+  refine ls_movz 726 .x1 0x6448#16 0 0x6448#64 (by simp [hrun]) rfl hcode ?_
+  refine ls_movk 727 .x1 0x4010#16 16 (BitVec.ofNat 64 0x40106448) (by simp [hrun]) rfl hcode
+    (by simp [readReg64_writeReg64_gpr]) ?_
+  refine ls_addImm 728 .x2 (.gpr 23#5) 320#12 false (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))
+    (by simp [hrun]) rfl hcode
+    (by simp only [setPC_readReg64, readReg64_writeReg64_gpr,
+          show (23#5 == 31#5) = false by decide, show (23#5 == 1#5) = false by decide,
+          show (23#5 == 0#5) = false by decide, show (23#5 == 10#5) = false by decide,
+          Bool.false_eq_true, ↓reduceIte, hx23, show BitVec.zeroExtend 64 320#12 = BitVec.ofNat 64 320 from rfl, llmBssAddr_add]) ?_
+  refine ls_movz 729 .x8 29#16 0 SYS_IOCTL (by simp [hrun]) rfl hcode ?_
+  exact hcont _ (by simp [hrun]) rfl rfl rfl rfl
+    (by simp [readReg64_writeReg64_gpr])
+    (by simp [readReg64_writeReg64_gpr]; decide)
+    (by simp [readReg64_writeReg64_gpr])
+    (by simp [readReg64_writeReg64_gpr])
+    (fun r h0 h1 h2 h8 h10 => by
+      by_cases h31 : r = 31#5
+      · subst h31; rfl
+      · simp only [setPC_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
+          beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8,
+          beq_false_of_ne h10, Bool.false_eq_true, ↓reduceIte])
+
 /-- Prepare `H16ExecArgs` at `loadArgs + 320` and registers for `IOCTL_ANE_H16_EXEC` (`pcAt 719 → 730`). -/
 theorem chunk_prep_exec_args {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
@@ -800,132 +973,28 @@ theorem chunk_prep_exec_args {spec buf srv} {P : CompiledLlmPlan spec buf srv}
         s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
       VaneServerStepReachesTrace .h17 done s' tr) :
     VaneServerStepReachesTrace .h17 done s tr := by
-  have hcode := hmem.codeLoaded
   have hTotLe := llmBss_total_le_seg1MemSz P.L
   have hLALe := P.L.bssBounds.region_le_total .loadArgsBlock
   simp only [LlmBssBounds.regionRange] at hLALe
   have hSfLe := llmBss_slotFds_le_loadArgs P.L.bssBounds
-  have hcw0 : s.cpu.mem.canWrite (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64) 8 = true := by
-    rw [show (320#64 : BitVec 64) = BitVec.ofNat 64 320 from rfl, llmBssAddr_add]; exact hmem.canWrite_bss (by omega)
-  refine ls_addImm 719 (.gpr 12#5) (.gpr 23#5) 336#12 false (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) hrun hpc hcode
-    (by simp only [hx23, Bool.false_eq_true, ↓reduceIte, show BitVec.zeroExtend 64 336#12 = BitVec.ofNat 64 336 from rfl, llmBssAddr_add]) ?_
-  refine ls_str64 720 (.gpr 12#5) (.gpr 23#5) 320#64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
-    (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) (by simp [hrun]) rfl hcode
-    (by simp [readReg64_writeReg64_gpr, hx23]) (by simp [readReg64_writeReg64_gpr]) hcw0 ?_
-  have hf1 := memFramePreserved_write64 (m := s.cpu.mem) (addr := llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
-    (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) hcw0
-  have hcode1 := hf1.codeLoaded hcode
-  have hRdCnt1 := hRdCnt.of_frame hf1
-  refine ls_ldr64 721 (.gpr 11#5) .x7 16#64 (stepAddr + 16#64) (BitVec.ofNat 64 bufCount) (by simp [hrun]) rfl hcode1
-    (by simp [readReg64_writeReg64_gpr, hx7]) hRdCnt1.1 hRdCnt1.2.1 ?_
-  have hcw1 : (s.cpu.mem.write64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
-      (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336))).canWrite
-      (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64) 8 = true := by
-    apply hf1.canWrite; rw [show (328#64 : BitVec 64) = BitVec.ofNat 64 328 from rfl, llmBssAddr_add]
-    exact hmem.canWrite_bss (by omega)
-  refine ls_str64 722 (.gpr 11#5) (.gpr 23#5) 328#64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64)
-    (BitVec.ofNat 64 bufCount) (by simp [hrun]) rfl hcode1
-    (by simp [readReg64_writeReg64_gpr, hx23]) (by simp [readReg64_writeReg64_gpr]) hcw1 ?_
-  have hf2 := memFramePreserved_write64
-    (m := s.cpu.mem.write64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
-      (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)))
-    (addr := llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64) (BitVec.ofNat 64 bufCount) hcw1
-  have hcode2 := hf2.codeLoaded hcode1
-  have hf12 := hf1.trans hf2
-  have hRdProg2 := hRdProg.of_frame hf12
-  refine ls_ldr64 723 (.gpr 10#5) .x7 0#64 stepAddr (BitVec.ofNat 64 progIdx) (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2)
-    (by simp [readReg64_writeReg64_gpr, hx7])
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hRdProg2.1)
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hRdProg2.2.1) ?_
-  have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have hNPLe := P.L.numProgs_le; have hMaxP : LLM_MAX_PROGRAM_SLOTS = 1019 := rfl
-  refine ls_addRegLsl 724 (.gpr 10#5) (.gpr 20#5) (.gpr 10#5) 3
-    (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx)) (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2)
-    (by simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
-          show (20#5 == 31#5) = false by decide, show (20#5 == 10#5) = false by decide,
-          show (20#5 == 11#5) = false by decide, show (20#5 == 12#5) = false by decide,
-          show (10#5 == 31#5) = false by decide, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, hx20]
-        have hsh : (BitVec.ofNat 64 progIdx) <<< 3 = BitVec.ofNat 64 (8 * progIdx) := by
-          apply BitVec.eq_of_toNat_eq; simp [Nat.shiftLeft_eq, Nat.mod_eq_of_lt (show progIdx < 2 ^ 64 by omega), Nat.mul_comm]
-        rw [hsh, llmBssAddr_add]) ?_
-  let m2 := (s.cpu.mem.write64 (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64)
-      (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336))).write64
-    (llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64) (BitVec.ofNat 64 bufCount)
-  have hOut12 : ∀ a, (∀ k < 16, a ≠ llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320 + k)) →
-      m2.read8 a = s.cpu.mem.read8 a := fun a ha => by
-    dsimp only [m2]
-    rw [read8_write64_ne _ _ fun k hk => by
-          rw [show (328#64 : BitVec 64) = BitVec.ofNat 64 328 from rfl, llmBssAddr_add, llmBssAddr_add,
-              show P.L.bundle.bss.loadArgsOff + 328 + k = P.L.bundle.bss.loadArgsOff + 320 + (8 + k) by omega]
-          exact ha (8 + k) (by omega),
-        read8_write64_ne _ _ fun k hk => by
-          rw [show (320#64 : BitVec 64) = BitVec.ofNat 64 320 from rfl, llmBssAddr_add, llmBssAddr_add]
-          exact ha k (by omega)]
-  have hFdRd2 : m2.read64
-      (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx)) = BitVec.ofNat 64 (5 + progIdx) := by
+  refine chunk_prep_exec_mem (P := P) (ctx := ctx) hBufLe4 hrun hpc hmem hRdCnt hx7 hx23 ?_
+  intro s1 h1r h1pc hf1 hPtr1 hCnt1 hFlg1 hOut1 h1os h1dev h1reg
+  have hSlotFd1 : s1.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx)) = BitVec.ofNat 64 (5 + progIdx) := by
     rw [read64_eq_of_read8 (m2 := s.cpu.mem) fun k hk => by
       rw [llmBssAddr_add]
-      exact hOut12 _ fun j hj =>
+      exact hOut1 _ fun j hj =>
         llmBss_addr_ne_of_disj P.L (a := P.L.bundle.bss.slotFdsOff + 8 * progIdx) (alen := 8)
           (b := P.L.bundle.bss.loadArgsOff + 320) (blen := 16) (by omega) (by omega) (Or.inl (by omega)) hk hj]
     exact hSlotFd
-  have hFdCanRd2 : m2.canRead
-      (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx)) 8 = true :=
-    hf12.canRead (hmem.canRead_bss (by omega))
-  refine ls_ldr64 725 .x0 (.gpr 10#5) 0#64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * progIdx))
-    (BitVec.ofNat 64 (5 + progIdx)) (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2)
-    (by simp [readReg64_writeReg64_gpr])
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hFdCanRd2)
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hFdRd2) ?_
-  refine ls_movz 726 .x1 0x6448#16 0 0x6448#64 (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2) ?_
-  refine ls_movk 727 .x1 0x4010#16 16 (BitVec.ofNat 64 0x40106448) (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2)
-    (by simp [readReg64_writeReg64_gpr]) ?_
-  refine ls_addImm 728 .x2 (.gpr 23#5) 320#12 false (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))
-    (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2)
-    (by simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
-          show (23#5 == 31#5) = false by decide, show (23#5 == 1#5) = false by decide,
-          show (23#5 == 0#5) = false by decide, show (23#5 == 10#5) = false by decide,
-          show (23#5 == 11#5) = false by decide, show (23#5 == 12#5) = false by decide,
-          Bool.false_eq_true, ↓reduceIte, hx23, show BitVec.zeroExtend 64 320#12 = BitVec.ofNat 64 320 from rfl, llmBssAddr_add]) ?_
-  refine ls_movz 729 .x8 29#16 0 SYS_IOCTL (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hcode2) ?_
-  have hEA := readH16Buffer_write_pair (m := s.cpu.mem)
-    (addr := llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320))
-    (ptr := llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336)) (sz := BitVec.ofNat 64 bufCount)
-  have hAddr320 : llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 320#64 = llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) := by
-    rw [show (320#64 : BitVec 64) = BitVec.ofNat 64 320 from rfl, llmBssAddr_add]
-  have hAddr328 : llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 328#64 = llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64 := by
-    rw [show (328#64 : BitVec 64) = BitVec.ofNat 64 328 from rfl, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl,
-        llmBssAddr_add, llmBssAddr_add]
-  have hR64_0 : m2.read64 (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320)) =
-      llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 336) := by
-    dsimp only [m2]; rw [hAddr320, hAddr328]; exact congrArg H16Buffer.ptr hEA
-  have hR64_8 : m2.read64 (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64) =
-      BitVec.ofNat 64 bufCount := by
-    dsimp only [m2]; rw [hAddr320, hAddr328]; exact congrArg H16Buffer.size hEA
-  have hS32 := read64_split_u32 m2 (llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64) bufCount (by omega) hR64_8
-  have h12eq : llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 12#64 =
-      llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 320) + 8#64 + 4#64 := by rw [BitVec.add_assoc]; rfl
-  exact hcont _ (by simp [hrun]) rfl
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hf12)
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; unfold readH16ExecArgs; exact hR64_0)
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; unfold readH16ExecArgs; exact hS32.1)
-    (by simp only [setPC_mem, writeReg64_mem, setMem_mem]; unfold readH16ExecArgs; rw [h12eq]; exact hS32.2)
-    (fun a ha => by simp only [setPC_mem, writeReg64_mem, setMem_mem]; exact hOut12 a ha) rfl rfl
-    (by simp [readReg64_writeReg64_gpr])
-    (by simp [readReg64_writeReg64_gpr]; decide)
-    (by simp [readReg64_writeReg64_gpr])
-    (by simp [readReg64_writeReg64_gpr])
-    (fun r h0 h1 h2 h8 h10 h11 h12 => by
-      by_cases h31 : r = 31#5
-      · subst h31; rfl
-      · simp [readReg64_writeReg64_gpr, beq_false_of_ne h31, beq_false_of_ne h0, beq_false_of_ne h1,
-          beq_false_of_ne h2, beq_false_of_ne h8, beq_false_of_ne h10, beq_false_of_ne h11, beq_false_of_ne h12])
+  refine chunk_prep_exec_regs (P := P) (ctx := ctx) hProgLt h1r h1pc
+    (llmMemOk_of_frame hmem hf1) (hRdProg.of_frame hf1) hSlotFd1
+    (by rw [h1reg 7#5 (by decide) (by decide), hx7])
+    (by rw [h1reg 20#5 (by decide) (by decide), hx20])
+    (by rw [h1reg 23#5 (by decide) (by decide), hx23]) ?_
+  intro s' h'r h'pc h'mem h'os h'dev hx0' hx1' hx2' hx8' h'reg
+  exact hcont s' h'r h'pc (h'mem ▸ hf1) (h'mem ▸ hPtr1) (h'mem ▸ hCnt1) (h'mem ▸ hFlg1)
+    (fun a ha => by rw [h'mem]; exact hOut1 a ha) (h'os.trans h1os) (h'dev.trans h1dev)
+    hx0' hx1' hx2' hx8'
+    (fun r h0 h1 h2 h8 h10 h11 h12 => (h'reg r h0 h1 h2 h8 h10).trans (h1reg r h11 h12))
 
 end Vane.Proofs.Elf.LlmExecBridge

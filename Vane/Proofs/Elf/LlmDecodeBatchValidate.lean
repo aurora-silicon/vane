@@ -147,23 +147,6 @@ theorem hasDistinctDecodeSlots_iff (items : List DecodeBatchItem) :
   rw [hasDistinctU32Aux_iff_idx]
   simp only [List.not_mem_nil, not_false_eq_true, implies_true, true_and, List.length_map, List.getElem_map]
 
-private theorem decodeBatchItemsPosOk_drop_false (spec : LlmModelSpec) (σ : LlmServerState)
-    (items : List DecodeBatchItem) (idx : Nat) (hidx : idx ≤ items.length)
-    (hf : decodeBatchItemsPosOk spec σ (items.drop idx) = false) :
-    decodeBatchItemsPosOk spec σ items = false := by
-  induction idx generalizing items with
-  | zero => simpa using hf
-  | succ k ih =>
-    cases items with
-    | nil => simp at hidx
-    | cons it rest =>
-      simp only [List.drop_succ_cons] at hf
-      have hRest := ih rest (by simpa using hidx) hf
-      unfold decodeBatchItemsPosOk
-      cases σ.getSlot? it.kvSlot.toNat with
-      | none => rfl
-      | some sl => simp [hRest]
-
 theorem bv64_shl_nat {a k : Nat} (h : 2 ^ k * a < 2 ^ 64) :
     (BitVec.ofNat 64 a) <<< k = BitVec.ofNat 64 (2 ^ k * a) := by
   have hpow : 0 < 2 ^ k := Nat.two_pow_pos k
@@ -316,7 +299,6 @@ theorem dec_clear_seen_run {target : TaskStream.Target} {done : VaneState → Li
     · simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
         beq_false_of_ne h31, beq_false_of_ne h11, beq_false_of_ne h10, Bool.false_eq_true, ↓reduceIte]
 
-set_option maxHeartbeats 800000 in
 theorem dec_val_slots_loop_run {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {items : List DecodeBatchItem}
@@ -591,7 +573,6 @@ theorem dec_val_slots_loop_run {target : TaskStream.Target} {done : VaneState �
 -- 3. Pass 2 Loop: `dec_val_pos_loop` (`323..340` → `341` / `491`)
 -- ============================================================================
 
-set_option maxHeartbeats 800000 in
 theorem dec_val_pos_loop_run {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {σ : LlmServerState} {items : List DecodeBatchItem}

@@ -67,7 +67,6 @@ private theorem bytesToByteArray_baBytes (ba : ByteArray) :
     rw [Nat.mod_eq_of_lt (show _ < 2 ^ 8 by omega)]
     exact UInt8.ofNat_toNat
 
-set_option maxHeartbeats 600000 in
 private theorem llmResolveStageInputs_go_spec {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L}
     {rawOnnx : ByteArray} {expIn expOut : Array (Nat × Nat × Nat)}
