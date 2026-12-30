@@ -206,6 +206,16 @@ theorem spBssAddr_add {chain buf srv} (L : SpatialServerLayout chain buf srv) (o
     spBssAddr L off + BitVec.ofNat 64 d = spBssAddr L (off + d) := by
   unfold spBssAddr; rw [bv64_add_ofNat, Nat.add_assoc]
 
+private def spPushU64List (buf : ByteArray) : List Nat → ByteArray
+  | [] => buf
+  | v :: rest => spPushU64List (pushU64LE buf v) rest
+
+private theorem baBytes_spPushU64List (buf : ByteArray) (vs : List Nat) :
+    baBytes (spPushU64List buf vs) = baBytes buf ++ vs.flatMap u64BytesLE := by
+  induction vs generalizing buf with
+  | nil => simp [spPushU64List]
+  | cons v rest ih => simp [spPushU64List, ih, baBytes_pushU64LE, List.append_assoc]
+
 private theorem emitSpatialSeg0Tail_layout {chain : VerifiedUnifiedChain}
     {fullInD : TensorDims} {totalOutC fullOutH fullOutW totalInputBytes totalOutputBytes : Nat}
     {shmLayout : ShmSlotLayout} {startBytes bufOut : ByteArray} {srv : CompiledOnnxServer}
@@ -310,7 +320,13 @@ private theorem emitSpatialSeg0Tail_layout {chain : VerifiedUnifiedChain}
   have hs4 : b4.size = ENTRY_OFFSET := by rw [pushZeroBytes_size, hs3]; decide
   have hs5 : b5.size = ENTRY_OFFSET + 1180 := by simp [b5, ByteArray.size_append, hs4, hStartSz]
   have hs6 : b6.size = CFG_OFFSET := by rw [pushZeroBytes_size, hs5]; decide
-  have hsCfg : bCfg.size = devPathOff := by simp [bCfg, pushU64LE_size, hs6, devPathOff]
+  have hCfgBa : baBytes bCfg = baBytes b6 ++ cfgVals.flatMap u64BytesLE :=
+    baBytes_spPushU64List b6 cfgVals
+  have hsCfg : bCfg.size = devPathOff := by
+    have h := congrArg List.length hCfgBa
+    rw [baBytes_length, List.length_append, baBytes_length, hs6,
+        flatMap_fixed_length cfgVals u64BytesLE 8 (fun _ _ => rfl)] at h
+    simpa [cfgVals, devPathOff] using h
   have hsDev : bDev.size = afterDevPath := by
     have := congrArg List.length (baBytes_pushCString bCfg ABI_ANE_DEV_PATH)
     simp only [baBytes_length, List.length_append, List.length_singleton, hsCfg] at this; exact this
@@ -352,7 +368,7 @@ private theorem emitSpatialSeg0Tail_layout {chain : VerifiedUnifiedChain}
     exact ⟨_, by rw [hs]; simp only [bDev, baBytes_pushCString, List.append_assoc]; rfl⟩
   have h5_to_Final : ∃ s, baBytes bFinal = baBytes b5 ++ s := by
     rcases hCfg_to_Final with ⟨s, hs⟩
-    exact ⟨_, by rw [hs]; simp only [bCfg, b6, baBytes_pushU64LE, baBytes_pushZeroBytes, List.append_assoc]; rfl⟩
+    exact ⟨_, by rw [hs, hCfgBa]; simp only [b6, baBytes_pushZeroBytes, List.append_assoc]; rfl⟩
   have h3_to_Final : ∃ s, baBytes bFinal = baBytes b3 ++ s := by
     rcases h5_to_Final with ⟨s, hs⟩
     exact ⟨_, by rw [hs]; simp only [b5, b4, baBytes_append, baBytes_pushZeroBytes, List.append_assoc]; rfl⟩
@@ -365,9 +381,6 @@ private theorem emitSpatialSeg0Tail_layout {chain : VerifiedUnifiedChain}
   have hSeg0Ge : CFG_OFFSET + 24 * 8 ≤ seg0Len := by
     have := congrArg List.length hsCfgF
     simp only [baBytes_length, List.length_append, hFinalSizeEq, hsCfg, devPathOff] at this; omega
-  have hCfgBa : baBytes bCfg = baBytes b6 ++ cfgVals.flatMap u64BytesLE := by
-    simp only [bCfg, cfgVals, baBytes_pushU64LE, List.flatMap_cons, List.flatMap_nil,
-      List.append_nil, List.append_assoc]
   have hUserEndLe : seg1Vaddr + seg1MemSz ≤ MAX_USER_END := Nat.le_of_not_lt hEndLe
   have hShmWf : shmSlotLayoutWellFormed shmLayout := by
     rw [hShmMk]
@@ -498,137 +511,128 @@ theorem compileSpatialTiledToServerElfRaw_plan {chain : VerifiedUnifiedChain} {v
   rcases Layout.except_ite_ok h with ⟨hH16, h⟩
   rcases Layout.except_ite_ok h with ⟨hTilesNe, h⟩
   cases hDesc : extractMultiDagAne? vt.prog with
-  | none => simp [hDesc, bind, Except.bind] at h
+  | none =>
+    rw [hDesc] at h
+    rcases Layout.except_bind_ok h with ⟨_, hErr, _⟩
+    cases hErr
   | some fullDesc =>
-    simp only [hDesc, bind, Except.bind] at h
+    rw [hDesc] at h
+    rcases Layout.except_bind_ok h with ⟨fullDesc', hFdEq, h⟩
+    cases hFdEq
     rcases Layout.except_ite_ok h with ⟨hInSz, h⟩
     rcases Layout.except_ite_ok h with ⟨hStatEmp, h⟩
     rcases Layout.except_ite_ok h with ⟨hOutNe, h⟩
     have hInSzEq : fullDesc.inputs.size = 1 := by
       simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hInSz; exact hInSz
     rw [Array.getElem?_eq_getElem (by omega)] at h
-    dsimp only at h
+    dsimp only [] at h
     rcases Layout.except_ite_ok h with ⟨hInDims, h⟩
     rcases Layout.except_ite_ok h with ⟨hOutDims, h⟩
-    cases hOuts : validateSpatialOutputsAux vt.tiled.output.h vt.tiled.output.w fullDesc.outputs.toList 0 with
-    | error e => simp [hOuts] at h
-    | ok totalOutC =>
-      simp only [hOuts] at h
-      rcases Layout.except_ite_ok h with ⟨hOutC, h⟩
-      rcases Layout.except_ite_ok h with ⟨hTotInB, h⟩
-      rcases Layout.except_ite_ok h with ⟨hTotOutB, h⟩
-      rcases Layout.except_ite_ok h with ⟨hShmB, h⟩
-      rw [assemble_spatialServerStartAsmItems] at h
-      dsimp only at h
-      rcases Layout.except_ite_ok h with ⟨_, h⟩
-      cases hProgs : validateSpatialProgramsAux vt.tiled.target (fullDesc.inputs[0]'(by omega)).dims.c totalOutC
-          vt.tiled.programs chain.stageHwx 0 0 0 [] with
-      | error e => simp [hProgs] at h
-      | ok pRes =>
-        rcases pRes with ⟨progSpecs, maxTileInBytes, maxTileOutBytes⟩
-        simp only [hProgs] at h
-        rcases Layout.except_ite_ok h with ⟨hMaxB, h⟩
-        cases hTiles : planSpatialTilesAux (fullDesc.inputs[0]'(by omega)).dims totalOutC
-            vt.tiled.output.h vt.tiled.output.w
-            (alignUpNat (alignUpNat (alignUpNat (chain.stageHwx.size * 8) 64 + 320) 64 + 64) 64)
-            (alignUpNat (alignUpNat (alignUpNat (alignUpNat (chain.stageHwx.size * 8) 64 + 320) 64 + 64) 64 +
-              surfSpan (fullDesc.inputs[0]'(by omega)).dims) 64)
-            (alignUpNat (alignUpNat (alignUpNat (alignUpNat (alignUpNat (alignUpNat (chain.stageHwx.size * 8) 64 + 320) 64 + 64) 64 +
-              surfSpan (fullDesc.inputs[0]'(by omega)).dims) 64 +
-              surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w }) 64 + maxTileInBytes) 64)
-            vt.tiled.programs vt.tiled.tiles 0 [] with
-        | error e => simp [hTiles] at h
-        | ok tileSteps =>
-          simp only [hTiles] at h
-          have hNsPos : 0 < chain.stageHwx.size := by simp only [beq_iff_eq] at hNs0; omega
-          have hNsLe : chain.stageHwx.size ≤ SPATIAL_MAX_SERVER_SLOTS := Nat.le_of_not_lt hNsMax
-          have hProgSzEq : vt.tiled.programs.size = chain.stageHwx.size := by
-            simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hProgSz; exact hProgSz
-          have hH16S : vt.tiled.target = .h16 → chain.stageHwx.size = 1 := by
-            intro ht; rw [ht] at hH16
-            have hbeq : (TaskStream.Target.h16 == TaskStream.Target.h16) = true := by decide
-            rw [hbeq] at hH16
-            simp only [Bool.true_and, decide_eq_true_eq] at hH16; omega
-          have hTilesPos : 0 < vt.tiled.tiles.size := by
-            simp only [Array.isEmpty, decide_eq_true_eq] at hTilesNe; omega
-          have hStatEmpEq : fullDesc.staticInputs = #[] := by
-            simp only [Bool.not_eq_true', Array.isEmpty, decide_eq_false_iff_not, Decidable.not_not] at hStatEmp
-            exact Array.eq_empty_of_size_eq_zero hStatEmp
-          have hOutNePos : 0 < fullDesc.outputs.size := by
-            simp only [Array.isEmpty, decide_eq_true_eq] at hOutNe; omega
-          have hInPos : 0 < (fullDesc.inputs[0]'(by omega)).dims.c ∧
-              0 < (fullDesc.inputs[0]'(by omega)).dims.h ∧
-              0 < (fullDesc.inputs[0]'(by omega)).dims.w := by
-            simp only [Bool.or_eq_true, beq_iff_eq] at hInDims; omega
-          have hOutHWPos : 0 < vt.tiled.output.h ∧ 0 < vt.tiled.output.w := by
-            simp only [Bool.or_eq_true, beq_iff_eq] at hOutDims; omega
-          have hOutCEq : 0 < totalOutC ∧ totalOutC = vt.tiled.output.c := by
-            simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at hOutC; omega
-          have hTotInOk : 0 < surfSpan (fullDesc.inputs[0]'(by omega)).dims ∧
-              surfSpan (fullDesc.inputs[0]'(by omega)).dims % 64 = 0 ∧
-              surfSpan (fullDesc.inputs[0]'(by omega)).dims ≤ MAX_RW_BYTES := by
-            simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, decide_eq_true_eq] at hTotInB; omega
-          have hTotOutOk : 0 < surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w } ∧
-              surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w } % 64 = 0 ∧
-              surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w } ≤ MAX_RW_BYTES := by
-            simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, decide_eq_true_eq] at hTotOutB; omega
-          have hShmOk : 0 < (mkSpatialShmSlotLayout (surfSpan (fullDesc.inputs[0]'(by omega)).dims)
-              (surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w })).totalSize ∧
-              (mkSpatialShmSlotLayout (surfSpan (fullDesc.inputs[0]'(by omega)).dims)
-              (surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w })).totalSize ≤ SPATIAL_MAX_SHM_BYTES := by
-            simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hShmB; omega
-          have hMaxOk : 0 < maxTileInBytes ∧ 0 < maxTileOutBytes := by
-            simp only [Bool.or_eq_true, beq_iff_eq] at hMaxB; omega
-          rcases validateSpatialOutputsAux_spec hOuts with ⟨hOutSum, hOutDimsAll⟩
-          simp only [Nat.zero_add] at hOutSum
-          rcases validateSpatialProgramsAux_spec (idx := 0) (acc := []) hProgSzEq rfl (Nat.zero_le _)
-            (fun _ hi => absurd hi (Nat.not_lt_zero _)) hProgs with
-            ⟨hProgSpecLen, _, _, hProgSpecAll⟩
-          rcases planSpatialTilesAux_spec (idx := 0) (acc := []) rfl (Nat.zero_le _)
-            (fun _ hi => absurd hi (Nat.not_lt_zero _)) hTiles with
-            ⟨hTileStepLen, hTileStepAll⟩
-          rcases emitSpatialSeg0Tail_layout rfl encodeInstrs_spatialServerStartInstrs_size
-            hNsPos hNsLe hProgSpecLen (by omega)
-            hTotInOk.1 hTotInOk.2.1 hTotInOk.2.2
-            hTotOutOk.1 hTotOutOk.2.1 hTotOutOk.2.2
-            rfl hShmOk.1 hShmOk.2 h with
-            ⟨L, hSf, hLa, hRb, hInB, hTotIn, hOutB, hTotOut, hTiB, hMTi, hToB, hMTo,
-             hFIn, hTOutC, hFOH, hFOW, hBssU, hRn, hRne, hShmL, hPS, hTS⟩
-          refine ⟨{
-            L := L, fullDesc := fullDesc, fullDesc_eq := hDesc
-            inputs_size := hInSzEq, staticInputs_empty := hStatEmpEq
-            outputs_nonempty := hOutNePos, fullIn_dims := hFIn.symm
-            fullIn_pos := hFIn ▸ hInPos
-            fullOut_h := hFOH, fullOut_w := hFOW, fullOut_c := hTOutC ▸ hOutCEq.2
-            fullOut_pos := ⟨hTOutC ▸ hOutCEq.1, hFOH ▸ hOutHWPos.1, hFOW ▸ hOutHWPos.2⟩
-            outputs_c_sum := hTOutC ▸ hOutSum
-            outputs_dims := fun o ho => by
-              rcases hOutDimsAll o ho with ⟨hc, hh, hw⟩
-              exact ⟨hc, hh.trans hFOH.symm, hw.trans hFOW.symm⟩
-            totalInputBytes_eq := by rw [hTotIn, hFIn]
-            totalOutputBytes_eq := by rw [hTotOut, hTOutC, hFOH, hFOW]
-            programs_size := hProgSzEq.trans L.numSlots_eq.symm
-            h16_single_prog := fun ht => L.numSlots_eq.trans (hH16S ht)
-            tiles_size := by rw [hTS, hTileStepLen]
-            slotFdsBssOff_eq := hSf
-            loadArgsBssOff_eq := by rw [hLa, L.numSlots_eq]
-            reqBufBssOff_eq := by rw [hRb, hLa]
-            inBaseBssOff_eq := by rw [hInB, hRb]; rfl
-            outBaseBssOff_eq := by rw [hOutB, hInB, hTotIn]; rfl
-            tileInBufBssOff_eq := by rw [hTiB, hOutB, hTotOut]; rfl
-            tileOutBufBssOff_eq := by rw [hToB, hTiB, hMTi]; rfl
-            totalBssUsed_eq := by rw [hBssU, hToB, hMTo]
-            maxTileIn_pos := hMTi ▸ hMaxOk.1
-            maxTileOut_pos := hMTo ▸ hMaxOk.2
-            reqNonNaN_eq := hRn, reqNeNorm_eq := hRne
-            shmLayout_mk := by rw [hShmL, hTotIn, hTotOut]
-            prog_valid := fun i hi => by
-              have hP := hProgSpecAll i (L.numSlots_eq ▸ hi)
-              simpa only [hPS, hFIn, hTOutC, hMTi, hMTo] using hP
-            tile_valid := fun i hi => by
-              have hT := hTileStepAll i hi
-              simpa only [hTS, hFIn, hTOutC, hFOH, hFOW, hInB, hOutB, hToB] using hT
-          }⟩
+    rcases Layout.except_bind_ok h with ⟨totalOutC, hOuts, h⟩
+    rcases Layout.except_ite_ok h with ⟨hOutC, h⟩
+    rcases Layout.except_ite_ok h with ⟨hTotInB, h⟩
+    rcases Layout.except_ite_ok h with ⟨hTotOutB, h⟩
+    rcases Layout.except_ite_ok h with ⟨hShmB, h⟩
+    rcases Layout.except_bind_ok h with ⟨startInsns, hAsm, h⟩
+    have hStartInsns : startInsns = spatialServerStartInstrs := by
+      rw [assemble_spatialServerStartAsmItems] at hAsm; cases hAsm; rfl
+    rcases Layout.except_ite_ok h with ⟨_, h⟩
+    rcases Layout.except_bind_ok h with ⟨⟨progSpecs, maxTileInBytes, maxTileOutBytes⟩, hProgs, h⟩
+    rcases Layout.except_ite_ok h with ⟨hMaxB, h⟩
+    rcases Layout.except_bind_ok h with ⟨tileSteps, hTiles, h⟩
+    have hNsPos : 0 < chain.stageHwx.size := by simp only [beq_iff_eq] at hNs0; omega
+    have hNsLe : chain.stageHwx.size ≤ SPATIAL_MAX_SERVER_SLOTS := Nat.le_of_not_lt hNsMax
+    have hProgSzEq : vt.tiled.programs.size = chain.stageHwx.size := by
+      simp only [bne_iff_ne, ne_eq, Decidable.not_not] at hProgSz; exact hProgSz
+    have hH16S : vt.tiled.target = .h16 → chain.stageHwx.size = 1 := by
+      intro ht; rw [ht] at hH16
+      have hbeq : (TaskStream.Target.h16 == TaskStream.Target.h16) = true := by decide
+      rw [hbeq] at hH16
+      simp only [Bool.true_and, decide_eq_true_eq] at hH16; omega
+    have hTilesPos : 0 < vt.tiled.tiles.size := by
+      simp only [Array.isEmpty, decide_eq_true_eq] at hTilesNe; omega
+    have hStatEmpEq : fullDesc.staticInputs = #[] := by
+      simp only [Bool.not_eq_true', Array.isEmpty, decide_eq_false_iff_not, Decidable.not_not] at hStatEmp
+      exact Array.eq_empty_of_size_eq_zero hStatEmp
+    have hOutNePos : 0 < fullDesc.outputs.size := by
+      simp only [Array.isEmpty, decide_eq_true_eq] at hOutNe; omega
+    have hInPos : 0 < (fullDesc.inputs[0]'(by omega)).dims.c ∧
+        0 < (fullDesc.inputs[0]'(by omega)).dims.h ∧
+        0 < (fullDesc.inputs[0]'(by omega)).dims.w := by
+      simp only [Bool.or_eq_true, beq_iff_eq] at hInDims; omega
+    have hOutHWPos : 0 < vt.tiled.output.h ∧ 0 < vt.tiled.output.w := by
+      simp only [Bool.or_eq_true, beq_iff_eq] at hOutDims; omega
+    have hOutCEq : 0 < totalOutC ∧ totalOutC = vt.tiled.output.c := by
+      simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at hOutC; omega
+    have hTotInOk : 0 < surfSpan (fullDesc.inputs[0]'(by omega)).dims ∧
+        surfSpan (fullDesc.inputs[0]'(by omega)).dims % 64 = 0 ∧
+        surfSpan (fullDesc.inputs[0]'(by omega)).dims ≤ MAX_RW_BYTES := by
+      simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, decide_eq_true_eq] at hTotInB; omega
+    have hTotOutOk : 0 < surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w } ∧
+        surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w } % 64 = 0 ∧
+        surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w } ≤ MAX_RW_BYTES := by
+      simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, decide_eq_true_eq] at hTotOutB; omega
+    have hShmOk : 0 < (mkSpatialShmSlotLayout (surfSpan (fullDesc.inputs[0]'(by omega)).dims)
+        (surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w })).totalSize ∧
+        (mkSpatialShmSlotLayout (surfSpan (fullDesc.inputs[0]'(by omega)).dims)
+        (surfSpan { c := totalOutC, h := vt.tiled.output.h, w := vt.tiled.output.w })).totalSize ≤ SPATIAL_MAX_SHM_BYTES := by
+      simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at hShmB; omega
+    have hMaxOk : 0 < maxTileInBytes ∧ 0 < maxTileOutBytes := by
+      simp only [Bool.or_eq_true, beq_iff_eq] at hMaxB; omega
+    rcases validateSpatialOutputsAux_spec hOuts with ⟨hOutSum, hOutDimsAll⟩
+    simp only [Nat.zero_add] at hOutSum
+    rcases validateSpatialProgramsAux_spec (idx := 0) (acc := []) hProgSzEq rfl (Nat.zero_le _)
+      (fun _ hi => absurd hi (Nat.not_lt_zero _)) hProgs with
+      ⟨hProgSpecLen, _, _, hProgSpecAll⟩
+    rcases planSpatialTilesAux_spec (idx := 0) (acc := []) rfl (Nat.zero_le _)
+      (fun _ hi => absurd hi (Nat.not_lt_zero _)) hTiles with
+      ⟨hTileStepLen, hTileStepAll⟩
+    have hStartEq : encodeInstrs startInsns = encodeInstrs spatialServerStartInstrs :=
+      congrArg encodeInstrs hStartInsns
+    have hStartSz : (encodeInstrs startInsns).size = 1180 := by
+      rw [hStartEq]; exact encodeInstrs_spatialServerStartInstrs_size
+    rcases emitSpatialSeg0Tail_layout hStartEq hStartSz
+      hNsPos hNsLe hProgSpecLen (by omega)
+      hTotInOk.1 hTotInOk.2.1 hTotInOk.2.2
+      hTotOutOk.1 hTotOutOk.2.1 hTotOutOk.2.2
+      rfl hShmOk.1 hShmOk.2 h with
+      ⟨L, hSf, hLa, hRb, hInB, hTotIn, hOutB, hTotOut, hTiB, hMTi, hToB, hMTo,
+       hFIn, hTOutC, hFOH, hFOW, hBssU, hRn, hRne, hShmL, hPS, hTS⟩
+    refine ⟨{
+      L := L, fullDesc := fullDesc, fullDesc_eq := hDesc
+      inputs_size := hInSzEq, staticInputs_empty := hStatEmpEq
+      outputs_nonempty := hOutNePos, fullIn_dims := hFIn.symm
+      fullIn_pos := hFIn ▸ hInPos
+      fullOut_h := hFOH, fullOut_w := hFOW, fullOut_c := hTOutC ▸ hOutCEq.2
+      fullOut_pos := ⟨hTOutC ▸ hOutCEq.1, hFOH ▸ hOutHWPos.1, hFOW ▸ hOutHWPos.2⟩
+      outputs_c_sum := hTOutC ▸ hOutSum
+      outputs_dims := fun o ho => by
+        rcases hOutDimsAll o ho with ⟨hc, hh, hw⟩
+        exact ⟨hc, hh.trans hFOH.symm, hw.trans hFOW.symm⟩
+      totalInputBytes_eq := by rw [hTotIn, hFIn]
+      totalOutputBytes_eq := by rw [hTotOut, hTOutC, hFOH, hFOW]
+      programs_size := hProgSzEq.trans L.numSlots_eq.symm
+      h16_single_prog := fun ht => L.numSlots_eq.trans (hH16S ht)
+      tiles_size := by rw [hTS, hTileStepLen]
+      slotFdsBssOff_eq := hSf
+      loadArgsBssOff_eq := by rw [hLa, L.numSlots_eq]
+      reqBufBssOff_eq := by rw [hRb, hLa]
+      inBaseBssOff_eq := by rw [hInB, hRb]; rfl
+      outBaseBssOff_eq := by rw [hOutB, hInB, hTotIn]; rfl
+      tileInBufBssOff_eq := by rw [hTiB, hOutB, hTotOut]; rfl
+      tileOutBufBssOff_eq := by rw [hToB, hTiB, hMTi]; rfl
+      totalBssUsed_eq := by rw [hBssU, hToB, hMTo]
+      maxTileIn_pos := hMTi ▸ hMaxOk.1
+      maxTileOut_pos := hMTo ▸ hMaxOk.2
+      reqNonNaN_eq := hRn, reqNeNorm_eq := hRne
+      shmLayout_mk := by rw [hShmL, hTotIn, hTotOut]
+      prog_valid := fun i hi => by
+        have hP := hProgSpecAll i (L.numSlots_eq ▸ hi)
+        simpa only [hPS, hFIn, hTOutC, hMTi, hMTo] using hP
+      tile_valid := fun i hi => by
+        have hT := hTileStepAll i hi
+        simpa only [hTS, hFIn, hTOutC, hFOH, hFOW, hInB, hOutB, hToB] using hT
+    }⟩
 
 -- ============================================================================
 -- 2. ELF64 Parse & Apple Silicon 16 KiB Page Safety (`Elf16KPageSafe`)
