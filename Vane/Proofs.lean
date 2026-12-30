@@ -312,6 +312,7 @@ public import Vane.Proofs.Elf.LlmExecBridgeStep
 public import Vane.Proofs.Elf.LlmExecBridge
 public import Vane.Proofs.Elf.LlmSurfaceBridge
 public import Vane.Proofs.Elf.LlmDecodeCoreHelpers
+public import Vane.Proofs.Elf.LlmDecodeCoreChunk.Blocks
 public import Vane.Proofs.Elf.LlmDecodeCoreChunk
 public import Vane.Proofs.Elf.LlmDecodeCore
 public import Vane.Proofs.Elf.LlmDecodeItemLoops

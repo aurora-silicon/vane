@@ -52,7 +52,6 @@ open Vane.Proofs.Elf.LlmDecodeCore
 -- 4. Clause (3): Per-Request `Responsive` (`llm_responsive`)
 -- ============================================================================
 
-set_option maxHeartbeats 2400000 in
 /-- **Clause (3)** of `S_vaneServer_e2e_sound` for the persistent LLM `VaneServer`:
     handles `.freeSlot`, `.prefillChunk`, `.decodeBatch`, and `.badTag` under arbitrary short
     `read`/`write` splits and finite `-EINTR`, matching `llmServerSpecStep` and `llmServerShmPost`. -/
