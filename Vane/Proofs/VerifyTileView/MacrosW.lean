@@ -105,6 +105,19 @@ private theorem withHwConcat_ok {β : Type} {err : String} {nd : DagAneNode}
     simp only [hOpt] at h
     exact ⟨inIds, outId, inDims, outDims, axis, asHwConcat?_eq_some hOpt, h⟩
 
+private theorem except_ite_throw_4 {β : Type} {c1 c2 c3 c4 : Bool} {e1 e2 e3 e4 : String}
+    {k : Except String β} {b : β}
+    (h : (do
+      if c1 then throw e1
+      if c2 then throw e2
+      if c3 then throw e3
+      if c4 then throw e4
+      k) = .ok b) :
+    c1 = false ∧ c2 = false ∧ c3 = false ∧ c4 = false ∧ k = .ok b :=
+  let h1 := except_ite_throw_ok h
+  let h2 := except_ite_throw_3 h1.2
+  ⟨h1.1, h2.1, h2.2.1, h2.2.2.1, h2.2.2.2⟩
+
 private theorem validateD2sH_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
     {f0 f1 f2 t0 t1 t2 : DagAneNode}
@@ -114,73 +127,46 @@ private theorem validateD2sH_sound
     (hT : evalDagNodes tEnv [t0, t1, t2] = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
   unfold validateD2sH at hVal
-  obtain ⟨fIn0, fV0, fInD, fD0, fN0, rfl, hV0⟩ := withReshape_ok hVal
-  obtain ⟨fIn1, fV1, fD1In, fD1, fP1, rfl, hV1⟩ := withTranspose_ok hV0
-  obtain ⟨fIn2, fOut, fD2In, fOutD, fN2, rfl, hV2⟩ := withReshape_ok hV1
-  obtain ⟨tIn0, tV0, tInD, tD0, tN0, rfl, hV3⟩ := withReshape_ok hV2
-  obtain ⟨tIn1, tV1, tD1In, tD1, tP1, rfl, hV4⟩ := withTranspose_ok hV3
-  obtain ⟨tIn2, tOut, tD2In, tOutD, tN2, rfl, hV5⟩ := withReshape_ok hV4
-  have h1 := except_ite_throw_ok hV5
-  have h2 := except_ite_throw_ok h1.2
-  have h3 := except_ite_throw_ok h2.2
-  have h4 := except_ite_throw_ok h3.2
-  have hIds : fIn0 = tIn0 ∧ fV0 = tV0 ∧ fV0 = fIn1 ∧ tV0 = tIn1 ∧ fV1 = tV1 ∧ fV1 = fIn2 ∧ tV1 = tIn2 ∧ fOut = tOut := by
-    have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1.1.1, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2.symm, this.1.1.1.1.2.symm,
-           this.1.1.1.2, this.1.1.2.symm, this.1.2.symm, this.2⟩
-  rcases hIds with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hFresh : lookupTileState stEnv fV0 = none ∧ lookupTileState stEnv fV1 = none := by
-    have := h2.1; simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at this
-    exact this
-  have hNorms : fN0 = false ∧ tN0 = false ∧ fN2 = false ∧ tN2 = false := by
-    have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hNorms with ⟨rfl, rfl, rfl, rfl⟩
-  have hPerms : fP1 = #[0, 2, 1, 3] ∧ tP1 = #[0, 2, 1, 3] := by
-    have := h4.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this; exact this
-  rcases hPerms with ⟨rfl, rfl⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn0, fV0, fInD, fD0, fN0, hF0, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn1, fV1, fD1In, fD1, fP1, hF1, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn2, fOut, fD2In, fOutD, fN2, hF2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn0, tV0, tInD, tD0, tN0, hT0, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn1, tV1, tD1In, tD1, tP1, hT1, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn2, tOut, tD2In, tOutD, tN2, hT2, hVal⟩
+  replace hVal := except_ite_throw_4 hVal; rcases hVal with ⟨h1, h2, h3, h4, hVal⟩
   cases hLu : lookupTileState stEnv fIn0 with
-  | none => rw [hLu] at h4; cases h4.2
+  | none => rw [hLu] at hVal; cases hVal
   | some inSt =>
-    rw [hLu] at h4; have h4b := except_bind_pure_ok h4.2
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
     cases inSt with
-    | broadcast1x1 => cases h4b
-    | constAnchor => cases h4b
+    | broadcast1x1 => cases hVal
+    | constAnchor => cases hVal
     | spatial yIn xIn =>
-      have h5 := except_ite_throw_ok h4b
-      have h6 := except_ite_throw_ok h5.2
-      have h7 := except_ite_prop_throw_ok h6.2
-      have h8 := except_ite_throw_ok h7.2
-      have hPure := except_pure_ok h8.2; subst hPure
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h5, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h6, hVal⟩
+      replace hVal := except_ite_prop_throw_ok hVal; rcases hVal with ⟨h7, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h8, hVal⟩
+      replace hVal := except_pure_ok hVal
+      clear h5 h6
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1 h3 h4 h8
+      simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at h2
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h1c⟩, h1d⟩, h1e⟩, h1f⟩, h1g⟩, h1h⟩
+      rcases h3 with ⟨⟨⟨h3a, h3b⟩, h3c⟩, h3d⟩
+      rcases h4 with ⟨h4a, h4b⟩
+      subst hVal hF0 hF1 hF2 hT0 hT1 hT2 h1a h1b h1c h1d h1e h1f h1g h1h h3a h3b h3c h3d h4a h4b
       let cOut := fOutD.c
       let sH := fOutD.h / yIn.fullDim
       have hSH : 2 ≤ sH := by omega
-      have hDims :
-          fInD = { c := sH * cOut, h := yIn.fullDim, w := xIn.fullDim } ∧
-          fD0 = { c := sH, h := cOut * yIn.fullDim, w := xIn.fullDim } ∧
-          fD1In = { c := sH, h := cOut * yIn.fullDim, w := xIn.fullDim } ∧
-          fD1 = { c := cOut * yIn.fullDim, h := sH, w := xIn.fullDim } ∧
-          fD2In = { c := cOut * yIn.fullDim, h := sH, w := xIn.fullDim } ∧
-          fOutD = { c := cOut, h := yIn.fullDim * sH, w := xIn.fullDim } ∧
-          tInD = { c := sH * cOut, h := yIn.tileDim, w := xIn.tileDim } ∧
-          tD0 = { c := sH, h := cOut * yIn.tileDim, w := xIn.tileDim } ∧
-          tD1In = { c := sH, h := cOut * yIn.tileDim, w := xIn.tileDim } ∧
-          tD1 = { c := cOut * yIn.tileDim, h := sH, w := xIn.tileDim } ∧
-          tD2In = { c := cOut * yIn.tileDim, h := sH, w := xIn.tileDim } ∧
-          tOutD = { c := cOut, h := yIn.tileDim * sH, w := xIn.tileDim } := by
-        have := h8.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        exact ⟨this.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-      rcases hDims with ⟨hFIn, hFD0, hFD1I, hFD1, hFD2I, hFOut, hTIn, hTD0, hTD1I, hTD1, hTD2I, hTOut⟩
-      rw [hFIn, hFD0, hFD1I, hFD1, hFD2I, hFOut] at hF
-      rw [hTIn, hTD0, hTD1I, hTD1, hTD2I, hTOut] at hT
+      rcases h8 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hFIn, hFD0⟩, hFD1I⟩, hFD1⟩, hFD2I⟩, hFOut⟩, hTIn⟩, hTD0⟩, hTD1I⟩, hTD1⟩, hTD2I⟩, hTOut⟩
+      rw [hFOut, hFIn, hFD0, hFD1I, hFD1, hFD2I] at hF
+      rw [hTOut, hTIn, hTD0, hTD1I, hTD1, hTD2I] at hT
+      clear hFIn hFD0 hFD1I hFD1 hFD2I hFOut hTIn hTD0 hTD1I hTD1 hTD2I hTOut h7
       obtain ⟨fInT, fv0, fv1, fOutT, hFLu, rfl, hFPix⟩ := eval_d2sH_3nodes hSH hF
       obtain ⟨tInT, tv0, tv1, tOutT, hTLu, rfl, hTPix⟩ := eval_d2sH_3nodes hSH hT
       have hInM := hInv fIn0 (.spatial yIn xIn) hLu
       obtain ⟨hYUpInv, hYUpStep⟩ := scaleUpAxis_sound hInM.1 hSH
       have hInPix := (hInM.2.2 _ fInT _ tInT hFLu hTLu).2.2.2.2.2
-      refine tileEnvMatches_cons_skip2 hInv hFresh.1 hFresh.2 ⟨hYUpInv, hInM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
+      refine tileEnvMatches_cons_skip2 hInv h2.1 h2.2 ⟨hYUpInv, hInM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
       rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
       cases eq_of_heq hft2; cases eq_of_heq htt2
@@ -206,79 +192,53 @@ private theorem validateS2dH_sound
     (hT : evalDagNodes tEnv [t0, t1, t2] = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
   unfold validateS2dH at hVal
-  obtain ⟨fIn0, fV0, fInD, fD0, fN0, rfl, hV0⟩ := withReshape_ok hVal
-  obtain ⟨fIn1, fV1, fD1In, fD1, fP1, rfl, hV1⟩ := withTranspose_ok hV0
-  obtain ⟨fIn2, fOut, fD2In, fOutD, fN2, rfl, hV2⟩ := withReshape_ok hV1
-  obtain ⟨tIn0, tV0, tInD, tD0, tN0, rfl, hV3⟩ := withReshape_ok hV2
-  obtain ⟨tIn1, tV1, tD1In, tD1, tP1, rfl, hV4⟩ := withTranspose_ok hV3
-  obtain ⟨tIn2, tOut, tD2In, tOutD, tN2, rfl, hV5⟩ := withReshape_ok hV4
-  have h1 := except_ite_throw_ok hV5
-  have h2 := except_ite_throw_ok h1.2
-  have h3 := except_ite_throw_ok h2.2
-  have h4 := except_ite_throw_ok h3.2
-  have hIds : fIn0 = tIn0 ∧ fV0 = tV0 ∧ fV0 = fIn1 ∧ tV0 = tIn1 ∧ fV1 = tV1 ∧ fV1 = fIn2 ∧ tV1 = tIn2 ∧ fOut = tOut := by
-    have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1.1.1, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2.symm, this.1.1.1.1.2.symm,
-           this.1.1.1.2, this.1.1.2.symm, this.1.2.symm, this.2⟩
-  rcases hIds with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hFresh : lookupTileState stEnv fV0 = none ∧ lookupTileState stEnv fV1 = none := by
-    have := h2.1; simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at this
-    exact this
-  have hNorms : fN0 = false ∧ tN0 = false ∧ fN2 = false ∧ tN2 = false := by
-    have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hNorms with ⟨rfl, rfl, rfl, rfl⟩
-  have hPerms : fP1 = #[0, 2, 1, 3] ∧ tP1 = #[0, 2, 1, 3] := by
-    have := h4.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this; exact this
-  rcases hPerms with ⟨rfl, rfl⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn0, fV0, fInD, fD0, fN0, hF0, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn1, fV1, fD1In, fD1, fP1, hF1, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn2, fOut, fD2In, fOutD, fN2, hF2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn0, tV0, tInD, tD0, tN0, hT0, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn1, tV1, tD1In, tD1, tP1, hT1, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn2, tOut, tD2In, tOutD, tN2, hT2, hVal⟩
+  replace hVal := except_ite_throw_4 hVal; rcases hVal with ⟨h1, h2, h3, h4, hVal⟩
   cases hLu : lookupTileState stEnv fIn0 with
-  | none => rw [hLu] at h4; cases h4.2
+  | none => rw [hLu] at hVal; cases hVal
   | some inSt =>
-    rw [hLu] at h4; have h4b := except_bind_pure_ok h4.2
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
     cases inSt with
-    | broadcast1x1 => cases h4b
-    | constAnchor => cases h4b
+    | broadcast1x1 => cases hVal
+    | constAnchor => cases hVal
     | spatial yIn xIn =>
-      have h5 := except_ite_throw_ok h4b
-      have h6 := except_ite_throw_ok h5.2
-      obtain ⟨yOut, hDown, hAfter⟩ := except_bind_ok h6.2
-      have h7 := except_ite_throw_ok hAfter
-      have hPure := except_pure_ok h7.2; subst hPure
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h5, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h6, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨yOut, hDown, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h7, hVal⟩
+      replace hVal := except_pure_ok hVal
+      clear h6
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1 h3 h4 h7
+      simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at h2
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h1c⟩, h1d⟩, h1e⟩, h1f⟩, h1g⟩, h1h⟩
+      rcases h3 with ⟨⟨⟨h3a, h3b⟩, h3c⟩, h3d⟩
+      rcases h4 with ⟨h4a, h4b⟩
+      subst hVal hF0 hF1 hF2 hT0 hT1 hT2 h1a h1b h1c h1d h1e h1f h1g h1h h3a h3b h3c h3d h4a h4b
       have hInM := hInv fIn0 (.spatial yIn xIn) hLu
       let cIn := fInD.c
       let b := yIn.fullDim / fOutD.h
       have hCInPos : 0 < cIn := by
-        have := h5.1; simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at this; omega
+        simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at h5; omega
+      clear h5
       obtain ⟨hYOutInv, hB, hFullMod, hTileMod, _, hYOutFull, hYOutTile, _, _, _, hYDownStep⟩ :=
         scaleDownAxis_sound hInM.1 hDown
       have hFullHEq : yIn.fullDim = yOut.fullDim * b := by
         rw [hYOutFull]; have hdm := Nat.div_add_mod yIn.fullDim b; rw [hFullMod, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
       have hTileHEq : yIn.tileDim = yOut.tileDim * b := by
         rw [hYOutTile]; have hdm := Nat.div_add_mod yIn.tileDim b; rw [hTileMod, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
-      have hDims :
-          fInD = { c := cIn, h := yIn.fullDim, w := xIn.fullDim } ∧
-          fD0 = { c := cIn * yOut.fullDim, h := b, w := xIn.fullDim } ∧
-          fD1In = { c := cIn * yOut.fullDim, h := b, w := xIn.fullDim } ∧
-          fD1 = { c := b, h := cIn * yOut.fullDim, w := xIn.fullDim } ∧
-          fD2In = { c := b, h := cIn * yOut.fullDim, w := xIn.fullDim } ∧
-          fOutD = { c := b * cIn, h := yOut.fullDim, w := xIn.fullDim } ∧
-          tInD = { c := cIn, h := yIn.tileDim, w := xIn.tileDim } ∧
-          tD0 = { c := cIn * yOut.tileDim, h := b, w := xIn.tileDim } ∧
-          tD1In = { c := cIn * yOut.tileDim, h := b, w := xIn.tileDim } ∧
-          tD1 = { c := b, h := cIn * yOut.tileDim, w := xIn.tileDim } ∧
-          tD2In = { c := b, h := cIn * yOut.tileDim, w := xIn.tileDim } ∧
-          tOutD = { c := b * cIn, h := yOut.tileDim, w := xIn.tileDim } := by
-        have := h7.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        exact ⟨this.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-      rcases hDims with ⟨hFIn, hFD0, hFD1I, hFD1, hFD2I, hFOut, hTIn, hTD0, hTD1I, hTD1, hTD2I, hTOut⟩
-      rw [hFIn, hFD0, hFD1I, hFD1, hFD2I, hFOut] at hF
-      rw [hTIn, hTD0, hTD1I, hTD1, hTD2I, hTOut] at hT
+      rcases h7 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hFIn, hFD0⟩, hFD1I⟩, hFD1⟩, hFD2I⟩, hFOut⟩, hTIn⟩, hTD0⟩, hTD1I⟩, hTD1⟩, hTD2I⟩, hTOut⟩
+      rw [hFOut, hFIn, hFD0, hFD1I, hFD1, hFD2I] at hF
+      rw [hTOut, hTIn, hTD0, hTD1I, hTD1, hTD2I] at hT
+      clear hFIn hFD0 hFD1I hFD1 hFD2I hFOut hTIn hTD0 hTD1I hTD1 hTD2I hTOut hDown
       obtain ⟨fInT, fv0, fv1, fOutT, hFLu, rfl, hFPix⟩ := eval_s2dH_3nodes hB hFullHEq hF
       obtain ⟨tInT, tv0, tv1, tOutT, hTLu, rfl, hTPix⟩ := eval_s2dH_3nodes hB hTileHEq hT
       have hInPix := (hInM.2.2 _ fInT _ tInT hFLu hTLu).2.2.2.2.2
-      refine tileEnvMatches_cons_skip2 hInv hFresh.1 hFresh.2 ⟨hYOutInv, hInM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
+      refine tileEnvMatches_cons_skip2 hInv h2.1 h2.2 ⟨hYOutInv, hInM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
       rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
       cases eq_of_heq hft2; cases eq_of_heq htt2
@@ -303,73 +263,45 @@ private theorem validateUpsampleH_sound
     (hT : evalDagNodes tEnv [t0, t1, t2] = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
   unfold validateUpsampleH at hVal
-  obtain ⟨fIn0, fV0, fInD, fD0, fN0, rfl, hV0⟩ := withReshape_ok hVal
-  obtain ⟨fInIds, fV1, fCatInDs, fD1, fAx, rfl, hV1⟩ := withHwConcat_ok hV0
-  obtain ⟨fIn2, fOut, fD2In, fOutD, fN2, rfl, hV2⟩ := withReshape_ok hV1
-  obtain ⟨tIn0, tV0, tInD, tD0, tN0, rfl, hV3⟩ := withReshape_ok hV2
-  obtain ⟨tInIds, tV1, tCatInDs, tD1, tAx, rfl, hV4⟩ := withHwConcat_ok hV3
-  obtain ⟨tIn2, tOut, tD2In, tOutD, tN2, rfl, hV5⟩ := withReshape_ok hV4
-  have h1 := except_ite_throw_ok hV5
-  have h2 := except_ite_throw_ok h1.2
-  have h3 := except_ite_throw_ok h2.2
-  have h4 := except_ite_throw_ok h3.2
-  have h5 := except_ite_throw_ok h4.2
-  have hIds : fIn0 = tIn0 ∧ fV0 = tV0 ∧ fV1 = tV1 ∧ fV1 = fIn2 ∧ tV1 = tIn2 ∧ fOut = tOut := by
-    have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2.symm, this.1.2.symm, this.2⟩
-  rcases hIds with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hFresh : lookupTileState stEnv fV0 = none ∧ lookupTileState stEnv fV1 = none := by
-    have := h2.1; simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at this
-    exact this
-  have hNorms : fN0 = false ∧ tN0 = false ∧ fN2 = false ∧ tN2 = false := by
-    have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hNorms with ⟨rfl, rfl, rfl, rfl⟩
-  have hAxes : fAx = 2 ∧ tAx = 2 := by
-    have := h4.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this; exact this
-  rcases hAxes with ⟨rfl, rfl⟩
-  let sh := fInIds.length
-  have hSHRep : 2 ≤ sh ∧ fInIds = List.replicate sh fV0 ∧ tInIds = List.replicate sh fV0 := by
-    have := h5.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not] at this
-    exact ⟨by omega, this.1.2, this.2⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn0, fV0, fInD, fD0, fN0, hF0, hVal⟩
+  replace hVal := withHwConcat_ok hVal; rcases hVal with ⟨fInIds, fV1, fCatInDs, fD1, fAx, hF1, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn2, fOut, fD2In, fOutD, fN2, hF2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn0, tV0, tInD, tD0, tN0, hT0, hVal⟩
+  replace hVal := withHwConcat_ok hVal; rcases hVal with ⟨tInIds, tV1, tCatInDs, tD1, tAx, hT1, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn2, tOut, tD2In, tOutD, tN2, hT2, hVal⟩
+  replace hVal := except_ite_throw_4 hVal; rcases hVal with ⟨h1, h2, h3, h4, hVal⟩
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h5, hVal⟩
   cases hLu : lookupTileState stEnv fIn0 with
-  | none => rw [hLu] at h5; cases h5.2
+  | none => rw [hLu] at hVal; cases hVal
   | some inSt =>
-    rw [hLu] at h5; have h5b := except_bind_pure_ok h5.2
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
     cases inSt with
-    | broadcast1x1 => cases h5b
-    | constAnchor => cases h5b
+    | broadcast1x1 => cases hVal
+    | constAnchor => cases hVal
     | spatial yIn xIn =>
-      have h6 := except_ite_throw_ok h5b
-      have h7 := except_ite_throw_ok h6.2
-      have hPure := except_pure_ok h7.2; subst hPure
-      let c := fInD.c
-      have hDims :
-          fInD = { c := c, h := yIn.fullDim, w := xIn.fullDim } ∧
-          fD0 = { c := c * yIn.fullDim, h := 1, w := xIn.fullDim } ∧
-          fCatInDs = List.replicate sh { c := c * yIn.fullDim, h := 1, w := xIn.fullDim } ∧
-          fD1 = { c := c * yIn.fullDim, h := sh, w := xIn.fullDim } ∧
-          fD2In = { c := c * yIn.fullDim, h := sh, w := xIn.fullDim } ∧
-          fOutD = { c := c, h := yIn.fullDim * sh, w := xIn.fullDim } ∧
-          tInD = { c := c, h := yIn.tileDim, w := xIn.tileDim } ∧
-          tD0 = { c := c * yIn.tileDim, h := 1, w := xIn.tileDim } ∧
-          tCatInDs = List.replicate sh { c := c * yIn.tileDim, h := 1, w := xIn.tileDim } ∧
-          tD1 = { c := c * yIn.tileDim, h := sh, w := xIn.tileDim } ∧
-          tD2In = { c := c * yIn.tileDim, h := sh, w := xIn.tileDim } ∧
-          tOutD = { c := c, h := yIn.tileDim * sh, w := xIn.tileDim } := by
-        have := h7.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        exact ⟨this.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-      rcases hDims with ⟨hFIn, hFD0, hFCat, hFD1, hFD2I, hFOut, hTIn, hTD0, hTCat, hTD1, hTD2I, hTOut⟩
-      rw [hFIn, hFD0, hSHRep.2.1, hFCat, hFD1, hFD2I, hFOut] at hF
-      rw [hTIn, hTD0, hSHRep.2.2, hTCat, hTD1, hTD2I, hTOut] at hT
-      obtain ⟨fInT, fv0, fv1, fOutT, hFLu, rfl, hFPix⟩ := eval_upsampleH_3nodes hSHRep.1 hF
-      obtain ⟨tInT, tv0, tv1, tOutT, hTLu, rfl, hTPix⟩ := eval_upsampleH_3nodes hSHRep.1 hT
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h6, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h7, hVal⟩
+      replace hVal := except_pure_ok hVal
+      clear h6
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1 h3 h4 h7
+      simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at h2
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not] at h5
+      rcases h1 with ⟨⟨⟨⟨⟨h1a, h1b⟩, h1c⟩, h1d⟩, h1e⟩, h1f⟩
+      rcases h3 with ⟨⟨⟨h3a, h3b⟩, h3c⟩, h3d⟩
+      rcases h4 with ⟨h4a, h4b⟩
+      subst hVal hF0 hF1 hF2 hT0 hT1 hT2 h1a h1b h1c h1d h1e h1f h3a h3b h3c h3d h4a h4b
+      let sh := fInIds.length
+      have hSH : 2 ≤ sh := by omega
+      rcases h7 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hFIn, hFD0⟩, hFCat⟩, hFD1⟩, hFD2I⟩, hFOut⟩, hTIn⟩, hTD0⟩, hTCat⟩, hTD1⟩, hTD2I⟩, hTOut⟩
+      rw [hFIn, hFD0, h5.1.2, hFCat, hFD1, hFD2I, hFOut] at hF
+      rw [hTIn, hTD0, h5.2, hTCat, hTD1, hTD2I, hTOut] at hT
+      clear hFIn hFD0 hFCat hFD1 hFD2I hFOut hTIn hTD0 hTCat hTD1 hTD2I hTOut h5
+      obtain ⟨fInT, fv0, fv1, fOutT, hFLu, rfl, hFPix⟩ := eval_upsampleH_3nodes hSH hF
+      obtain ⟨tInT, tv0, tv1, tOutT, hTLu, rfl, hTPix⟩ := eval_upsampleH_3nodes hSH hT
       have hInM := hInv fIn0 (.spatial yIn xIn) hLu
-      obtain ⟨hYUpInv, hYUpStep⟩ := scaleUpAxis_sound hInM.1 hSHRep.1
+      obtain ⟨hYUpInv, hYUpStep⟩ := scaleUpAxis_sound hInM.1 hSH
       have hInPix := (hInM.2.2 _ fInT _ tInT hFLu hTLu).2.2.2.2.2
-      refine tileEnvMatches_cons_skip2 hInv hFresh.1 hFresh.2 ⟨hYUpInv, hInM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
+      refine tileEnvMatches_cons_skip2 hInv h2.1 h2.2 ⟨hYUpInv, hInM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
       rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
       cases eq_of_heq hft2; cases eq_of_heq htt2
@@ -422,90 +354,48 @@ private theorem validateD2sW_sound
     (hT : evalDagNodes tEnv [t0, t1, t2, t3, t4] = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
   unfold validateD2sW at hVal
-  obtain ⟨fIn0, fV0, fInD, fD0, fP0, rfl, hV0⟩ := withTranspose_ok hVal
-  obtain ⟨fIn1, fV1, fD1In, fD1, fN1, rfl, hV1⟩ := withReshape_ok hV0
-  obtain ⟨fIn2, fV2, fD2In, fD2, fP2, rfl, hV2⟩ := withTranspose_ok hV1
-  obtain ⟨fIn3, fV3, fD3In, fD3, fN3, rfl, hV3⟩ := withReshape_ok hV2
-  obtain ⟨fIn4, fOut, fD4In, fOutD, fP4, rfl, hV4⟩ := withTranspose_ok hV3
-  obtain ⟨tIn0, tV0, tInD, tD0, tP0, rfl, hV5⟩ := withTranspose_ok hV4
-  obtain ⟨tIn1, tV1, tD1In, tD1, tN1, rfl, hV6⟩ := withReshape_ok hV5
-  obtain ⟨tIn2, tV2, tD2In, tD2, tP2, rfl, hV7⟩ := withTranspose_ok hV6
-  obtain ⟨tIn3, tV3, tD3In, tD3, tN3, rfl, hV8⟩ := withReshape_ok hV7
-  obtain ⟨tIn4, tOut, tD4In, tOutD, tP4, rfl, hV9⟩ := withTranspose_ok hV8
-  have h1 := except_ite_throw_ok hV9
-  have h2 := except_ite_throw_ok h1.2
-  have h3 := except_ite_throw_ok h2.2
-  have h4 := except_ite_throw_ok h3.2
-  have hIds : fIn0 = tIn0 ∧ fV0 = tV0 ∧ fV0 = fIn1 ∧ tV0 = tIn1 ∧ fV1 = tV1 ∧ fV1 = fIn2 ∧ tV1 = tIn2 ∧
-      fV2 = tV2 ∧ fV2 = fIn3 ∧ tV2 = tIn3 ∧ fV3 = tV3 ∧ fV3 = fIn4 ∧ tV3 = tIn4 ∧ fOut = tOut := by
-    have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.2.symm,
-           this.1.1.1.1.1.1.1.1.1.1.2.symm, this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2.symm, this.1.1.1.1.1.1.1.2.symm,
-           this.1.1.1.1.1.1.2, this.1.1.1.1.1.2.symm, this.1.1.1.1.2.symm, this.1.1.1.2, this.1.1.2.symm, this.1.2.symm, this.2⟩
-  rcases hIds with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hFresh : lookupTileState stEnv fV0 = none ∧ lookupTileState stEnv fV1 = none ∧
-      lookupTileState stEnv fV2 = none ∧ lookupTileState stEnv fV3 = none := by
-    have := h2.1; simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  have hNorms : fN1 = false ∧ tN1 = false ∧ fN3 = false ∧ tN3 = false := by
-    have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hNorms with ⟨rfl, rfl, rfl, rfl⟩
-  have hPerms : fP0 = #[0, 1, 3, 2] ∧ tP0 = #[0, 1, 3, 2] ∧
-      fP2 = #[0, 2, 1, 3] ∧ tP2 = #[0, 2, 1, 3] ∧
-      fP4 = #[0, 1, 3, 2] ∧ tP4 = #[0, 1, 3, 2] := by
-    have := h4.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-  rcases hPerms with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn0, fV0, fInD, fD0, fP0, hF0, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn1, fV1, fD1In, fD1, fN1, hF1, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn2, fV2, fD2In, fD2, fP2, hF2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn3, fV3, fD3In, fD3, fN3, hF3, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn4, fOut, fD4In, fOutD, fP4, hF4, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn0, tV0, tInD, tD0, tP0, hT0, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn1, tV1, tD1In, tD1, tN1, hT1, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn2, tV2, tD2In, tD2, tP2, hT2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn3, tV3, tD3In, tD3, tN3, hT3, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn4, tOut, tD4In, tOutD, tP4, hT4, hVal⟩
+  replace hVal := except_ite_throw_4 hVal; rcases hVal with ⟨h1, h2, h3, h4, hVal⟩
   cases hLu : lookupTileState stEnv fIn0 with
-  | none => rw [hLu] at h4; cases h4.2
+  | none => rw [hLu] at hVal; cases hVal
   | some inSt =>
-    rw [hLu] at h4; have h4b := except_bind_pure_ok h4.2
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
     cases inSt with
-    | broadcast1x1 => cases h4b
-    | constAnchor => cases h4b
+    | broadcast1x1 => cases hVal
+    | constAnchor => cases hVal
     | spatial yIn xIn =>
-      have h5 := except_ite_throw_ok h4b
-      have h6 := except_ite_throw_ok h5.2
-      have h7 := except_ite_prop_throw_ok h6.2
-      have h8 := except_ite_throw_ok h7.2
-      have hPure := except_pure_ok h8.2; subst hPure
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h5, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h6, hVal⟩
+      replace hVal := except_ite_prop_throw_ok hVal; rcases hVal with ⟨h7, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h8, hVal⟩
+      replace hVal := except_pure_ok hVal
+      clear h5 h6
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1 h3 h4
+      simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at h2
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h1c⟩, h1d⟩, h1e⟩, h1f⟩, h1g⟩, h1h⟩, h1i⟩, h1j⟩, h1k⟩, h1l⟩, h1m⟩, h1n⟩
+      rcases h3 with ⟨⟨⟨h3a, h3b⟩, h3c⟩, h3d⟩
+      rcases h4 with ⟨⟨⟨⟨⟨h4a, h4b⟩, h4c⟩, h4d⟩, h4e⟩, h4f⟩
+      subst hVal hF0 hF1 hF2 hF3 hF4 hT0 hT1 hT2 hT3 hT4
+        h1a h1b h1c h1d h1e h1f h1g h1h h1i h1j h1k h1l h1m h1n h3a h3b h3c h3d h4a h4b h4c h4d h4e h4f
       let c1 := fOutD.c
       let sW := fOutD.w / xIn.fullDim
       have hSW : 2 ≤ sW := by omega
-      have hDimsF :
-          fInD = { c := sW * c1, h := yIn.fullDim, w := xIn.fullDim } ∧
-          fD0 = { c := sW * c1, h := xIn.fullDim, w := yIn.fullDim } ∧
-          fD1In = { c := sW * c1, h := xIn.fullDim, w := yIn.fullDim } ∧
-          fD1 = { c := sW, h := c1 * xIn.fullDim, w := yIn.fullDim } ∧
-          fD2In = { c := sW, h := c1 * xIn.fullDim, w := yIn.fullDim } ∧
-          fD2 = { c := c1 * xIn.fullDim, h := sW, w := yIn.fullDim } ∧
-          fD3In = { c := c1 * xIn.fullDim, h := sW, w := yIn.fullDim } ∧
-          fD3 = { c := c1, h := xIn.fullDim * sW, w := yIn.fullDim } ∧
-          fD4In = { c := c1, h := xIn.fullDim * sW, w := yIn.fullDim } ∧
-          fOutD = { c := c1, h := yIn.fullDim, w := xIn.fullDim * sW } := by
-        have := h8.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        have hf := this.1.1.1.1.1.1.1.1.1.1
-        exact ⟨hf.1.1.1.1.1.1.1.1.1, hf.1.1.1.1.1.1.1.1.2, hf.1.1.1.1.1.1.1.2, hf.1.1.1.1.1.1.2,
-               hf.1.1.1.1.1.2, hf.1.1.1.1.2, hf.1.1.1.2, hf.1.1.2, hf.1.2, hf.2⟩
-      have hDimsT :
-          tInD = { c := sW * c1, h := yIn.tileDim, w := xIn.tileDim } ∧
-          tD0 = { c := sW * c1, h := xIn.tileDim, w := yIn.tileDim } ∧
-          tD1In = { c := sW * c1, h := xIn.tileDim, w := yIn.tileDim } ∧
-          tD1 = { c := sW, h := c1 * xIn.tileDim, w := yIn.tileDim } ∧
-          tD2In = { c := sW, h := c1 * xIn.tileDim, w := yIn.tileDim } ∧
-          tD2 = { c := c1 * xIn.tileDim, h := sW, w := yIn.tileDim } ∧
-          tD3In = { c := c1 * xIn.tileDim, h := sW, w := yIn.tileDim } ∧
-          tD3 = { c := c1, h := xIn.tileDim * sW, w := yIn.tileDim } ∧
-          tD4In = { c := c1, h := xIn.tileDim * sW, w := yIn.tileDim } ∧
-          tOutD = { c := c1, h := yIn.tileDim, w := xIn.tileDim * sW } := by
-        have := h8.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        exact ⟨this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-      rcases hDimsF with ⟨hFIn, hFD0, hFD1I, hFD1, hFD2I, hFD2, hFD3I, hFD3, hFD4I, hFOut⟩
-      rcases hDimsT with ⟨hTIn, hTD0, hTD1I, hTD1, hTD2I, hTD2, hTD3I, hTD3, hTD4I, hTOut⟩
-      rw [hFIn, hFD0, hFD1I, hFD1, hFD2I, hFD2, hFD3I, hFD3, hFD4I, hFOut] at hF
-      rw [hTIn, hTD0, hTD1I, hTD1, hTD2I, hTD2, hTD3I, hTD3, hTD4I, hTOut] at hT
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h8
+      rcases h8 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hFIn, hFD0⟩, hFD1I⟩, hFD1⟩, hFD2I⟩, hFD2⟩, hFD3I⟩, hFD3⟩, hFD4I⟩, hFOut⟩,
+        hTIn⟩, hTD0⟩, hTD1I⟩, hTD1⟩, hTD2I⟩, hTD2⟩, hTD3I⟩, hTD3⟩, hTD4I⟩, hTOut⟩
+      rw [hFOut, hFIn, hFD0, hFD1I, hFD1, hFD2I, hFD2, hFD3I, hFD3, hFD4I] at hF
+      rw [hTOut, hTIn, hTD0, hTD1I, hTD1, hTD2I, hTD2, hTD3I, hTD3, hTD4I] at hT
+      clear hFIn hFD0 hFD1I hFD1 hFD2I hFD2 hFD3I hFD3 hFD4I hFOut
+        hTIn hTD0 hTD1I hTD1 hTD2I hTD2 hTD3I hTD3 hTD4I hTOut h7
       obtain ⟨fE1, fE4, hF0, hFMid, hF4⟩ := eval_wrap_W5_split hF
       obtain ⟨tE1, tE4, hT0, hTMid, hT4⟩ := eval_wrap_W5_split hT
       obtain ⟨fInT, fT0, hFLu, hFE1Eq, hFTr0⟩ := eval_transpose_0132 hF0
@@ -523,7 +413,7 @@ private theorem validateD2sW_sound
       have hInM := hInv fIn0 (.spatial yIn xIn) hLu
       obtain ⟨hXUpInv, hXUpStep⟩ := scaleUpAxis_sound hInM.2.1 hSW
       have hInPix := (hInM.2.2 _ fInT _ tInT hFLu hTLu).2.2.2.2.2
-      refine tileEnvMatches_cons_skip4 hInv hFresh.1 hFresh.2.1 hFresh.2.2.1 hFresh.2.2.2
+      refine tileEnvMatches_cons_skip4 hInv h2.1.1.1 h2.1.1.2 h2.1.2 h2.2
         ⟨hInM.1, hXUpInv, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
       rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
@@ -554,98 +444,57 @@ private theorem validateS2dW_sound
     (hT : evalDagNodes tEnv [t0, t1, t2, t3, t4] = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
   unfold validateS2dW at hVal
-  obtain ⟨fIn0, fV0, fInD, fD0, fP0, rfl, hV0⟩ := withTranspose_ok hVal
-  obtain ⟨fIn1, fV1, fD1In, fD1, fN1, rfl, hV1⟩ := withReshape_ok hV0
-  obtain ⟨fIn2, fV2, fD2In, fD2, fP2, rfl, hV2⟩ := withTranspose_ok hV1
-  obtain ⟨fIn3, fV3, fD3In, fD3, fN3, rfl, hV3⟩ := withReshape_ok hV2
-  obtain ⟨fIn4, fOut, fD4In, fOutD, fP4, rfl, hV4⟩ := withTranspose_ok hV3
-  obtain ⟨tIn0, tV0, tInD, tD0, tP0, rfl, hV5⟩ := withTranspose_ok hV4
-  obtain ⟨tIn1, tV1, tD1In, tD1, tN1, rfl, hV6⟩ := withReshape_ok hV5
-  obtain ⟨tIn2, tV2, tD2In, tD2, tP2, rfl, hV7⟩ := withTranspose_ok hV6
-  obtain ⟨tIn3, tV3, tD3In, tD3, tN3, rfl, hV8⟩ := withReshape_ok hV7
-  obtain ⟨tIn4, tOut, tD4In, tOutD, tP4, rfl, hV9⟩ := withTranspose_ok hV8
-  have h1 := except_ite_throw_ok hV9
-  have h2 := except_ite_throw_ok h1.2
-  have h3 := except_ite_throw_ok h2.2
-  have h4 := except_ite_throw_ok h3.2
-  have hIds : fIn0 = tIn0 ∧ fV0 = tV0 ∧ fV0 = fIn1 ∧ tV0 = tIn1 ∧ fV1 = tV1 ∧ fV1 = fIn2 ∧ tV1 = tIn2 ∧
-      fV2 = tV2 ∧ fV2 = fIn3 ∧ tV2 = tIn3 ∧ fV3 = tV3 ∧ fV3 = fIn4 ∧ tV3 = tIn4 ∧ fOut = tOut := by
-    have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.2.symm,
-           this.1.1.1.1.1.1.1.1.1.1.2.symm, this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2.symm, this.1.1.1.1.1.1.1.2.symm,
-           this.1.1.1.1.1.1.2, this.1.1.1.1.1.2.symm, this.1.1.1.1.2.symm, this.1.1.1.2, this.1.1.2.symm, this.1.2.symm, this.2⟩
-  rcases hIds with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hFresh : lookupTileState stEnv fV0 = none ∧ lookupTileState stEnv fV1 = none ∧
-      lookupTileState stEnv fV2 = none ∧ lookupTileState stEnv fV3 = none := by
-    have := h2.1; simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  have hNorms : fN1 = false ∧ tN1 = false ∧ fN3 = false ∧ tN3 = false := by
-    have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hNorms with ⟨rfl, rfl, rfl, rfl⟩
-  have hPerms : fP0 = #[0, 1, 3, 2] ∧ tP0 = #[0, 1, 3, 2] ∧
-      fP2 = #[0, 2, 1, 3] ∧ tP2 = #[0, 2, 1, 3] ∧
-      fP4 = #[0, 1, 3, 2] ∧ tP4 = #[0, 1, 3, 2] := by
-    have := h4.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-  rcases hPerms with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn0, fV0, fInD, fD0, fP0, hF0, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn1, fV1, fD1In, fD1, fN1, hF1, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn2, fV2, fD2In, fD2, fP2, hF2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn3, fV3, fD3In, fD3, fN3, hF3, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn4, fOut, fD4In, fOutD, fP4, hF4, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn0, tV0, tInD, tD0, tP0, hT0, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn1, tV1, tD1In, tD1, tN1, hT1, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn2, tV2, tD2In, tD2, tP2, hT2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn3, tV3, tD3In, tD3, tN3, hT3, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn4, tOut, tD4In, tOutD, tP4, hT4, hVal⟩
+  replace hVal := except_ite_throw_4 hVal; rcases hVal with ⟨h1, h2, h3, h4, hVal⟩
   cases hLu : lookupTileState stEnv fIn0 with
-  | none => rw [hLu] at h4; cases h4.2
+  | none => rw [hLu] at hVal; cases hVal
   | some inSt =>
-    rw [hLu] at h4; have h4b := except_bind_pure_ok h4.2
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
     cases inSt with
-    | broadcast1x1 => cases h4b
-    | constAnchor => cases h4b
+    | broadcast1x1 => cases hVal
+    | constAnchor => cases hVal
     | spatial yIn xIn =>
-      have h5 := except_ite_throw_ok h4b
-      have h6 := except_ite_throw_ok h5.2
-      obtain ⟨xOut, hDown, hAfter⟩ := except_bind_ok h6.2
-      have h7 := except_ite_throw_ok hAfter
-      have hPure := except_pure_ok h7.2; subst hPure
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h5, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h6, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨xOut, hDown, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h7, hVal⟩
+      replace hVal := except_pure_ok hVal
+      clear h6
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1 h3 h4
+      simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at h2
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h1c⟩, h1d⟩, h1e⟩, h1f⟩, h1g⟩, h1h⟩, h1i⟩, h1j⟩, h1k⟩, h1l⟩, h1m⟩, h1n⟩
+      rcases h3 with ⟨⟨⟨h3a, h3b⟩, h3c⟩, h3d⟩
+      rcases h4 with ⟨⟨⟨⟨⟨h4a, h4b⟩, h4c⟩, h4d⟩, h4e⟩, h4f⟩
+      subst hVal hF0 hF1 hF2 hF3 hF4 hT0 hT1 hT2 hT3 hT4
+        h1a h1b h1c h1d h1e h1f h1g h1h h1i h1j h1k h1l h1m h1n h3a h3b h3c h3d h4a h4b h4c h4d h4e h4f
       have hInM := hInv fIn0 (.spatial yIn xIn) hLu
       let cIn := fInD.c
       let b := xIn.fullDim / fOutD.w
       have hCInPos : 0 < cIn := by
-        have := h5.1; simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at this; omega
+        simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at h5; omega
+      clear h5
       obtain ⟨hXOutInv, hB, hFullMod, hTileMod, _, hXOutFull, hXOutTile, _, _, _, hXDownStep⟩ :=
         scaleDownAxis_sound hInM.2.1 hDown
       have hFullWEq : xIn.fullDim = xOut.fullDim * b := by
         rw [hXOutFull]; have hdm := Nat.div_add_mod xIn.fullDim b; rw [hFullMod, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
       have hTileWEq : xIn.tileDim = xOut.tileDim * b := by
         rw [hXOutTile]; have hdm := Nat.div_add_mod xIn.tileDim b; rw [hTileMod, Nat.add_zero, Nat.mul_comm] at hdm; exact hdm.symm
-      have hDimsF :
-          fInD = { c := cIn, h := yIn.fullDim, w := xIn.fullDim } ∧
-          fD0 = { c := cIn, h := xIn.fullDim, w := yIn.fullDim } ∧
-          fD1In = { c := cIn, h := xIn.fullDim, w := yIn.fullDim } ∧
-          fD1 = { c := cIn * xOut.fullDim, h := b, w := yIn.fullDim } ∧
-          fD2In = { c := cIn * xOut.fullDim, h := b, w := yIn.fullDim } ∧
-          fD2 = { c := b, h := cIn * xOut.fullDim, w := yIn.fullDim } ∧
-          fD3In = { c := b, h := cIn * xOut.fullDim, w := yIn.fullDim } ∧
-          fD3 = { c := b * cIn, h := xOut.fullDim, w := yIn.fullDim } ∧
-          fD4In = { c := b * cIn, h := xOut.fullDim, w := yIn.fullDim } ∧
-          fOutD = { c := b * cIn, h := yIn.fullDim, w := xOut.fullDim } := by
-        have := h7.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        have hf := this.1.1.1.1.1.1.1.1.1.1
-        exact ⟨hf.1.1.1.1.1.1.1.1.1, hf.1.1.1.1.1.1.1.1.2, hf.1.1.1.1.1.1.1.2, hf.1.1.1.1.1.1.2,
-               hf.1.1.1.1.1.2, hf.1.1.1.1.2, hf.1.1.1.2, hf.1.1.2, hf.1.2, hf.2⟩
-      have hDimsT :
-          tInD = { c := cIn, h := yIn.tileDim, w := xIn.tileDim } ∧
-          tD0 = { c := cIn, h := xIn.tileDim, w := yIn.tileDim } ∧
-          tD1In = { c := cIn, h := xIn.tileDim, w := yIn.tileDim } ∧
-          tD1 = { c := cIn * xOut.tileDim, h := b, w := yIn.tileDim } ∧
-          tD2In = { c := cIn * xOut.tileDim, h := b, w := yIn.tileDim } ∧
-          tD2 = { c := b, h := cIn * xOut.tileDim, w := yIn.tileDim } ∧
-          tD3In = { c := b, h := cIn * xOut.tileDim, w := yIn.tileDim } ∧
-          tD3 = { c := b * cIn, h := xOut.tileDim, w := yIn.tileDim } ∧
-          tD4In = { c := b * cIn, h := xOut.tileDim, w := yIn.tileDim } ∧
-          tOutD = { c := b * cIn, h := yIn.tileDim, w := xOut.tileDim } := by
-        have := h7.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        exact ⟨this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-      rcases hDimsF with ⟨hFIn, hFD0, hFD1I, hFD1, hFD2I, hFD2, hFD3I, hFD3, hFD4I, hFOut⟩
-      rcases hDimsT with ⟨hTIn, hTD0, hTD1I, hTD1, hTD2I, hTD2, hTD3I, hTD3, hTD4I, hTOut⟩
-      rw [hFIn, hFD0, hFD1I, hFD1, hFD2I, hFD2, hFD3I, hFD3, hFD4I, hFOut] at hF
-      rw [hTIn, hTD0, hTD1I, hTD1, hTD2I, hTD2, hTD3I, hTD3, hTD4I, hTOut] at hT
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h7
+      rcases h7 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hFIn, hFD0⟩, hFD1I⟩, hFD1⟩, hFD2I⟩, hFD2⟩, hFD3I⟩, hFD3⟩, hFD4I⟩, hFOut⟩,
+        hTIn⟩, hTD0⟩, hTD1I⟩, hTD1⟩, hTD2I⟩, hTD2⟩, hTD3I⟩, hTD3⟩, hTD4I⟩, hTOut⟩
+      rw [hFOut, hFIn, hFD0, hFD1I, hFD1, hFD2I, hFD2, hFD3I, hFD3, hFD4I] at hF
+      rw [hTOut, hTIn, hTD0, hTD1I, hTD1, hTD2I, hTD2, hTD3I, hTD3, hTD4I] at hT
+      clear hFIn hFD0 hFD1I hFD1 hFD2I hFD2 hFD3I hFD3 hFD4I hFOut
+        hTIn hTD0 hTD1I hTD1 hTD2I hTD2 hTD3I hTD3 hTD4I hTOut hDown
       obtain ⟨fE1, fE4, hF0, hFMid, hF4⟩ := eval_wrap_W5_split hF
       obtain ⟨tE1, tE4, hT0, hTMid, hT4⟩ := eval_wrap_W5_split hT
       obtain ⟨fInT, fT0, hFLu, hFE1Eq, hFTr0⟩ := eval_transpose_0132 hF0
@@ -661,7 +510,7 @@ private theorem validateS2dW_sound
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hFLu3 hTLu3
       cases eq_of_heq hFLu3.2; cases eq_of_heq hTLu3.2
       have hInPix := (hInM.2.2 _ fInT _ tInT hFLu hTLu).2.2.2.2.2
-      refine tileEnvMatches_cons_skip4 hInv hFresh.1 hFresh.2.1 hFresh.2.2.1 hFresh.2.2.2
+      refine tileEnvMatches_cons_skip4 hInv h2.1.1.1 h2.1.1.2 h2.1.2 h2.2
         ⟨hInM.1, hXOutInv, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
       rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
@@ -691,100 +540,55 @@ private theorem validateUpsampleW_sound
     (hT : evalDagNodes tEnv [t0, t1, t2, t3, t4] = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
   unfold validateUpsampleW at hVal
-  obtain ⟨fIn0, fV0, fInD, fD0, fP0, rfl, hV0⟩ := withTranspose_ok hVal
-  obtain ⟨fIn1, fV1, fD1In, fD1, fN1, rfl, hV1⟩ := withReshape_ok hV0
-  obtain ⟨fInIds, fV2, fCatInDs, fD2, fAx, rfl, hV2⟩ := withHwConcat_ok hV1
-  obtain ⟨fIn3, fV3, fD3In, fD3, fN3, rfl, hV3⟩ := withReshape_ok hV2
-  obtain ⟨fIn4, fOut, fD4In, fOutD, fP4, rfl, hV4⟩ := withTranspose_ok hV3
-  obtain ⟨tIn0, tV0, tInD, tD0, tP0, rfl, hV5⟩ := withTranspose_ok hV4
-  obtain ⟨tIn1, tV1, tD1In, tD1, tN1, rfl, hV6⟩ := withReshape_ok hV5
-  obtain ⟨tInIds, tV2, tCatInDs, tD2, tAx, rfl, hV7⟩ := withHwConcat_ok hV6
-  obtain ⟨tIn3, tV3, tD3In, tD3, tN3, rfl, hV8⟩ := withReshape_ok hV7
-  obtain ⟨tIn4, tOut, tD4In, tOutD, tP4, rfl, hV9⟩ := withTranspose_ok hV8
-  have h1 := except_ite_throw_ok hV9
-  have h2 := except_ite_throw_ok h1.2
-  have h3 := except_ite_throw_ok h2.2
-  have h4 := except_ite_throw_ok h3.2
-  have h5 := except_ite_throw_ok h4.2
-  have h6 := except_ite_throw_ok h5.2
-  have hIds : fIn0 = tIn0 ∧ fV0 = tV0 ∧ fV0 = fIn1 ∧ tV0 = tIn1 ∧ fV1 = tV1 ∧ fV2 = tV2 ∧
-      fV2 = fIn3 ∧ tV2 = tIn3 ∧ fV3 = tV3 ∧ fV3 = fIn4 ∧ tV3 = tIn4 ∧ fOut = tOut := by
-    have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.2.symm,
-           this.1.1.1.1.1.1.1.1.2.symm, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-           this.1.1.1.1.1.2.symm, this.1.1.1.1.2.symm, this.1.1.1.2, this.1.1.2.symm, this.1.2.symm, this.2⟩
-  rcases hIds with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-  have hFresh : lookupTileState stEnv fV0 = none ∧ lookupTileState stEnv fV1 = none ∧
-      lookupTileState stEnv fV2 = none ∧ lookupTileState stEnv fV3 = none := by
-    have := h2.1; simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  have hNorms : fN1 = false ∧ tN1 = false ∧ fN3 = false ∧ tN3 = false := by
-    have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hNorms with ⟨rfl, rfl, rfl, rfl⟩
-  have hAxes : fAx = 2 ∧ tAx = 2 := by
-    have := h4.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this; exact this
-  rcases hAxes with ⟨rfl, rfl⟩
-  have hPerms : fP0 = #[0, 1, 3, 2] ∧ tP0 = #[0, 1, 3, 2] ∧ fP4 = #[0, 1, 3, 2] ∧ tP4 = #[0, 1, 3, 2] := by
-    have := h5.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-    exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-  rcases hPerms with ⟨rfl, rfl, rfl, rfl⟩
-  let sw := fInIds.length
-  have hSWRep : 2 ≤ sw ∧ fInIds = List.replicate sw fV1 ∧ tInIds = List.replicate sw fV1 := by
-    have := h6.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not] at this
-    exact ⟨by omega, this.1.2, this.2⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn0, fV0, fInD, fD0, fP0, hF0, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn1, fV1, fD1In, fD1, fN1, hF1, hVal⟩
+  replace hVal := withHwConcat_ok hVal; rcases hVal with ⟨fInIds, fV2, fCatInDs, fD2, fAx, hF2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨fIn3, fV3, fD3In, fD3, fN3, hF3, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨fIn4, fOut, fD4In, fOutD, fP4, hF4, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn0, tV0, tInD, tD0, tP0, hT0, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn1, tV1, tD1In, tD1, tN1, hT1, hVal⟩
+  replace hVal := withHwConcat_ok hVal; rcases hVal with ⟨tInIds, tV2, tCatInDs, tD2, tAx, hT2, hVal⟩
+  replace hVal := withReshape_ok hVal; rcases hVal with ⟨tIn3, tV3, tD3In, tD3, tN3, hT3, hVal⟩
+  replace hVal := withTranspose_ok hVal; rcases hVal with ⟨tIn4, tOut, tD4In, tOutD, tP4, hT4, hVal⟩
+  replace hVal := except_ite_throw_4 hVal; rcases hVal with ⟨h1, h2, h3, h4, hVal⟩
+  replace hVal := except_ite_throw_2 hVal; rcases hVal with ⟨h5, h6, hVal⟩
   cases hLu : lookupTileState stEnv fIn0 with
-  | none => rw [hLu] at h6; cases h6.2
+  | none => rw [hLu] at hVal; cases hVal
   | some inSt =>
-    rw [hLu] at h6; have h6b := except_bind_pure_ok h6.2
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
     cases inSt with
-    | broadcast1x1 => cases h6b
-    | constAnchor => cases h6b
+    | broadcast1x1 => cases hVal
+    | constAnchor => cases hVal
     | spatial yIn xIn =>
-      have h7 := except_ite_throw_ok h6b
-      have h8 := except_ite_throw_ok h7.2
-      have hPure := except_pure_ok h8.2; subst hPure
-      let c := fInD.c
-      have hDimsF :
-          fInD = { c := c, h := yIn.fullDim, w := xIn.fullDim } ∧
-          fD0 = { c := c, h := xIn.fullDim, w := yIn.fullDim } ∧
-          fD1In = { c := c, h := xIn.fullDim, w := yIn.fullDim } ∧
-          fD1 = { c := c * xIn.fullDim, h := 1, w := yIn.fullDim } ∧
-          fCatInDs = List.replicate sw { c := c * xIn.fullDim, h := 1, w := yIn.fullDim } ∧
-          fD2 = { c := c * xIn.fullDim, h := sw, w := yIn.fullDim } ∧
-          fD3In = { c := c * xIn.fullDim, h := sw, w := yIn.fullDim } ∧
-          fD3 = { c := c, h := xIn.fullDim * sw, w := yIn.fullDim } ∧
-          fD4In = { c := c, h := xIn.fullDim * sw, w := yIn.fullDim } ∧
-          fOutD = { c := c, h := yIn.fullDim, w := xIn.fullDim * sw } := by
-        have := h8.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        have hf := this.1.1.1.1.1.1.1.1.1.1
-        exact ⟨hf.1.1.1.1.1.1.1.1.1, hf.1.1.1.1.1.1.1.1.2, hf.1.1.1.1.1.1.1.2, hf.1.1.1.1.1.1.2,
-               hf.1.1.1.1.1.2, hf.1.1.1.1.2, hf.1.1.1.2, hf.1.1.2, hf.1.2, hf.2⟩
-      have hDimsT :
-          tInD = { c := c, h := yIn.tileDim, w := xIn.tileDim } ∧
-          tD0 = { c := c, h := xIn.tileDim, w := yIn.tileDim } ∧
-          tD1In = { c := c, h := xIn.tileDim, w := yIn.tileDim } ∧
-          tD1 = { c := c * xIn.tileDim, h := 1, w := yIn.tileDim } ∧
-          tCatInDs = List.replicate sw { c := c * xIn.tileDim, h := 1, w := yIn.tileDim } ∧
-          tD2 = { c := c * xIn.tileDim, h := sw, w := yIn.tileDim } ∧
-          tD3In = { c := c * xIn.tileDim, h := sw, w := yIn.tileDim } ∧
-          tD3 = { c := c, h := xIn.tileDim * sw, w := yIn.tileDim } ∧
-          tD4In = { c := c, h := xIn.tileDim * sw, w := yIn.tileDim } ∧
-          tOutD = { c := c, h := yIn.tileDim, w := xIn.tileDim * sw } := by
-        have := h8.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-        exact ⟨this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2,
-               this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-      rcases hDimsF with ⟨hFIn, hFD0, hFD1I, hFD1, hFCat, hFD2, hFD3I, hFD3, hFD4I, hFOut⟩
-      rcases hDimsT with ⟨hTIn, hTD0, hTD1I, hTD1, hTCat, hTD2, hTD3I, hTD3, hTD4I, hTOut⟩
-      rw [hFIn, hFD0, hFD1I, hFD1, hSWRep.2.1, hFCat, hFD2, hFD3I, hFD3, hFD4I, hFOut] at hF
-      rw [hTIn, hTD0, hTD1I, hTD1, hSWRep.2.2, hTCat, hTD2, hTD3I, hTD3, hTD4I, hTOut] at hT
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h7, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h8, hVal⟩
+      replace hVal := except_pure_ok hVal
+      clear h7
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1 h3 h4 h5
+      simp only [Bool.or_eq_false_iff, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at h2
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not] at h6
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h1c⟩, h1d⟩, h1e⟩, h1f⟩, h1g⟩, h1h⟩, h1i⟩, h1j⟩, h1k⟩, h1l⟩
+      rcases h3 with ⟨⟨⟨h3a, h3b⟩, h3c⟩, h3d⟩
+      rcases h4 with ⟨h4a, h4b⟩
+      rcases h5 with ⟨⟨⟨h5a, h5b⟩, h5c⟩, h5d⟩
+      subst hVal hF0 hF1 hF2 hF3 hF4 hT0 hT1 hT2 hT3 hT4
+        h1a h1b h1c h1d h1e h1f h1g h1h h1i h1j h1k h1l h3a h3b h3c h3d h4a h4b h5a h5b h5c h5d
+      let sw := fInIds.length
+      have hSW : 2 ≤ sw := by omega
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h8
+      rcases h8 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hFIn, hFD0⟩, hFD1I⟩, hFD1⟩, hFCat⟩, hFD2⟩, hFD3I⟩, hFD3⟩, hFD4I⟩, hFOut⟩,
+        hTIn⟩, hTD0⟩, hTD1I⟩, hTD1⟩, hTCat⟩, hTD2⟩, hTD3I⟩, hTD3⟩, hTD4I⟩, hTOut⟩
+      rw [hFIn, hFD0, hFD1I, hFD1, h6.1.2, hFCat, hFD2, hFD3I, hFD3, hFD4I, hFOut] at hF
+      rw [hTIn, hTD0, hTD1I, hTD1, h6.2, hTCat, hTD2, hTD3I, hTD3, hTD4I, hTOut] at hT
+      clear hFIn hFD0 hFD1I hFD1 hFCat hFD2 hFD3I hFD3 hFD4I hFOut
+        hTIn hTD0 hTD1I hTD1 hTCat hTD2 hTD3I hTD3 hTD4I hTOut h6
       obtain ⟨fE1, fE4, hF0, hFMid, hF4⟩ := eval_wrap_W5_split hF
       obtain ⟨tE1, tE4, hT0, hTMid, hT4⟩ := eval_wrap_W5_split hT
       obtain ⟨fInT, fT0, hFLu, hFE1Eq, hFTr0⟩ := eval_transpose_0132 hF0
       obtain ⟨tInT, tT0, hTLu, hTE1Eq, hTTr0⟩ := eval_transpose_0132 hT0
       subst hFE1Eq; subst hTE1Eq
-      obtain ⟨fT0', fv1, fv2, fT3, hFLu0, hFE4Eq, hFMidPix⟩ := eval_upsampleH_3nodes hSWRep.1 hFMid
-      obtain ⟨tT0', tv1, tv2, tT3, hTLu0, hTE4Eq, hTMidPix⟩ := eval_upsampleH_3nodes hSWRep.1 hTMid
+      obtain ⟨fT0', fv1, fv2, fT3, hFLu0, hFE4Eq, hFMidPix⟩ := eval_upsampleH_3nodes hSW hFMid
+      obtain ⟨tT0', tv1, tv2, tT3, hTLu0, hTE4Eq, hTMidPix⟩ := eval_upsampleH_3nodes hSW hTMid
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hFLu0 hTLu0
       cases eq_of_heq hFLu0.2; cases eq_of_heq hTLu0.2
       subst hFE4Eq; subst hTE4Eq
@@ -793,9 +597,9 @@ private theorem validateUpsampleW_sound
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hFLu3 hTLu3
       cases eq_of_heq hFLu3.2; cases eq_of_heq hTLu3.2
       have hInM := hInv fIn0 (.spatial yIn xIn) hLu
-      obtain ⟨hXUpInv, hXUpStep⟩ := scaleUpAxis_sound hInM.2.1 hSWRep.1
+      obtain ⟨hXUpInv, hXUpStep⟩ := scaleUpAxis_sound hInM.2.1 hSW
       have hInPix := (hInM.2.2 _ fInT _ tInT hFLu hTLu).2.2.2.2.2
-      refine tileEnvMatches_cons_skip4 hInv hFresh.1 hFresh.2.1 hFresh.2.2.1 hFresh.2.2.2
+      refine tileEnvMatches_cons_skip4 hInv h2.1.1.1 h2.1.1.2 h2.1.2 h2.2
         ⟨hInM.1, hXUpInv, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
       simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
       rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
