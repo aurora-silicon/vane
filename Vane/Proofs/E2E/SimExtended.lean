@@ -243,7 +243,7 @@ private theorem evalOnnxNode_implies_extended
   · rw [hEv]
 
 /-- Compose `materializeStaticListToMp` with a legacy `lowerOnnxNode` step. -/
-private theorem delegateLegacyLower_sim
+private theorem delegateBaseLower_sim
     {opset : Int} {st stM : LowerState} {matNds nds : List (IRNode CoreOp)} {nd : OnnxNode}
     {evalSt : OnnxEvalState} {envCore : Env CoreQuantScalar}
     {nv1 : Nat} {mp1 : OnnxLowerMap} {i64' : OnnxInt64InitMap} {deq1 : OnnxDeqLowerMap}
@@ -292,7 +292,7 @@ private theorem delegateLegacyLower_sim
   have hLift : LowerOnnxNodeExtResult opset stM
       { stM with nextVid := nv1, mp := mp1, int64Inits := i64', deqMp := deq1 }
       nd nds evalSt envCoreM :=
-    liftLegacyStep_sim hRelM hFreshM hInitSub hStep (fun {envSub' deqEnv1} hEvSub => by
+    liftBaseStep_sim hRelM hFreshM hInitSub hStep (fun {envSub' deqEnv1} hEvSub => by
       have hEvSub2 : ∃ fp16Sub,
           (∀ nm sp, onnxFp16InitLookup fp16Sub nm = some sp → onnxFp16InitLookup evalSt.fp16Inits nm = some sp) ∧
           evalOnnxNode opset fp16Sub stM.quantInits stM.int64Inits evalSt.deqEnv
@@ -404,7 +404,7 @@ theorem lowerOnnxNodeExtended_sim
       | mk stM matNds =>
         simp only [hMat] at hStep
         obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok hStep; cases hP
-        exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+        exact delegateBaseLower_sim hDom hFresh hNotI64 hNotExt
           (fun h => False.elim (h14 (hOp.symm.trans h))) hMat (Or.inl rfl) hLeg hRel
     split at h2
     · rename_i hEr
@@ -428,7 +428,7 @@ theorem lowerOnnxNodeExtended_sim
             | mk stM matNds =>
               simp only [hMat] at h2
               obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-              exact delegateLegacyLower_sim hDom hFresh hNotI64
+              exact delegateBaseLower_sim hDom hFresh hNotI64
                 ⟨hC, hSh, hId, hCa, hCos, by rw [hGa]; decide, by rw [hGa]; decide, by rw [hGa]; decide,
                  by rw [hGa]; decide, by rw [hGa]; decide, by rw [hGa]; decide, by rw [hGa]; decide,
                  by rw [hGa]; decide⟩
@@ -439,7 +439,7 @@ theorem lowerOnnxNodeExtended_sim
           | mk stM matNds =>
             simp only [hMat] at h2
             obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-            exact delegateLegacyLower_sim hDom hFresh hNotI64
+            exact delegateBaseLower_sim hDom hFresh hNotI64
               ⟨hC, hSh, hId, hCa, hCos, by rw [hGa]; decide, by rw [hGa]; decide, by rw [hGa]; decide,
                by rw [hGa]; decide, by rw [hGa]; decide, by rw [hGa]; decide, by rw [hGa]; decide,
                by rw [hGa]; decide⟩
@@ -475,7 +475,7 @@ theorem lowerOnnxNodeExtended_sim
             rcases res with ⟨nv1, mp1, i64', deq1, nds1⟩
             simp only [hLeg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
             rcases h2 with ⟨rfl, rfl⟩
-            exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+            exact delegateBaseLower_sim hDom hFresh hNotI64 hNotExt
               (fun h => by rw [hCv] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
           | error baseErr =>
             simp only [hLeg] at h2
@@ -506,7 +506,7 @@ theorem lowerOnnxNodeExtended_sim
             rcases res with ⟨nv1, mp1, i64', deq1, nds1⟩
             simp only [hLeg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
             rcases h2 with ⟨rfl, rfl⟩
-            exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+            exact delegateBaseLower_sim hDom hFresh hNotI64 hNotExt
               (fun h => by rw [hCv] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
           | error baseErr =>
             simp only [hLeg] at h2
@@ -575,7 +575,7 @@ theorem lowerOnnxNodeExtended_sim
           rcases res with ⟨nv1, mp1, i64', deq1, nds1⟩
           simp only [hLeg, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h2
           rcases h2 with ⟨rfl, rfl⟩
-          exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+          exact delegateBaseLower_sim hDom hFresh hNotI64 hNotExt
             (fun h => by rw [hPd] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
         | error baseErr =>
           simp only [hLeg] at h2
@@ -612,7 +612,7 @@ theorem lowerOnnxNodeExtended_sim
         simp only [hMat] at h2
         obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
         split at hLeg
-        · exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+        · exact delegateBaseLower_sim hDom hFresh hNotI64 hNotExt
             (fun h => by rw [hGm] at h; exact absurd h (by decide)) hMat (Or.inl rfl) hLeg hRel
         · rename_i hQ
           have hQF : (decide (nd.inputs.size ≥ 2) && (lookupDeqLowerMap stM.deqMp nd.inputs[1]!).isSome) = false :=
@@ -620,14 +620,14 @@ theorem lowerOnnxNodeExtended_sim
           obtain ⟨_, _, _, _, _, hRelM, _⟩ := materializeStaticListToMp_sim hMat hRel
           have hNoDeq : (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup evalSt.deqEnv nd.inputs[1]!).isSome) = false := by
             rw [← hRelM.deqRel.1]; exact hQF
-          exact delegateLegacyLower_sim hDom hFresh hNotI64 hNotExt
+          exact delegateBaseLower_sim hDom hFresh hNotI64 hNotExt
             (fun h => by rw [hGm] at h; exact absurd h (by decide)) hMat (Or.inr ⟨rfl, Or.inr ⟨hGm, hNoDeq⟩⟩) hLeg hRel
     · rename_i _ hEr hPo hEx hGa hRs hTr hUn hSq hSp hSl hCv hLr hEl hSw hAb hExOp hSn hCs hPr hIn hRz hCt hPd hDeq hGn hBn hGm
       cases hMat : materializeStaticListToMp st nd.inputs.toList with
       | mk stM matNds =>
         simp only [hMat] at h2
         obtain ⟨⟨nv1, mp1, i64', deq1, nds1⟩, hLeg, hP⟩ := except_bind_ok h2; cases hP
-        exact delegateLegacyLower_sim hDom hFresh hNotI64
+        exact delegateBaseLower_sim hDom hFresh hNotI64
           ⟨hC, hSh, hId, hCa, hCos, hEx, hEr, hPo, hRs, hUn, hSq, hSp, hSl⟩
           (fun h => absurd h hGa) hMat
           (Or.inr ⟨rfl, Or.inl ⟨hDeq, hGa, hCv, hGm, hGn, hBn, hPd⟩⟩) hLeg hRel

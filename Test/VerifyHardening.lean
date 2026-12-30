@@ -154,7 +154,7 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   -- Shared clean fixtures across all 9 task kinds
   let fConv ← spawnFixture parallel "hardening conv1x1" fun () =>
     let sh : Conv1x1Shape := { h := 4, w := 8, cin := 8, cout := 8 }
-    compileConv .h17 sh.toConvSpec (mkM5aW1x1 8 8 1) none false
+    compileConv .h17 sh.toConvSpec (mkTestW1x1 8 8 1) none false
   let fNeActLut ← spawnFixture parallel "hardening neAct LUT" fun () =>
     compileNeAct .h17 (.lut .gelu) 8 4 16
   let fNeActRelu ← spawnFixture parallel "hardening neAct ReLU" fun () =>
@@ -180,7 +180,7 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
       target := .h17, defaultPlacement := .dram
       inputs := #[{ name := "x", shape := { c := 8, h := 4, w := 16 }, shortName := "x" }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 1) none .none },
+        { id := "c0", inputs := #["x"], op := .conv1x1 8 8 (mkTestW1x1 8 8 1) none .none },
         { id := "r1", inputs := #["c0"], op := .lut .relu }
       ]
     }
@@ -390,7 +390,7 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   tasks := tasks.push (fun () => checkErr "hardening S-07 neg: unaligned input DMA planeStride (H*rowStride + 32) rejected" (do
     -- Rebuild with a larger input surface (C=2, H=8, W=8 => span=1024) and task Hin=4, planeStride=288.
     -- 288 >= H*rowStride (256) and fits within surface capacity, isolating the 64-byte alignment check.
-    let cSmall ← compileConv .h17 { h := 4, w := 8, cin := 2, cout := 2 : Conv1x1Shape }.toConvSpec (mkM5aW1x1 2 2 1) none false
+    let cSmall ← compileConv .h17 { h := 4, w := 8, cin := 2, cout := 2 : Conv1x1Shape }.toConvSpec (mkTestW1x1 2 2 1) none false
     let bigIn ← makeFp16Surface .h17 "in0" "input_0" .input 2 8 8 1
     let bigOut ← makeFp16Surface .h17 "out0" "output_0" .output 2 8 8 1
     let some kSec := cSmall.info.kernelSection | throw "missing __KERN_0"
@@ -408,7 +408,7 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   ) "64-byte aligned")
 
   tasks := tasks.push (fun () => checkErr "hardening S-07 neg: unaligned output DMA planeStride (H*rowStride + 32) rejected" (do
-    let cSmall ← compileConv .h17 { h := 4, w := 8, cin := 2, cout := 2 : Conv1x1Shape }.toConvSpec (mkM5aW1x1 2 2 1) none false
+    let cSmall ← compileConv .h17 { h := 4, w := 8, cin := 2, cout := 2 : Conv1x1Shape }.toConvSpec (mkTestW1x1 2 2 1) none false
     let bigIn ← makeFp16Surface .h17 "in0" "input_0" .input 2 8 8 1
     let bigOut ← makeFp16Surface .h17 "out0" "output_0" .output 2 8 8 1
     let some kSec := cSmall.info.kernelSection | throw "missing __KERN_0"
@@ -429,8 +429,8 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   -- 5. S-08: Reject Dead/Unmodeled srcDepCodePrev = 0x41
   -- =========================================================================
   tasks := tasks.push (fun () => checkErr "hardening S-08 neg: src1Dep code=0x41 with src1DmaCfg=0x4e on task 1 rejected" (do
-    let fDep ← findM5aTaskRegOffset baseConvRelu.hwx baseConvRelu.info 1 regSrc1Dep
-    let fCfg ← findM5aTaskRegOffset baseConvRelu.hwx baseConvRelu.info 1 regSrc1DmaCfg
+    let fDep ← findTaskRegOffset baseConvRelu.hwx baseConvRelu.info 1 regSrc1Dep
+    let fCfg ← findTaskRegOffset baseConvRelu.hwx baseConvRelu.info 1 regSrc1DmaCfg
     let origDep ← readU32LE baseConvRelu.hwx fDep
     let badDep := (origDep &&& 0xffffff00) ||| 0x41
     let hwx1 ← putU32LE baseConvRelu.hwx fDep badDep
@@ -441,8 +441,8 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   ) "code 0x41 invalid")
 
   tasks := tasks.push (fun () => checkErr "hardening S-08 neg: src2Dep code=0x41 with src2DmaCfg=0x4e on 2-src PE task 1 rejected" (do
-    let fDep ← findM5aTaskRegOffset basePe2Multi.hwx basePe2Multi.info 1 regSrc2Dep
-    let fCfg ← findM5aTaskRegOffset basePe2Multi.hwx basePe2Multi.info 1 regSrc2DmaCfg
+    let fDep ← findTaskRegOffset basePe2Multi.hwx basePe2Multi.info 1 regSrc2Dep
+    let fCfg ← findTaskRegOffset basePe2Multi.hwx basePe2Multi.info 1 regSrc2DmaCfg
     let origDep ← readU32LE basePe2Multi.hwx fDep
     let badDep := (origDep &&& 0xffffff00) ||| 0x41
     let hwx1 ← putU32LE basePe2Multi.hwx fDep badDep

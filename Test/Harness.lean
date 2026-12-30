@@ -1017,19 +1017,19 @@ def mkTaggedWeights3x3 (cout cinW : Nat) (withZeros : Bool := false) : ByteArray
         idx := idx + 1
   return bs
 
-def mkM5aW1x1 (cin cout seed : Nat) : ByteArray :=
+def mkTestW1x1 (cin cout seed : Nat) : ByteArray :=
   u16ArrayToBytes (Array.ofFn (n := cout * cin) fun i =>
     if (i.val + seed) % 3 == 0 then 0x3400 else 0x3800)
 
-def mkM5aW3x3 (cin cout : Nat) (isDw : Bool) : ByteArray :=
+def mkTestW3x3 (cin cout : Nat) (isDw : Bool) : ByteArray :=
   let cinW := if isDw then 1 else cin
   u16ArrayToBytes (Array.ofFn (n := cout * cinW * 9) fun i =>
     if i.val % 5 == 0 then 0x3800 else 0x3000)
 
-def mkM5aBias (cout : Nat) : ByteArray :=
+def mkTestBias (cout : Nat) : ByteArray :=
   u16ArrayToBytes (Array.replicate cout (0x3400 : UInt16))
 
-def verifyM5aGraph (g : Vane.Graph.CompiledGraph) (expTasks : Nat) : Except String TaskVerifySummary := do
+def verifyCompiledGraph (g : Vane.Graph.CompiledGraph) (expTasks : Nat) : Except String TaskVerifySummary := do
   let info ← validateHwx g.hwx
   validateSectionsWithInfo info g.sections
   let s ← verifyHwxTasksSummary g.hwx info (requireKnownTask := true)
@@ -1037,7 +1037,7 @@ def verifyM5aGraph (g : Vane.Graph.CompiledGraph) (expTasks : Nat) : Except Stri
     throw s!"expected {expTasks} verified tasks, got {s.total}"
   pure s
 
-def findM5aTaskRegOffset (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) : Except String Nat := do
+def findTaskRegOffset (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) : Except String Nat := do
   let textBytes ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
   let tasks ← decodeTaskStream info.target textBytes
   let some task := tasks[taskIdx]?
@@ -1046,9 +1046,9 @@ def findM5aTaskRegOffset (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : N
   | some w => pure (info.textSection.offset.toNat + w.payloadOffset)
   | none => throw s!"task {taskIdx} does not write register {toHex regAddr}"
 
-def tamperM5aTaskReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) (newVal : UInt32) :
+def tamperTaskReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) (newVal : UInt32) :
     Except String Unit := do
-  let fileOff ← findM5aTaskRegOffset hwx info taskIdx regAddr
+  let fileOff ← findTaskRegOffset hwx info taskIdx regAddr
   let badHwx ← putU32LE hwx fileOff newVal
   let badInfo ← validateHwx badHwx
   let _ ← verifyHwxTasks badHwx badInfo (requireKnownTask := true)

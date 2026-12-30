@@ -6,10 +6,10 @@ import Vane.Proofs.E2E.SimDenseConvT2D
 public section
 
 /-!
-# Extended ONNX 1D ConvTranspose Canonicalization, Step 4 (`Vane.Proofs.E2E.SimDenseConvT1DCanon4`)
+# Extended ONNX 1D ConvTranspose Canonicalization Aux (`Vane.Proofs.E2E.SimDenseConvT1DCanonAux`)
 Canonicalization lemma for `evalOnnxConvTranspose1D` (`evalOnnxConvTranspose1D_canon_4`).
 
-The B3 lowering stages live in `SimDenseConvT1DB3` and the top-level simulation
+The base lowering stages live in `SimDenseConvT1DBase` and the top-level simulation
 (`lowerConvTranspose1D_sim`, `lowerConvTranspose_sim`) in `SimDenseConvT1DSim`.
 -/
 

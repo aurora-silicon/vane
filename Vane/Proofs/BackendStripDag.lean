@@ -69,9 +69,9 @@ theorem validateMultiStripDagHwx_sound
       (Nat.le_trans (Array.size_filter_le ..) hInLe3) xs]
     have hAllNone : ∀ inp ∈ desc.inputs.toList, inp.staticData? = none := fun inp hm => by
       obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hm
-      exact stripDag_all_not_static_of_static_empty_sd hNoSt ⟨i, by simpa using hi⟩
+      exact all_not_static_of_static_empty hNoSt ⟨i, by simpa using hi⟩
     rcases stripDag_initStripInputMap_props out0Spec.dims.h out0Spec.dims.w hAllNone hInMap with ⟨hSpans, hInMapMem⟩
-    obtain ⟨xs', _, hSurfEq, hInitEq⟩ := stripDag_castInps_of_static_empty_sd hNoSt xs
+    obtain ⟨xs', hSurfEq, hInitEq⟩ := castInps_of_static_empty hNoSt xs
     have hDescSurfEq : desc.inputSurfaces xs =
         Array.ofFn (fun i : Fin desc.inputs.size => surfaceOf (desc.inputs[i]'i.isLt).dims (xs' i)) := hSurfEq
     have hDescInitEq : initMultiDagEnv desc xs =
@@ -88,7 +88,7 @@ theorem validateMultiStripDagHwx_sound
         hNodesV hEvOut aneOut.stripCount 0 0 tasks.toList st0 (Nat.sub_zero _).symm
         (by
           dsimp only [st0]; rw [hDescSurfEq, hDescInitEq]
-          exact stripDag_strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
+          exact strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
         ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutsEq, Array.map_singleton],
           fun _ _ _ _ _ _ hCond => by have h0 := hCond.elim id And.right; rw [Nat.zero_mul, Nat.min_zero] at h0; exact absurd h0 (Nat.not_lt_zero _)⟩ hLoop with
       ⟨stFinal, hRunAll, ⟨y, hyEq, hAllRows⟩⟩

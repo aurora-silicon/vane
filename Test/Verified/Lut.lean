@@ -35,7 +35,7 @@ open Vane.Spec.Machine
 
 namespace VerifiedTests
 
-private def checkM1FusionRegression : Except String Unit := do
+private def checkFusionRegression : Except String Unit := do
   -- Helper: verify compiled ONNX program runs bit-exact vs its lowered `coreGraph` under `coreFp16Sem`
   -- 7c. HighOp `Conv(x, w, b) -> rsqrt(1e-3)` via `runStandardPipeline` with `enableFusion := true`
   --     (default under `--strict-verified`, matching post-fusion `coreFp16Sem` 0-ULP) vs
@@ -639,7 +639,7 @@ public def lutStrictTasks (parallel : Bool := true) : Array (Unit → TestResult
 
   -- 7. Regression: `lowerOnnx` / `compileOnnx` runs full verified L1 fusion (and `noFuse := true` disables it)
   tasks := tasks.push (fun () => checkOk "v2-strict Slice 2 fusion regression: compileOnnx fuses x*sigmoid(x) and conv+bias->rsqrt/hardsigmoid (and noFuse=true disables fusion)"
-    checkM1FusionRegression)
+    checkFusionRegression)
 
   -- 8. Real-silicon edge-case regression: standalone vs fused conv `scaled_tanh(1.0, 1e-6)` on `0x7c00..0x7fff`,
   --    `rsqrt(1e-5)` subnormal shift `0x00a8`, `sym == 0x80` sign override, and negative `lo` rejection

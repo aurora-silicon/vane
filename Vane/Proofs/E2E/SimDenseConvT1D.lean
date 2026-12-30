@@ -12,7 +12,7 @@ Canonicalization lemmas for `evalOnnxConvTranspose1D` (`evalOnnxConvTranspose1D_
 `evalOnnxConvTranspose1D_canon_4`, `evalOnnxConvTranspose1D_of_a4_b1`,
 `evalOnnxConvTranspose1D_of_a4_b2`, `evalOnnxConvTranspose1D_of_a4_b3`).
 
-The B3 lowering stages live in `SimDenseConvT1DB3` and the top-level simulation
+The base lowering stages live in `SimDenseConvT1DBase` and the top-level simulation
 (`lowerConvTranspose1D_sim`, `lowerConvTranspose_sim`) in `SimDenseConvT1DSim`.
 -/
 

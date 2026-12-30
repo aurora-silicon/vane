@@ -18,7 +18,7 @@ private def verifyTamperedWithFootprints
     (hwx : ByteArray) (info : HwxInfo) (edits : Array (Nat × UInt32)) : Except String Unit := do
   let mut cur := hwx
   for (regAddr, newVal) in edits do
-    let fileOff ← findM5aTaskRegOffset cur info 0 regAddr
+    let fileOff ← findTaskRegOffset cur info 0 regAddr
     cur ← putU32LE cur fileOff newVal
   let badInfo ← validateHwx cur
   let _ ← verifyHwxTasksWithFootprints cur badInfo (requireKnownTask := true)

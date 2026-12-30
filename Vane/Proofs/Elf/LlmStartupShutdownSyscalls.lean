@@ -16,7 +16,7 @@ public section
 
 LLM-specific syscall step rules (`mmap` on `fd 4`, `munmap` of `SHM_SLOT` disjoint from weights),
 shutdown cleanup (`llm_close_fds_loop_run`, `llm_cleanup_mapped_run`), and startup phase 0
-(`llm_phase0_run`). Submodule of `Vane.Proofs.Elf.LlmStartupShutdown`.
+(`llm_startup_open_run`). Submodule of `Vane.Proofs.Elf.LlmStartupShutdown`.
 -/
 
 namespace Vane.Proofs.Elf.LlmStartupShutdown
@@ -549,7 +549,7 @@ theorem llm_cleanup_mapped_run {target : TaskStream.Target} {spec buf srv}
 /-- Phase 0 (`pcAt 0 → 20`): loads persistent pointers from `LlmConfigHeader`, maps the inherited
     read-only external weights bundle on `fd 4` via `exists_validMmapAddr16K_weights`, stores
     `x22 = wBase`, and loads `x24 = numProgs`, `x25 = progTableAddr`. -/
-theorem llm_phase0_run {target : TaskStream.Target} {spec buf srv}
+theorem llm_startup_open_run {target : TaskStream.Target} {spec buf srv}
     {P : CompiledLlmPlan spec buf srv} {ctx : LlmLoadedCtx P.L}
     {done : VaneState → List VaneEffect → Prop}
     {s0 : VaneState} {tr : List VaneEffect} {wt : ExternalWeightsState}

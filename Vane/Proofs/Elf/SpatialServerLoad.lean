@@ -20,7 +20,7 @@ public section
 # Spatially Tiled `VaneServer` Startup Load Loop & Close Loop (`Vane.Proofs.Elf.SpatialServerLoad`)
 
 Proves:
-1. Phase 0 config loads (`sp_phase0_run`, `pcAt 0 → 9`).
+1. Phase 0 config loads (`sp_startup_open_run`, `pcAt 0 → 9`).
 2. `SpPreMmapInv` and Phase 1 load loop (`sp_load_loop_run`, `pcAt 9 → 45`), opening
    `/dev/accel/accel0`, zeroing `H16LoadExtArgs` via `fn_memzero8`, and invoking
    `IOCTL_ANE_H16_LOAD_EXT` once per spatial tile program slot.
@@ -470,7 +470,7 @@ structure SpPreMmapInv {chain vt buf srv} (P : SpatialServerPlan chain vt buf sr
   execCnt : accelExecCount tr = 0
 
 /-- Phase 0 config loads (`pcAt 0 → 9`). -/
-theorem sp_phase0_run {target : TaskStream.Target} {chain vt buf srv}
+theorem sp_startup_open_run {target : TaskStream.Target} {chain vt buf srv}
     {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
     {done : VaneState → List VaneEffect → Prop} {s0 : VaneState}
     (hrun : s0.cpu.status = .Running)

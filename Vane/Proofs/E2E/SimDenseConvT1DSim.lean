@@ -6,9 +6,9 @@ import Vane.Proofs.E2E.SimDenseResize
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimDenseConvT1D
-import Vane.Proofs.E2E.SimDenseConvT1DB3
+import Vane.Proofs.E2E.SimDenseConvT1DBase
 import Vane.Proofs.E2E.SimDenseConvT1DCanon
-import Vane.Proofs.E2E.SimDenseConvT1DCanon4
+import Vane.Proofs.E2E.SimDenseConvT1DCanonAux
 import Vane.Proofs.E2E.SimTensorOpsHelpers.ChannelRow
 import Vane.Proofs.E2E.SimExtendedRuntime.State
 public import Vane.Proofs.E2E.SimExtendedOps.Core

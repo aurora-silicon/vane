@@ -11,9 +11,9 @@ public import Vane.Proofs.E2E.SimExtendedOps.Core
 public section
 
 /-!
-# Extended Views Legacy Bridge (`Vane.Proofs.E2E.SimExtendedViews.Legacy`)
+# Extended Views Base Bridge (`Vane.Proofs.E2E.SimExtendedViews.BaseBridge`)
 
-Freshness / lookup helpers, `evalOnnxSplit_implies_extended`, and `liftLegacyStep_sim`. Split from `Vane.Proofs.E2E.SimExtendedViews`.
+Freshness / lookup helpers, `evalOnnxSplit_implies_extended`, and `liftBaseStep_sim`. Split from `Vane.Proofs.E2E.SimExtendedViews`.
 -/
 
 namespace Vane.Proofs.E2E
@@ -176,7 +176,7 @@ theorem evalOnnxSplit_implies_extended {opset : Int} {evalSt : OnnxEvalState} {n
 
 /-- Lift a single legacy `lowerOnnxNode` step (operating on `restrictOnnxValEnv st.mp evalSt.env`)
     into `LowerStateRel` + `AllNonNaNExt` on full `evalSt`. -/
-theorem liftLegacyStep_sim
+theorem liftBaseStep_sim
     {opset : Int} {st : LowerState} {evalSt : OnnxEvalState} {envCore : Env CoreQuantScalar}
     {nd : OnnxNode} {initsForOp : List OnnxInitSpec}
     {nv1 : Nat} {mp1 : OnnxLowerMap} {i64' : OnnxInt64InitMap}

@@ -9,7 +9,7 @@ import Vane.Proofs.E2E.SimCasW1D.SharedInterleave
 public section
 
 /-!
-# Split submodule of `SimExtendedBase`/`SimDenseConvT1D` (Vane/Proofs/E2E/SimDenseConvT1DB3.lean)
+# Split submodule of `SimExtendedBase`/`SimDenseConvT1D` (Vane/Proofs/E2E/SimDenseConvT1DBase.lean)
 
 Content moved verbatim from the original monolithic module.
 -/

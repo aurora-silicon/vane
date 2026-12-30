@@ -142,8 +142,8 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
       let slices ← chooseConv1x1OutputSlices tgt sh.h sh.w sh.cin sh.cout 0 true
       if slices != #[64] then
         throw s!"{tgt.name}: expected single slice #[64], got {slices}"
-      let w := mkM5aW1x1 32 64 5
-      let b := mkM5aBias 64
+      let w := mkTestW1x1 32 64 5
+      let b := mkTestBias 64
       let cNew ← compileConv1x1 tgt sh w (some b) true
       let cRef ← compileConv tgt sh.toConvSpec w (some b) true
       if cNew.hwx != cRef.hwx then
@@ -163,8 +163,8 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     for tgt in #[Target.h16, Target.h17] do
       for (h, w, cin, cout, act, withBias) in cases do
         subChecks := subChecks.push fun () => do
-          let wts := mkM5aW1x1 cin cout 3
-          let bias? := if withBias then some (mkM5aBias cout) else none
+          let wts := mkTestW1x1 cin cout 3
+          let bias? := if withBias then some (mkTestBias cout) else none
           let c ← compileLinear tgt w cin cout wts bias? h false act
           if c.slices.foldl (· + ·) 0 != cout then
             throw s!"{tgt.name} ({cin}->{cout}): slice sum != {cout}"
@@ -182,10 +182,10 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     defaultPlacement := .auto
     inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 32 } }]
     nodes := #[
-      { id := "enc", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .relu },
-      { id := "mid", inputs := #["enc"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 2) none .relu },
+      { id := "enc", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkTestW3x3 16 16 false) (some (mkTestBias 16)) .relu },
+      { id := "mid", inputs := #["enc"], op := .conv1x1 16 16 (mkTestW1x1 16 16 2) none .relu },
       { id := "cat", inputs := #["mid", "enc"], op := .concat 1 },
-      { id := "dec", inputs := #["cat"], op := .conv1x1 32 16 (mkM5aW1x1 32 16 9) (some (mkM5aBias 16)) .none }
+      { id := "dec", inputs := #["cat"], op := .conv1x1 32 16 (mkTestW1x1 32 16 9) (some (mkTestBias 16)) .none }
     ]
   } : Vane.Graph.GraphSpec)
 
@@ -210,14 +210,14 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
           { id := "ms_eps",  inputs := #["ms"], op := .pe1 (.scalarAdd (floatToF16 0.001)) },
           { id := "inv_rms", inputs := #["ms_eps"], op := .lut (.lut .rsqrt) },
           { id := "norm",    inputs := #["x", "inv_rms"], op := .pe2 .mul false },
-          { id := "up",      inputs := #["norm"], op := .linear 256 1024 (mkM5aW1x1 256 1024 1) (some (mkM5aBias 1024)) (.lut .gelu) },
-          { id := "down",    inputs := #["up"],   op := .linear 1024 256 (mkM5aW1x1 1024 256 2) (some (mkM5aBias 256)) .none },
+          { id := "up",      inputs := #["norm"], op := .linear 256 1024 (mkTestW1x1 256 1024 1) (some (mkTestBias 1024)) (.lut .gelu) },
+          { id := "down",    inputs := #["up"],   op := .linear 1024 256 (mkTestW1x1 1024 256 2) (some (mkTestBias 256)) .none },
           { id := "out",     inputs := #["down", "x"], op := .pe2 .add false }
         ]
       }
       if g.taskCount < 9 then
         throw s!"expected >= 9 tasks due to output-split linear(256->1024), got {g.taskCount}"
-      let s ← verifyM5aGraph g g.taskCount
+      let s ← verifyCompiledGraph g g.taskCount
       if s.neConv < 3 || s.neChannelReduce != 1 || s.neAct != 1 || s.peOp != 4 then
         throw s!"unexpected task mix: {repr s}"
       pure ()
@@ -233,7 +233,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
           { id := "tr", inputs := #["x"], op := .transpose #[0, 2, 1, 3] },
           { id := "sl", inputs := #["tr"], op := .slice #[0, 0, 0, 0] #[1, 8, 8, 32] #[1, 1, 1, 1] },
           { id := "rs", inputs := #["sl"], op := .reshape { c := 16, h := 4, w := 32 } },
-          { id := "c0", inputs := #["rs"], op := .conv1x1 16 8 (mkM5aW1x1 16 8 3) none .relu }
+          { id := "c0", inputs := #["rs"], op := .conv1x1 16 8 (mkTestW1x1 16 8 3) none .relu }
         ]
       }
       matrixVerify tgt g1.hwx g1.sections { total := 2, neConv := 1, neAct := 0, peOp := 0, neView := 1 }
@@ -246,7 +246,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
         ]
         nodes := #[
           { id := "cat", inputs := #["a", "b"], op := .concat 2 },
-          { id := "c0",  inputs := #["cat"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 4) none .none }
+          { id := "c0",  inputs := #["cat"], op := .conv1x1 8 8 (mkTestW1x1 8 8 4) none .none }
         ]
       }
       matrixVerify tgt gH.hwx gH.sections { total := 3, neConv := 1, neAct := 0, peOp := 0, neView := 2 }
@@ -259,7 +259,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
         ]
         nodes := #[
           { id := "cat", inputs := #["a", "b"], op := .concat 3 },
-          { id := "c0",  inputs := #["cat"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 5) none .none }
+          { id := "c0",  inputs := #["cat"], op := .conv1x1 8 8 (mkTestW1x1 8 8 5) none .none }
         ]
       }
       matrixVerify tgt gW.hwx gW.sections { total := 3, neConv := 1, neAct := 0, peOp := 0, neView := 2 }
@@ -338,46 +338,46 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     | .error e => throw (IO.userError s!"baseTModeView setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView out-of-bounds src1BaseLo (0x4d10) rejected by verifier" (do
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1BaseLo 0x1000
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1BaseLo 0x1000
   ) "ane_hx_dma_tile bound")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView out-of-bounds resBaseLo (0x5108) rejected by verifier" (do
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBaseLo 0x1000
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBaseLo 0x1000
   ) "ane_hx_dma_tile bound")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView wrong dwGroups/groupCode rejected by verifier" (do
     let badDw ← encodeWord dwGroupsLayout #[("perGroupIn", 1)]
-    tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regDwGroups badDw
+    tamperTaskReg baseTModeView.hwx baseTModeView.info 0 regDwGroups badDw
   ) "groupCode=1 != expected 2")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView missing transposeWideGroup bit 29 for C=24 rejected by verifier" (do
-    let fNc ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
+    let fNc ← findTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
     let orig ← readU32LE baseTModeView.hwx fNc
-    tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 29)))
+    tamperTaskReg baseTModeView.hwx baseTModeView.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 29)))
   ) "transposeWideGroup")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView wrong neTile.ocg for T-mode rejected by verifier" (do
-    let fNt ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeTile
+    let fNt ← findTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeTile
     let orig ← readU32LE baseTModeView.hwx fNt
     -- clear ocg bits [2:0] to 0 instead of 1
-    tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regNeTile (orig &&& (~~~(0x7 : UInt32)))
+    tamperTaskReg baseTModeView.hwx baseTModeView.info 0 regNeTile (orig &&& (~~~(0x7 : UInt32)))
   ) "neTile ocg")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: neView wrong neScale (!= 0x3c00) rejected by verifier" (do
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regNeScale 0x00004000
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regNeScale 0x00004000
   ) "neScale")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: T-mode neView inflated resDmaPlaneStride exceeding ane_hx_dma_tile rejected" (do
-    let fPs ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regResDmaPlaneStride
+    let fPs ← findTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regResDmaPlaneStride
     let orig ← readU32LE baseTModeView.hwx fPs
-    tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regResDmaPlaneStride (orig + 0x400)
+    tamperTaskReg baseTModeView.hwx baseTModeView.info 0 regResDmaPlaneStride (orig + 0x400)
   ) "ane_hx_dma_tile bound")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: T-mode neView F tampered down (C > 2^(F+ocg)) rejected by verifier" (do
     -- baseTModeView has C=24, W=32, ocg=1, F=4, logNE=4, fat=0, WU=0.
     -- Tamper F from 4 to 2 and WU from 0 to 2 (preserving WU+F+fat == logNE=4), so 2^(2+1)=8 < 24.
-    let fNc ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
-    let fNt ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeTile
+    let fNc ← findTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
+    let fNt ← findTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeTile
     let origNc ← readU32LE baseTModeView.hwx fNc
     let origNt ← readU32LE baseTModeView.hwx fNt
     let badNc := (origNc &&& (~~~((0x7 : UInt32) <<< 19))) ||| ((2 : UInt32) <<< 19)
@@ -392,21 +392,21 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: T-mode neView shMax tampered below coverMin rejected by verifier" (do
     -- baseTModeView has C=24, W=32, fat=0, shPref=0, shMin=0, shMax=1 (coverMin(32, 128, 0) = 1).
     -- Tamper shMax bits [18:16] from 1 down to 0.
-    let fNc ← findM5aTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
+    let fNc ← findTaskRegOffset baseTModeView.hwx baseTModeView.info 0 regNeCommon
     let origNc ← readU32LE baseTModeView.hwx fNc
     let badNc := origNc &&& (~~~((0x7 : UInt32) <<< 16))
-    tamperM5aTaskReg baseTModeView.hwx baseTModeView.info 0 regNeCommon badNc
+    tamperTaskReg baseTModeView.hwx baseTModeView.info 0 regNeCommon badNc
   ) "coverMin")
 
   -- 14. Negative verifier tamper: out-of-bounds resBaseLo on split conv1x1
-  let baseSplitConv ← match compileLinear .h16 16 256 512 (mkM5aW1x1 256 512 1) none 4 false .none with
+  let baseSplitConv ← match compileLinear .h16 16 256 512 (mkTestW1x1 256 512 1) none 4 false .none with
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseSplitConv setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: split conv1x1 out-of-bounds resBaseLo (0x5108) rejected by verifier" (do
-    let fRes ← findM5aTaskRegOffset baseSplitConv.hwx baseSplitConv.info 1 regResBaseLo
+    let fRes ← findTaskRegOffset baseSplitConv.hwx baseSplitConv.info 1 regResBaseLo
     let orig ← readU32LE baseSplitConv.hwx fRes
-    tamperM5aTaskReg baseSplitConv.hwx baseSplitConv.info 1 regResBaseLo (orig + 0x1000)
+    tamperTaskReg baseSplitConv.hwx baseSplitConv.info 1 regResBaseLo (orig + 0x1000)
   ) "exceeds")
 
   -- 15. Negative verifier tamper (S5 multi-writer): scratch read with gap between two writers rejected
@@ -417,12 +417,12 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: S5 multi-writer scratch read with gap between concat writers rejected" (do
     -- In mkUnetSkipGraph: task 2 writes concat slice 0 ([0, 16*512)), task 3 writes slice 1 ([16*512, 32*512)),
     -- task 4 (dec) reads [0, 32*512). Shrink task 2's Cin/Cout from 16 to 15 so [15*512, 16*512) is an unwritten gap!
-    let fCin ← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regCin
-    let fCout ← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regCout
-    let fRow ← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1RowStride
-    let fRowA ← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1RowBytesA
-    let fRowB ← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1RowBytesB
-    let chs := (← readU32LE baseUnetH17.hwx (← findM5aTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1ChanStride)).toNat
+    let fCin ← findTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regCin
+    let fCout ← findTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regCout
+    let fRow ← findTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1RowStride
+    let fRowA ← findTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1RowBytesA
+    let fRowB ← findTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1RowBytesB
+    let chs := (← readU32LE baseUnetH17.hwx (← findTaskRegOffset baseUnetH17.hwx baseUnetH17.info 2 regSrc1ChanStride)).toNat
     let newU := (15 * chs).toUInt32
     let h1 ← putU32LE baseUnetH17.hwx fCin 15
     let h2 ← putU32LE h1 fCout 15
@@ -442,9 +442,9 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     | .error e => throw (IO.userError s!"baseConcatH setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5c neg tamper: clearing waitNe5 on overlapping multi-writer H-concat rejected by S5" (do
-    let fCfg1 ← findM5aTaskRegOffset baseConcatH.hwx baseConcatH.info 1 regSrc1Cfg
+    let fCfg1 ← findTaskRegOffset baseConcatH.hwx baseConcatH.info 1 regSrc1Cfg
     let orig ← readU32LE baseConcatH.hwx fCfg1
-    tamperM5aTaskReg baseConcatH.hwx baseConcatH.info 1 regSrc1Cfg (orig &&& (~~~cfgBitWaitNe5))
+    tamperTaskReg baseConcatH.hwx baseConcatH.info 1 regSrc1Cfg (orig &&& (~~~cfgBitWaitNe5))
   ) "S5 ")
 
   -- 17. Positive multi-task graph with T-mode transpose (C<->W, perm #[0, 3, 2, 1]) on H16 & H17
@@ -456,9 +456,9 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
           defaultPlacement := pl
           inputs := #[{ name := "x", shape := { c := 16, h := 4, w := 32 } }]
           nodes := #[
-            { id := "c0", inputs := #["x"],  op := .conv1x1 16 32 (mkM5aW1x1 16 32 11) none .none },
+            { id := "c0", inputs := #["x"],  op := .conv1x1 16 32 (mkTestW1x1 16 32 11) none .none },
             { id := "tr", inputs := #["c0"], op := .transpose #[0, 3, 2, 1] },
-            { id := "c1", inputs := #["tr"], op := .conv1x1 32 16 (mkM5aW1x1 32 16 12) none .none }
+            { id := "c1", inputs := #["tr"], op := .conv1x1 32 16 (mkTestW1x1 32 16 12) none .none }
           ]
         }
         matrixVerify tgt g.hwx g.sections { total := 3, neConv := 2, neAct := 0, peOp := 0, neView := 1 }
@@ -488,7 +488,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
       inputs := #[{ name := "x", shape := { c := 4, h := 4, w := 32 } }]
       nodes := #[
         { id := "v0", inputs := #["x"],  op := .transpose #[0, 1, 2, 3] },
-        { id := "c0", inputs := #["v0"], op := .conv1x1 4 4 (mkM5aW1x1 4 4 13) none .none }
+        { id := "c0", inputs := #["v0"], op := .conv1x1 4 4 (mkTestW1x1 4 4 13) none .none }
       ]
     } with
     | .ok g => pure g
@@ -498,13 +498,13 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     -- Task 0 originally writes C=4, H=4, W=32, outRowSt=64, outPlaneSt=256 (dense [0, 1024)).
     -- Tamper to C=3, outPlaneSt=384: bounding box is still [0, 2*384+256) = [0, 1024),
     -- yet [256, 384) and [640, 768) are unwritten holes!
-    let fCin ← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regCin
-    let fCout ← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regCout
-    let fRow ← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1RowStride
-    let fRowA ← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1RowBytesA
-    let fRowB ← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1RowBytesB
-    let fPl ← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regResDmaPlaneStride
-    let chs := (← readU32LE baseSingleViewGraph.hwx (← findM5aTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1ChanStride)).toNat
+    let fCin ← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regCin
+    let fCout ← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regCout
+    let fRow ← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1RowStride
+    let fRowA ← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1RowBytesA
+    let fRowB ← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1RowBytesB
+    let fPl ← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regResDmaPlaneStride
+    let chs := (← readU32LE baseSingleViewGraph.hwx (← findTaskRegOffset baseSingleViewGraph.hwx baseSingleViewGraph.info 0 regSrc1ChanStride)).toNat
     let newU := (3 * chs).toUInt32
     let h1 ← putU32LE baseSingleViewGraph.hwx fCin 3
     let h2 ← putU32LE h1 fCout 3
@@ -527,7 +527,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
       ]
       nodes := #[
         { id := "cat", inputs := #["a", "b"], op := .concat 2 },
-        { id := "c0",  inputs := #["cat"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 14) none .none }
+        { id := "c0",  inputs := #["cat"], op := .conv1x1 8 8 (mkTestW1x1 8 8 14) none .none }
       ]
     } with
     | .ok g => pure g
@@ -536,9 +536,9 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
   tasks := tasks.push (fun () => checkErr "m5c [B1] neg tamper: partial H-concat with interior channel gaps (full bbox union) rejected" (do
     -- Shrink task 0 Hin/Hout/TH from 4 to 3: bounding boxes [0, 3776) U [256, 4096) == [0, 4096),
     -- yet row 3 ([192, 256)) of every channel is unwritten!
-    let fHin ← findM5aTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regHin
-    let fHout ← findM5aTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regHout
-    let fTh ← findM5aTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regTH
+    let fHin ← findTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regHin
+    let fHout ← findTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regHout
+    let fTh ← findTaskRegOffset baseConcatHGraph.hwx baseConcatHGraph.info 0 regTH
     let h1 ← putU32LE baseConcatHGraph.hwx fHin 3
     let h2 ← putU32LE h1 fHout 3
     let h3 ← putU32LE h2 fTh 3
@@ -568,11 +568,11 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     -- cpyMode = 0: full dense [0, 1024) (completely supersedes task 0 -> MUST PASS)
     -- cpyMode = 1: partial dense [0, 512) (Cin=Cout=2 -> MUST FAIL [multiBatchRaw])
     -- cpyMode = 2: strided holes C=3, outPlaneSt=384, bbox [0, 1024) -> MUST FAIL [multiBatchRaw]
-    let fCfg1 ← findM5aTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 1 regSrc1Cfg
+    let fCfg1 ← findTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 1 regSrc1Cfg
     let origCfg1 ← readU32LE baseMbSupersede.hwx fCfg1
-    let fRes1 ← findM5aTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 1 regResBaseLo
-    let fSrc12 ← findM5aTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 2 regSrc1BaseLo
-    let fDep22 ← findM5aTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 2 regSrc2Dep
+    let fRes1 ← findTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 1 regResBaseLo
+    let fSrc12 ← findTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 2 regSrc1BaseLo
+    let fDep22 ← findTaskRegOffset baseMbSupersede.hwx baseMbSupersede.info 2 regSrc2Dep
     let origDep22 ← readU32LE baseMbSupersede.hwx fDep22
     -- Task 1 now overwrites [0, 1024) at taskId=1, so task 2's src2Dep must also refresh depDist=0 (latest writer = task 1).
     let badDep22 := (origDep22 &&& (~~~(((0x3 : UInt32) <<< 28) ||| ((0xf : UInt32) <<< 24)))) ||| ((2 : UInt32) <<< 28)
@@ -582,12 +582,12 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     h ← putU32LE h fDep22 badDep22
     if cpyMode == 1 || cpyMode == 2 then
       let newC : Nat := if cpyMode == 1 then 2 else 3
-      let fCin ← findM5aTaskRegOffset h baseMbSupersede.info 1 regCin
-      let fCout ← findM5aTaskRegOffset h baseMbSupersede.info 1 regCout
-      let fRow ← findM5aTaskRegOffset h baseMbSupersede.info 1 regSrc1RowStride
-      let fRowA ← findM5aTaskRegOffset h baseMbSupersede.info 1 regSrc1RowBytesA
-      let fRowB ← findM5aTaskRegOffset h baseMbSupersede.info 1 regSrc1RowBytesB
-      let chs := (← readU32LE h (← findM5aTaskRegOffset h baseMbSupersede.info 1 regSrc1ChanStride)).toNat
+      let fCin ← findTaskRegOffset h baseMbSupersede.info 1 regCin
+      let fCout ← findTaskRegOffset h baseMbSupersede.info 1 regCout
+      let fRow ← findTaskRegOffset h baseMbSupersede.info 1 regSrc1RowStride
+      let fRowA ← findTaskRegOffset h baseMbSupersede.info 1 regSrc1RowBytesA
+      let fRowB ← findTaskRegOffset h baseMbSupersede.info 1 regSrc1RowBytesB
+      let chs := (← readU32LE h (← findTaskRegOffset h baseMbSupersede.info 1 regSrc1ChanStride)).toNat
       let newU := (newC * chs).toUInt32
       h ← putU32LE h fCin newC.toUInt32
       h ← putU32LE h fCout newC.toUInt32
@@ -595,7 +595,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
       h ← putU32LE h fRowA newU
       h ← putU32LE h fRowB newU
       if cpyMode == 2 then
-        let fPl ← findM5aTaskRegOffset h baseMbSupersede.info 1 regResDmaPlaneStride
+        let fPl ← findTaskRegOffset h baseMbSupersede.info 1 regResDmaPlaneStride
         h ← putU32LE h fPl 384
     let info ← validateHwx h
     let _ ← verifyHwxTasksSummary h info (requireKnownTask := true)
@@ -615,7 +615,7 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: T-mode actual output write range > cap while kernel ane_hx_dma_tile <= cap rejected" (do
     -- Output surface cap = 32*4*64 = 8192. Kernel bound = 64 + 2048 = 2112 <= 8192,
     -- actual hardware write bound = alignUp(64 + 8144, 64) = 8256 > 8192.
-    tamperM5aTaskReg baseTModeSmallC.hwx baseTModeSmallC.info 0 regResBaseLo 64
+    tamperTaskReg baseTModeSmallC.hwx baseTModeSmallC.info 0 regResBaseLo 64
   ) "output DMA write range")
 
   -- 23. [M3] Negative tamper: neView resCfg.direct mismatch (T-mode staged rule 9<=C<=16, shMin==0, W<32)
@@ -626,8 +626,8 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
     | .error e => throw (IO.userError s!"baseTModeStaged setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: T-mode staged neView resCfg/resDep direct=1 rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regResCfg
-    let fDep ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regResDep
+    let fCfg ← findTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regResCfg
+    let fDep ← findTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regResDep
     let origCfg ← readU32LE baseTModeStaged.hwx fCfg
     let origDep ← readU32LE baseTModeStaged.hwx fDep
     let h1 ← putU32LE baseTModeStaged.hwx fCfg (origCfg ||| ((1 : UInt32) <<< 3))
@@ -639,28 +639,28 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
 
   -- 24. [M3] Negative tamper: neView unaligned src1BaseLo/resBaseLo & unaligned DMA strides (% 64 != 0)
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned src1BaseLo (32 % 64 != 0) rejected" (do
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1BaseLo 32
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1BaseLo 32
   ) "not 64-byte aligned")
 
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned resBaseLo (32 % 64 != 0) rejected" (do
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBaseLo 32
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBaseLo 32
   ) "not 64-byte aligned")
 
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned src1DmaRowStride (% 64 != 0) rejected" (do
-    let fSt ← findM5aTaskRegOffset baseViewCopy.hwx baseViewCopy.info 0 regSrc1DmaRowStride
+    let fSt ← findTaskRegOffset baseViewCopy.hwx baseViewCopy.info 0 regSrc1DmaRowStride
     let orig ← readU32LE baseViewCopy.hwx fSt
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1DmaRowStride (orig + 32)
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regSrc1DmaRowStride (orig + 32)
   ) "not 64-byte aligned")
 
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView unaligned resDmaRowStride (% 64 != 0) rejected" (do
-    let fSt ← findM5aTaskRegOffset baseViewCopy.hwx baseViewCopy.info 0 regResDmaRowStride
+    let fSt ← findTaskRegOffset baseViewCopy.hwx baseViewCopy.info 0 regResDmaRowStride
     let orig ← readU32LE baseViewCopy.hwx fSt
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResDmaRowStride (orig + 32)
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResDmaRowStride (orig + 32)
   ) "not 64-byte aligned")
 
   -- 25. [M3] Negative tamper: neView L2 staging overflow (> 2 MiB)
   tasks := tasks.push (fun () => checkErr "m5c [M3] neg tamper: neView L2 resBase past 2 MiB rejected" (do
-    tamperM5aTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBase 0x001fffc0
+    tamperTaskReg baseViewCopy.hwx baseViewCopy.info 0 regResBase 0x001fffc0
   ) "exceeds 2 MiB")
 
   -- 26. [Q1] Staged neView with D > 1 rejected by both compiler (viewStageBasesForTh) and verifier
@@ -677,9 +677,9 @@ public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResu
   ))
 
   tasks := tasks.push (fun () => checkErr "m5c [Q1] neg tamper: staged neView with D=2 rejected by verifier" (do
-    let fRow ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowStride
-    let fRowB ← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowBytesB
-    let origRowA := (← readU32LE baseTModeStaged.hwx (← findM5aTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowBytesA)).toNat
+    let fRow ← findTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowStride
+    let fRowB ← findTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowBytesB
+    let origRowA := (← readU32LE baseTModeStaged.hwx (← findTaskRegOffset baseTModeStaged.hwx baseTModeStaged.info 0 regSrc1RowBytesA)).toNat
     let newDU := (2 * origRowA).toUInt32
     let h1 ← putU32LE baseTModeStaged.hwx fRow newDU
     let h2 ← putU32LE h1 fRowB newDU

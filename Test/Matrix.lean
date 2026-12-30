@@ -110,10 +110,10 @@ public def runTargetMatrixTests (parallel : Bool := true) : IO (Array TestResult
         defaultPlacement := .auto
         inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
         nodes := #[
-          { id := "c1", inputs := #["x"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 3) (some (mkM5aBias 16)) .relu },
+          { id := "c1", inputs := #["x"], op := .conv1x1 16 16 (mkTestW1x1 16 16 3) (some (mkTestBias 16)) .relu },
           { id := "p1", inputs := #["c1"], op := .pe1 .abs },
           { id := "l1", inputs := #["p1"], op := .lut (.lut .silu) },
-          { id := "c2", inputs := #["l1"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 4) none .none },
+          { id := "c2", inputs := #["l1"], op := .conv1x1 16 16 (mkTestW1x1 16 16 4) none .none },
           { id := "add", inputs := #["c2", "c1"], op := .pe2 .add false }
         ]
       }

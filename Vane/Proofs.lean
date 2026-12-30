@@ -97,6 +97,7 @@ public import Vane.Proofs.MachineFootprint.Concurrency
 public import Vane.Proofs.MachineFootprint.StepEquiv.Helpers
 public import Vane.Proofs.MachineFootprint.Refinement
 public import Vane.Proofs.DonatedConcurrent
+public import Vane.Proofs.BackendStripDag.Common
 public import Vane.Proofs.BackendWStripDag.Helpers
 public import Vane.Proofs.BackendWStripDag.NeNorm
 public import Vane.Proofs.BackendWStripDag.Strip
@@ -145,8 +146,8 @@ public import Vane.Proofs.E2E.SimExtendedBaseLiftConv
 public import Vane.Proofs.E2E.SimExtendedBaseLiftNorm
 public import Vane.Proofs.E2E.SimExtendedBaseLiftFinal
 public import Vane.Proofs.E2E.SimDenseConvT1DCanon
-public import Vane.Proofs.E2E.SimDenseConvT1DCanon4
-public import Vane.Proofs.E2E.SimDenseConvT1DB3
+public import Vane.Proofs.E2E.SimDenseConvT1DCanonAux
+public import Vane.Proofs.E2E.SimDenseConvT1DBase
 public import Vane.Proofs.E2E.SimDenseConvT1DSim
 public import Vane.Proofs.E2E.ValidateBridge.ShapePreservation
 public import Vane.Proofs.E2E.ValidateBridge.SameShapeEvalSteps
@@ -208,7 +209,7 @@ public import Vane.Proofs.E2E.SimExtendedOps.Int64
 public import Vane.Proofs.E2E.SimNormAct.Lut
 public import Vane.Proofs.E2E.SimNormAct.ReduceMean
 public import Vane.Proofs.E2E.SimNormAct.Norm
-public import Vane.Proofs.E2E.SimExtendedViews.Legacy
+public import Vane.Proofs.E2E.SimExtendedViews.BaseBridge
 public import Vane.Proofs.E2E.SimExtendedViews.Helpers
 public import Vane.Proofs.E2E.SimExtendedViews.ReshapeTranspose
 public import Vane.Proofs.E2E.SimExtendedViews.UnsqueezeSqueeze
