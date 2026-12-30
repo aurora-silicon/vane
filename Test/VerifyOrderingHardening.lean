@@ -239,12 +239,12 @@ private def checkNonAdjNePeNe (target : Target) (label : String)
     throw s!"{label} ({target.name}): expected intervening PE task 1 to chain src1WaitNe5"
   if fps[2]!.sync.src1DepKind != 1 || fps[2]!.sync.src1DepDist != 0 then
     throw s!"{label} ({target.name}): expected NE task 2 src1Dep=(1,0), got ({fps[2]!.sync.src1DepKind},{fps[2]!.sync.src1DepDist})"
-  let fP1Cfg ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
-  let fP1S1 ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Base
-  let fP1Res ← findM5aTaskRegOffset cm.hwx cm.info 1 regResBase
-  let fC2Cfg ← findM5aTaskRegOffset cm.hwx cm.info 2 regSrc1Cfg
-  let fC2S1 ← findM5aTaskRegOffset cm.hwx cm.info 2 regSrc1Base
-  let fC2Dep ← findM5aTaskRegOffset cm.hwx cm.info 2 regSrc1Dep
+  let fP1Cfg ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
+  let fP1S1 ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Base
+  let fP1Res ← findTaskRegOffset cm.hwx cm.info 1 regResBase
+  let fC2Cfg ← findTaskRegOffset cm.hwx cm.info 2 regSrc1Cfg
+  let fC2S1 ← findTaskRegOffset cm.hwx cm.info 2 regSrc1Base
+  let fC2Dep ← findTaskRegOffset cm.hwx cm.info 2 regSrc1Dep
   let wP1Cfg ← readU32LE cm.hwx fP1Cfg
   let wP1S1 ← readU32LE cm.hwx fP1S1
   let wP1Res ← readU32LE cm.hwx fP1Res
@@ -309,8 +309,8 @@ private def checkAdjNeSrc1Barrier (target : Target) (label : String) (prog : Ane
     throw s!"{label} ({target.name}): expected NE task 1 depKind=1, depDist=0, got ({fps[1]!.sync.src1DepKind},{fps[1]!.sync.src1DepDist})"
   if !fps[1]!.sync.src1WaitNe5 then
     throw s!"{label} ({target.name}): expected task 1 src1WaitNe5 = true"
-  let fC1S1 ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Base
-  let fC1Dep ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Dep
+  let fC1S1 ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Base
+  let fC1Dep ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Dep
   let wC1S1 ← readU32LE cm.hwx fC1S1
   let wC1Dep ← readU32LE cm.hwx fC1Dep
   let c1Code := wC1Dep &&& 0xff
@@ -355,7 +355,7 @@ private def checkNeNeL2Ordering (target : Target) (pairLabel : String) (op0 op1 
     throw s!"ne-ne L2 {pairLabel} ({target.name}): expected resL2 -> src1L2 handoff"
   if !fps[1]!.sync.src1WaitNe5 || fps[1]!.sync.src1HandoffNe then
     throw s!"ne-ne L2 {pairLabel} ({target.name}): expected src1WaitNe5=true, src1HandoffNe=false, got ({fps[1]!.sync.src1WaitNe5},{fps[1]!.sync.src1HandoffNe})"
-  let fCfg1 ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
+  let fCfg1 ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
   let wCfg1 ← readU32LE cm.hwx fCfg1
   if (wCfg1 &&& cfgBitWaitNe5) == 0 then
     throw s!"ne-ne L2 {pairLabel} ({target.name}): expected task 1 0x4104 bit 5 set, got {toHex wCfg1.toNat}"

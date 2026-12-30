@@ -89,7 +89,7 @@ theorem sp_startup_ok {target : TaskStream.Target} {chain vt buf srv}
     initVaneServerState_spatial_valid P hParse hVal hWt hShm hShmMatch
   refine ⟨s0, hInit, ?_⟩
   have hmem0 : SpatialMemOk P ctx s0.cpu.mem := hmem0Eq ▸ spatialMemOk_init ctx
-  refine sp_phase0_run hrun0 hpc0 hmem0 ?_
+  refine sp_startup_open_run hrun0 hpc0 hmem0 ?_
   intro s1 hrun1 hpc1 hmem1 hos1 hdev1 hx19 hx20 hx21 hx23 hx24 hx25 hx26 hx28
   have hPre0 : SpPreMmapInv P ctx s1 [] 0 shm := {
     running := hrun1, memOk := hmem1 ▸ hmem0
@@ -234,7 +234,7 @@ theorem sp_startup_fault {target : TaskStream.Target} {chain vt buf srv}
   refine ⟨s0, hInit, srv_processRunsTo_of_reaches ?_⟩
   have hmem0 : SpatialMemOk P ctx s0.cpu.mem := hmem0Eq ▸ spatialMemOk_init ctx
   have hSlotsPos := P.L.numSlots_pos; have hSlotsLe := P.L.numSlots_le; unfold SPATIAL_MAX_SERVER_SLOTS at hSlotsLe
-  refine sp_phase0_run hrun0 hpc0 hmem0 ?_
+  refine sp_startup_open_run hrun0 hpc0 hmem0 ?_
   intro s1 hrun1 hpc1 hmem1 hos1 hdev1 hx19 _ hx21 _ hx24 _ _ hx28
   have hmem1Ok : SpatialMemOk P ctx s1.cpu.mem := hmem1 ▸ hmem0
   refine sp_cmpReg 9 .x21 .x24 hrun1 hpc1 hmem1Ok.codeLoaded ?_

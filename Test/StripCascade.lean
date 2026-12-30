@@ -27,12 +27,12 @@ private def mkDenoiseGraphSpec (target : Target) (h w : Nat) (stripMode : Vane.G
   stripMode := stripMode
   inputs := #[{ name := "x", shape := { c := 3, h := h, w := w } }]
   nodes := #[
-    { id := "c0", inputs := #["x"],  op := .conv3x3 .dense 3 32 1 .same (mkM5aW3x3 3 32 false) (some (mkM5aBias 32)) .relu },
-    { id := "c1", inputs := #["c0"], op := .conv3x3 .dense 32 32 1 .same (mkM5aW3x3 32 32 false) (some (mkM5aBias 32)) .relu },
-    { id := "c2", inputs := #["c1"], op := .conv3x3 .dense 32 32 1 .same (mkM5aW3x3 32 32 false) (some (mkM5aBias 32)) .relu },
-    { id := "c3", inputs := #["c2"], op := .conv3x3 .dense 32 32 1 .same (mkM5aW3x3 32 32 false) (some (mkM5aBias 32)) .relu },
-    { id := "c4", inputs := #["c3"], op := .conv3x3 .dense 32 32 1 .same (mkM5aW3x3 32 32 false) (some (mkM5aBias 32)) .relu },
-    { id := "c5", inputs := #["c4"], op := .conv1x1 32 3 (mkM5aW1x1 32 3 7) (some (mkM5aBias 3)) .none }
+    { id := "c0", inputs := #["x"],  op := .conv3x3 .dense 3 32 1 .same (mkTestW3x3 3 32 false) (some (mkTestBias 32)) .relu },
+    { id := "c1", inputs := #["c0"], op := .conv3x3 .dense 32 32 1 .same (mkTestW3x3 32 32 false) (some (mkTestBias 32)) .relu },
+    { id := "c2", inputs := #["c1"], op := .conv3x3 .dense 32 32 1 .same (mkTestW3x3 32 32 false) (some (mkTestBias 32)) .relu },
+    { id := "c3", inputs := #["c2"], op := .conv3x3 .dense 32 32 1 .same (mkTestW3x3 32 32 false) (some (mkTestBias 32)) .relu },
+    { id := "c4", inputs := #["c3"], op := .conv3x3 .dense 32 32 1 .same (mkTestW3x3 32 32 false) (some (mkTestBias 32)) .relu },
+    { id := "c5", inputs := #["c4"], op := .conv1x1 32 3 (mkTestW1x1 32 3 7) (some (mkTestBias 3)) .none }
   ]
 }
 
@@ -58,7 +58,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
             }
             if sh.outH != expHo || sh.outW != 32 || sh.padTop != pt || sh.padLeft != 1 then
               throw s!"strip({pt},{pb}) geometry mismatch: out=({sh.outH}x{sh.outW}), pad=({sh.padTop},{sh.padLeft})"
-            let w := mkM5aW3x3 16 16 (mode == .depthwise)
+            let w := mkTestW3x3 16 16 (mode == .depthwise)
             let c ← compileConv tgt sh w none true
             let s ← verifyHwxTasksSummary c.hwx c.info (requireKnownTask := true)
             if s.neConv != 1 then
@@ -73,7 +73,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
         let f := fun () => Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 240 320 .off)
         if parallel then Task.spawn (prio := .default) f else Task.pure (f ())
       let stripped ← Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 240 320 .auto)
-      let _ ← verifyM5aGraph stripped stripped.taskCount
+      let _ ← verifyCompiledGraph stripped stripped.taskCount
       if stripped.stripCount <= 1 || stripped.stripHeight == 0 then
         throw s!"expected stripped VGA denoise CNN (stripCount={stripped.stripCount}, stripHeight={stripped.stripHeight})"
       if stripped.taskCount != stripped.stripCount * 6 then
@@ -95,7 +95,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
         let f := fun () => Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 16 960 .off)
         if parallel then Task.spawn (prio := .default) f else Task.pure (f ())
       let stripped ← Vane.Graph.compileGraph (mkDenoiseGraphSpec tgt 540 960 .auto)
-      let _ ← verifyM5aGraph stripped stripped.taskCount
+      let _ ← verifyCompiledGraph stripped stripped.taskCount
       if stripped.stripCount <= 1 || stripped.taskCount > 255 then
         throw s!"expected stripped 1080p with 2..255 tasks, got strips={stripped.stripCount}, tasks={stripped.taskCount}"
       if stripped.scratchBytes > 2 * 1024 * 1024 then
@@ -111,7 +111,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, defaultPlacement := .auto, stripMode := .fixed 8
       inputs := #[{ name := "x", shape := { c := 8, h := 25, w := 32 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkM5aW3x3 8 8 false) none .relu },
+        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkTestW3x3 8 8 false) none .relu },
         { id := "l0", inputs := #["c0"], op := .lut (.lut .silu) },
         { id := "p0", inputs := #["l0"], op := .pe1 (.chain (some 0x3800) none none) },
         { id := "res", inputs := #["p0", "x"], op := .pe2 .add false }
@@ -125,13 +125,13 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, defaultPlacement := .auto, stripMode := .fixed 25
       inputs := #[{ name := "x", shape := { c := 8, h := 25, w := 32 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkM5aW3x3 8 8 false) none .relu },
+        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkTestW3x3 8 8 false) none .relu },
         { id := "l0", inputs := #["c0"], op := .lut (.lut .silu) },
         { id := "p0", inputs := #["l0"], op := .pe1 (.chain (some 0x3800) none none) },
         { id := "res", inputs := #["p0", "x"], op := .pe2 .add false }
       ]
     }
-    let _ ← verifyM5aGraph single 4
+    let _ ← verifyCompiledGraph single 4
     if single.stripCount != 1 || single.stripHeight != 25 then
       throw s!"expected single-strip edge case stripCount=1 stripHeight=25, got count={single.stripCount} h={single.stripHeight}"
     -- [N1] Oversized fixed strip height (> H_full) clamps reported stripHeight to H_full
@@ -139,13 +139,13 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, defaultPlacement := .auto, stripMode := .fixed 100
       inputs := #[{ name := "x", shape := { c := 8, h := 25, w := 32 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkM5aW3x3 8 8 false) none .relu }
+        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkTestW3x3 8 8 false) none .relu }
       ]
     }
-    let _ ← verifyM5aGraph clamped 1
+    let _ ← verifyCompiledGraph clamped 1
     if clamped.stripCount != 1 || clamped.stripHeight != 25 then
       throw s!"expected clamped stripCount=1 stripHeight=25 for fixed 100 on H=25, got count={clamped.stripCount} h={clamped.stripHeight}"
-    let _ ← verifyM5aGraph unevenStripped 16
+    let _ ← verifyCompiledGraph unevenStripped 16
     if unevenStripped.stripCount != 4 || unevenStripped.stripHeight != 8 then
       throw s!"expected 4 strips of height 8, got strips={unevenStripped.stripCount}, h={unevenStripped.stripHeight}"
     if unevenStripped.kernelBytes != single.kernelBytes then
@@ -159,22 +159,22 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   -- 5. Negative tamper: illegal strip padding pb = 2 (Hin=5, pt=0, Hout=5) rejected by verifier
   let baseStripPadConv ← match compileConv .h17 {
       kernelSize := 3, mode := .dense, h := 5, w := 32, cin := 4, cout := 4, stride := 1, pad := .strip 1 1
-    } (mkM5aW3x3 4 4 false) none false with
+    } (mkTestW3x3 4 4 false) none false with
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseStripPadConv setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5a neg: illegal strip padding pt=3 >= kh=3 (Hin=5, pt=3, Hout=5) rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg
+    let fCfg ← findTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg
     let origCfg ← readU32LE baseStripPadConv.hwx fCfg
     -- Set pt bits [27:22] from 1 to 3 (>= kh=3) while keeping Hin=5, Hout=5
     let badCfg := (origCfg &&& (~~~((0x3f : UInt32) <<< 22))) ||| ((3 : UInt32) <<< 22)
-    tamperM5aTaskReg baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg badCfg
+    tamperTaskReg baseStripPadConv.hwx baseStripPadConv.info 0 regConvCfg badCfg
   ) "3x3 spatial geometry mismatch")
 
   -- 6. Negative tamper: illegal strip padding pb < 0 (Hin=5, pt=1, Hout=3) rejected by verifier
   tasks := tasks.push (fun () => checkErr "m5a neg: illegal strip padding pb<0 (Hin=5, pt=1, Hout=3) rejected by verifier" (do
-    let fHo ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regHout
-    let fTh ← findM5aTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regTH
+    let fHo ← findTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regHout
+    let fTh ← findTaskRegOffset baseStripPadConv.hwx baseStripPadConv.info 0 regTH
     let h1 ← putU32LE baseStripPadConv.hwx fHo 3
     let h2 ← putU32LE h1 fTh 3
     let badInfo ← validateHwx h2
@@ -187,7 +187,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, defaultPlacement := .auto, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 4, h := 16, w := 32 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv1x1 4 4 (mkM5aW1x1 4 4 1) none .none }
+        { id := "c0", inputs := #["x"], op := .conv1x1 4 4 (mkTestW1x1 4 4 1) none .none }
       ]
     } with
     | .ok g => pure g
@@ -198,8 +198,8 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
     -- Task 0 reads h=4 rows; shrink planeStride to 4*64=256 and set src1BaseLo=64:
     -- baseOff + extent = 64 + 3*256 + 256 = 1088 <= 4096 (fits in surface capacity),
     -- yet baseOff + h*rowStride = 64 + 256 = 320 > 256 = planeStride (inter-channel plane bleed!).
-    let fBase ← findM5aTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regSrc1BaseLo
-    let fPlane ← findM5aTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regSrc1DmaPlaneStride
+    let fBase ← findTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regSrc1BaseLo
+    let fPlane ← findTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regSrc1DmaPlaneStride
     let h1 ← putU32LE base2StripConv.hwx fPlane (4 * 64)
     let h2 ← putU32LE h1 fBase 64
     let badInfo ← validateHwx h2
@@ -209,9 +209,9 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
 
   -- 8. Negative tamper: non-last strip setting 0x5500 kernelStage isLast=1 rejected by verifier
   tasks := tasks.push (fun () => checkErr "m5a neg: non-last strip output-surface write setting 0x5500 isLast=1 rejected by verifier" (do
-    let fKs ← findM5aTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regKernelStage
+    let fKs ← findTaskRegOffset base2StripConv.hwx base2StripConv.info 0 regKernelStage
     let origKs ← readU32LE base2StripConv.hwx fKs
-    tamperM5aTaskReg base2StripConv.hwx base2StripConv.info 0 regKernelStage (origKs ||| ((1 : UInt32) <<< 7))
+    tamperTaskReg base2StripConv.hwx base2StripConv.info 0 regKernelStage (origKs ||| ((1 : UInt32) <<< 7))
   ) "kernelStage isLast=1 != expected 0")
 
   -- 9. Negative tamper: non-last strip emitting 0x5900 output stage on multi-strip output-surface write rejected
@@ -291,7 +291,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 2 .same (mkM5aW3x3 8 8 false) none .none }
+        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 2 .same (mkTestW3x3 8 8 false) none .none }
       ]
     }
     pure ()
@@ -302,8 +302,8 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkM5aW3x3 8 8 false) none .relu },
-        { id := "c1", inputs := #["c0"], op := .conv3x3 .dense 8 8 1 .same (mkM5aW3x3 8 8 false) none .relu },
+        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkTestW3x3 8 8 false) none .relu },
+        { id := "c1", inputs := #["c0"], op := .conv3x3 .dense 8 8 1 .same (mkTestW3x3 8 8 false) none .relu },
         { id := "add", inputs := #["c1", "c0"], op := .pe2 .add false }
       ]
     }
@@ -357,7 +357,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
       target := .h17, defaultPlacement := .auto, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 1, h := 16, w := 32 } }]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv1x1 1 1 (mkM5aW1x1 1 1 3) none .none }
+        { id := "c0", inputs := #["x"], op := .conv1x1 1 1 (mkTestW1x1 1 1 3) none .none }
       ]
     } with
     | .ok g => pure g
@@ -366,7 +366,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   tasks := tasks.push (fun () => checkErr "m5a [M2] neg: C=1 sub-height surface window baseOff pushed past remaining rows (baseOff+extent > cap) rejected" (do
     -- Surface is C=1, H_full=16, W=32 -> rowStride=64, span=cap=1024.
     -- Task 0 reads h=4 rows (extent=256); setting src1BaseLo = 13*64 = 832 gives 832 + 256 = 1088 > 1024.
-    tamperM5aTaskReg baseC1StripConv.hwx baseC1StripConv.info 0 regSrc1BaseLo (13 * 64)
+    tamperTaskReg baseC1StripConv.hwx baseC1StripConv.info 0 regSrc1BaseLo (13 * 64)
   ) "exceeds")
 
   runTasks parallel tasks

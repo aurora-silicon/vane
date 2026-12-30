@@ -19,10 +19,10 @@ open Vane.View
 open Vane.Matmul
 
 -- ===========================================================================
--- Audit PR 4b: S-08 Remaining Verify.lean vs Machine.lean Parity Hardening
+-- Verify.lean vs Machine.lean Parity Hardening
 -- ===========================================================================
 
-namespace VerifyS8ParityHardeningTests
+namespace VerifyParityHardeningTests
 
 /-- Reconstruct a `SurfaceSpec` from a validated HWX surface. -/
 private def surfaceSpecOf (s : ValidatedSurface) : SurfaceSpec := {
@@ -154,7 +154,7 @@ private def tamperMatmulF
           out := out.push w
       pure out)
 
-public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runVerifyParityHardeningTests (parallel : Bool := true) : IO (Array TestResult) := do
   -- Shared clean fixtures
   let fNePool7 ← spawnFixture parallel "s8 nePool 7x7" fun () =>
     compilePool { target := .h17, op := .max, dims := { c := 8, h := 16, w := 16 }, kh := 7, kw := 7, sh := 2, sw := 2, pad := .same, excludePad := false }
@@ -202,7 +202,7 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
     compileReduce { target := .h17, op := .sum, dims := { c := 8, h := 4, w := 16 }, axes := { reduceW := true } }
   let fConv ← spawnFixture parallel "s8 neConv" fun () =>
     let sh : Conv1x1Shape := { h := 4, w := 8, cin := 8, cout := 8 }
-    compileConv .h17 sh.toConvSpec (mkM5aW1x1 8 8 1) none false
+    compileConv .h17 sh.toConvSpec (mkTestW1x1 8 8 1) none false
   let fPe1 ← spawnFixture parallel "s8 peOp" fun () =>
     compilePe .h17 .abs { c := 8, h := 4, w := 16 }
   let fNeView ← spawnFixture parallel "s8 neView" fun () => do
@@ -264,10 +264,10 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
   -- =========================================================================
   for badKw in #[9, 15] do
     tasks := tasks.push (fun () => checkErr s!"s8-4b neg #1: nePool kw={badKw} (> 8) rejected by verifier" (do
-      let fCfg ← findM5aTaskRegOffset baseNePool7.hwx baseNePool7.info 0 regConvCfg
+      let fCfg ← findTaskRegOffset baseNePool7.hwx baseNePool7.info 0 regConvCfg
       let origCfg ← readU32LE baseNePool7.hwx fCfg
       let badCfg := (origCfg &&& (~~~(0x3f : UInt32))) ||| badKw.toUInt32
-      tamperM5aTaskReg baseNePool7.hwx baseNePool7.info 0 regConvCfg badCfg
+      tamperTaskReg baseNePool7.hwx baseNePool7.info 0 regConvCfg badCfg
     ) "1..15 x 1..8")
 
   -- =========================================================================
@@ -281,10 +281,10 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
   ]
   for (lbl, badBits) in badScales do
     tasks := tasks.push (fun () => checkErr s!"s8-4b neg #2a: neChannelReduce sum neScale={lbl} rejected" (do
-      tamperM5aTaskReg baseNeChanSum.hwx baseNeChanSum.info 0 regNeScale badBits
+      tamperTaskReg baseNeChanSum.hwx baseNeChanSum.info 0 regNeScale badBits
     ) "finite normalized fp16")
     tasks := tasks.push (fun () => checkErr s!"s8-4b neg #2b: neChannelReduce mean neScale={lbl} rejected" (do
-      tamperM5aTaskReg baseNeChanMean.hwx baseNeChanMean.info 0 regNeScale badBits
+      tamperTaskReg baseNeChanMean.hwx baseNeChanMean.info 0 regNeScale badBits
     ) "finite normalized fp16")
 
   -- =========================================================================
@@ -292,16 +292,16 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
   -- =========================================================================
   -- 3a: shMax > 1 rejected (shMax = 2 with shPref = 0 and shPref = 2)
   tasks := tasks.push (fun () => checkErr "s8-4b neg #3a-1: neMatmul shMax=2 (shPref=0) rejected" (do
-    let fNc ← findM5aTaskRegOffset baseMmM4.hwx baseMmM4.info 0 regNeCommon
+    let fNc ← findTaskRegOffset baseMmM4.hwx baseMmM4.info 0 regNeCommon
     let orig ← readU32LE baseMmM4.hwx fNc
     -- shMax is bits [18:16] in neMatmulCommonLayout
     let bad := (orig &&& (~~~((7 : UInt32) <<< 16))) ||| ((2 : UInt32) <<< 16)
-    tamperM5aTaskReg baseMmM4.hwx baseMmM4.info 0 regNeCommon bad
+    tamperTaskReg baseMmM4.hwx baseMmM4.info 0 regNeCommon bad
   ) "invalid shifts (shPref=0, shMin=0, shMax=2)")
 
   tasks := tasks.push (fun () => checkErr "s8-4b neg #3a-2: neMatmul shPref=shMin=shMax=2 rejected" (do
     let bad ← encodeMatmulCommonWord 32 2 2 2 true
-    tamperM5aTaskReg baseMmM4.hwx baseMmM4.info 0 regNeCommon bad
+    tamperTaskReg baseMmM4.hwx baseMmM4.info 0 regNeCommon bad
   ) "invalid shifts (shPref=2, shMin=2, shMax=2)")
 
   -- 3b: Non-minimal F rejected (M=4 with F=3, and M=1 with F=1)
@@ -317,11 +317,11 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
 
   -- 3c: Staged DMA neMatmul (direct = false) rejected
   tasks := tasks.push (fun () => checkErr "s8-4b neg #3c: staged neMatmul (resCfg direct=0) rejected" (do
-    let fRc ← findM5aTaskRegOffset baseMmM4.hwx baseMmM4.info 0 regResCfg
+    let fRc ← findTaskRegOffset baseMmM4.hwx baseMmM4.info 0 regResCfg
     let orig ← readU32LE baseMmM4.hwx fRc
     -- direct is bit 3 in resCfgMultiLayout
     let bad := orig &&& (~~~((1 : UInt32) <<< 3))
-    tamperM5aTaskReg baseMmM4.hwx baseMmM4.info 0 regResCfg bad
+    tamperTaskReg baseMmM4.hwx baseMmM4.info 0 regResCfg bad
   ) "staged neMatmul (direct=false) is not supported")
 
   -- 3d: L2-resident neMatmul with B > 1 rejected (src1IsL2 and resIsL2)
@@ -331,7 +331,7 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
       ("waitNe4", 0), ("waitNe5", 0), ("dmaFlag", 0), ("P", 1),
       ("waitPe20", 0), ("waitPe22", 1)
     ]
-    tamperM5aTaskReg baseMmB2Multi.hwx baseMmB2Multi.info 1 regSrc1Cfg wL2Src1
+    tamperTaskReg baseMmB2Multi.hwx baseMmB2Multi.info 1 regSrc1Cfg wL2Src1
   ) "L2-resident neMatmul requires B=1")
 
   tasks := tasks.push (fun () => checkErr "s8-4b neg #3d-2: L2-resident res neMatmul with B=2 rejected" (do
@@ -340,7 +340,7 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
       ("waitNe4", 0), ("waitNe5", 0), ("dmaFlag", 1), ("P", 1),
       ("waitPe20", 0), ("waitPe22", 0)
     ]
-    tamperM5aTaskReg baseMmB2Multi.hwx baseMmB2Multi.info 1 regResCfg wL2Res
+    tamperTaskReg baseMmB2Multi.hwx baseMmB2Multi.info 1 regResCfg wL2Res
   ) "L2-resident neMatmul requires B=1")
 
   -- =========================================================================
@@ -372,4 +372,4 @@ public def runVerifyS8ParityHardeningTests (parallel : Bool := true) : IO (Array
 
   runTasks parallel tasks
 
-end VerifyS8ParityHardeningTests
+end VerifyParityHardeningTests

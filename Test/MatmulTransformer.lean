@@ -112,9 +112,9 @@ private def mkTransformerBlockGraph (target : Target) : Vane.Graph.GraphSpec :=
       { id := "rms1",   inputs := #["ms1_e"], op := .lut (.lut (.rsqrt 0.0)) },
       { id := "norm1",  inputs := #["x", "rms1"], op := .pe2 .mul false },
       -- 2. Q, K, V linear projections: `[1, D, 1, L] -> [1, D, 1, L]`
-      { id := "q_proj", inputs := #["norm1"], op := .linear d d (mkM5aW1x1 d d 1) none .none },
-      { id := "k_proj", inputs := #["norm1"], op := .linear d d (mkM5aW1x1 d d 2) none .none },
-      { id := "v_proj", inputs := #["norm1"], op := .linear d d (mkM5aW1x1 d d 3) none .none },
+      { id := "q_proj", inputs := #["norm1"], op := .linear d d (mkTestW1x1 d d 1) none .none },
+      { id := "k_proj", inputs := #["norm1"], op := .linear d d (mkTestW1x1 d d 2) none .none },
+      { id := "v_proj", inputs := #["norm1"], op := .linear d d (mkTestW1x1 d d 3) none .none },
       -- 3. Reshape `[1, H*Dh, 1, L] -> [1, H, Dh, L]` then transpose `[0, 1, 3, 2]` -> `[1, H, L, Dh]` -> reshape `[1, H*L, 1, Dh]`
       --    (Here using 1-head or C<->W transpose directly: `[1, D=64, 1, L=32]` -> split per head `[1, 32, 1, 32]` -> T-mode transpose -> concat!)
       { id := "q_h0",   inputs := #["q_proj"], op := .slice #[0, 0, 0, 0] #[1, dh, 1, l] #[1, 1, 1, 1] },
@@ -153,7 +153,7 @@ private def mkTransformerBlockGraph (target : Target) : Vane.Graph.GraphSpec :=
       { id := "a_cat",  inputs := #["a_h0_t", "a_h1_t"], op := .concat 1 },
 
       -- 6. Output projection + residual
-      { id := "o_proj", inputs := #["a_cat"], op := .linear d d (mkM5aW1x1 d d 4) none .none },
+      { id := "o_proj", inputs := #["a_cat"], op := .linear d d (mkTestW1x1 d d 4) none .none },
       { id := "res1",   inputs := #["x", "o_proj"], op := .pe2 .add false },
 
       -- 7. Post-Attention RMSNorm + wide FFN (GELU) + residual
@@ -162,8 +162,8 @@ private def mkTransformerBlockGraph (target : Target) : Vane.Graph.GraphSpec :=
       { id := "ms2_e",  inputs := #["ms2"], op := .pe1 (.chain none (some (floatToF16CanonicalZero 1e-3)) none) },
       { id := "rms2",   inputs := #["ms2_e"], op := .lut (.lut (.rsqrt 0.0)) },
       { id := "norm2",  inputs := #["res1", "rms2"], op := .pe2 .mul false },
-      { id := "ffn1",   inputs := #["norm2"], op := .linear d ffn (mkM5aW1x1 d ffn 5) (some (mkM5aBias ffn)) (.lut .gelu) },
-      { id := "ffn2",   inputs := #["ffn1"], op := .linear ffn d (mkM5aW1x1 ffn d 6) (some (mkM5aBias d)) .none },
+      { id := "ffn1",   inputs := #["norm2"], op := .linear d ffn (mkTestW1x1 d ffn 5) (some (mkTestBias ffn)) (.lut .gelu) },
+      { id := "ffn2",   inputs := #["ffn1"], op := .linear ffn d (mkTestW1x1 ffn d 6) (some (mkTestBias d)) .none },
       { id := "out",    inputs := #["res1", "ffn2"], op := .pe2 .add false }
     ]
   }
@@ -267,7 +267,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
           { name := "b", shape := { c := 32, h := 1, w := 32 }, shortName := "b" }
         ]
         nodes := #[
-          { id := "lin", inputs := #["x"], op := .linear 32 512 (mkM5aW1x1 32 512 9) none .none },
+          { id := "lin", inputs := #["x"], op := .linear 32 512 (mkTestW1x1 32 512 9) none .none },
           { id := "mm",  inputs := #["lin", "b"], op := .matmul 1 false false f16PosOne }
         ]
       }
@@ -330,40 +330,40 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 1: Bad neCfg (H17 bit set on H16)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #1: H17 neCfg (0x10010082) on H16 rejected" (do
-    tamperM5aTaskReg baseExtH16.hwx baseExtH16.info 0 regNeCfg 0x10010082
+    tamperTaskReg baseExtH16.hwx baseExtH16.info 0 regNeCfg 0x10010082
   ) "neMatmulCfg")
 
   -- Tamper 2: Bad neCfg low bit (0x00010083)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #2: corrupted neCfg (0x00010083) rejected" (do
-    tamperM5aTaskReg baseExtH16.hwx baseExtH16.info 0 regNeCfg 0x00010083
+    tamperTaskReg baseExtH16.hwx baseExtH16.info 0 regNeCfg 0x00010083
   ) "neMatmulCfg")
 
   -- Tamper 3: Missing H17 0x400 (h17Dyn) bit in kernelStage when M*B > 1
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #3: missing H17 0x400 bit in kernelStage (0x5500) rejected" (do
-    let fKs ← findM5aTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regKernelStage
+    let fKs ← findTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regKernelStage
     let orig ← readU32LE baseExtH17.hwx fKs
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelStage (orig &&& (~~~kernelStageH17DynBit))
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelStage (orig &&& (~~~kernelStageH17DynBit))
   ) "h17Dyn")
 
   -- Tamper 4: Spurious H17 0x400 bit on H16 kernelStage
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #4: spurious H17 0x400 bit on H16 kernelStage rejected" (do
-    let fKs ← findM5aTaskRegOffset baseExtH16.hwx baseExtH16.info 0 regKernelStage
+    let fKs ← findTaskRegOffset baseExtH16.hwx baseExtH16.info 0 regKernelStage
     let orig ← readU32LE baseExtH16.hwx fKs
-    tamperM5aTaskReg baseExtH16.hwx baseExtH16.info 0 regKernelStage (orig ||| kernelStageH17DynBit)
+    tamperTaskReg baseExtH16.hwx baseExtH16.info 0 regKernelStage (orig ||| kernelStageH17DynBit)
   ) "h17Dyn")
 
   -- Tamper 5: Wrong common bit 29 (dynKern cleared when M*B > 1)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #5: clearing common bit 29 (dynKern) when M*B > 1 rejected" (do
-    let fNc ← findM5aTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regNeCommon
+    let fNc ← findTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regNeCommon
     let orig ← readU32LE baseExtH17.hwx fNc
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 29)))
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 29)))
   ) "dynKern")
 
   -- Tamper 6: Wrong common bit 2 (lo2 cleared when alignUp(N, 8) <= 64)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #6: wrong common lo2 bit rejected" (do
-    let fNc ← findM5aTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regNeCommon
+    let fNc ← findTaskRegOffset baseExtH17.hwx baseExtH17.info 0 regNeCommon
     let orig ← readU32LE baseExtH17.hwx fNc
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 2)))
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeCommon (orig &&& (~~~((1 : UInt32) <<< 2)))
   ) "lo2")
 
   -- Tamper 7: Missing BAR slot-4 relocation on external-input chunkSlot[0] (plain 0x21 instead of slot-4)
@@ -503,7 +503,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 14: Kernel DMA out-of-bounds (kernelBaseLo shifted past surface span)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #14: kernel DMA out-of-bounds (kernelBaseLo shifted) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBaseLo 64
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBaseLo 64
   ) "kernel DMA range")
 
   -- Tamper 15: Uninitialized BAR 3 scratch kernel read (kernelBaseLo pointed to unwritten scratch region)
@@ -552,25 +552,25 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 17: chunkSize > 65536 (64 KiB cap) rejected by verifier
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #17: chunkSize > 65536 (Cin=32769) rejected by verifier" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regCin 32769
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regCin 32769
   ) "exceeds hardware limit 65536B")
 
   -- Tamper 18: Non-finite neScale (+Inf and NaN) rejected by verifier
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #18a: non-finite neScale (+Inf 0x7c00) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeScale 0x7c00
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeScale 0x7c00
   ) "finite fp16")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #18b: non-finite neScale (NaN 0x7e00) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeScale 0x7e00
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeScale 0x7e00
   ) "finite fp16")
 
   -- Tamper 19: Wrong kernelBatchStride (0x5518) and kernelRoundStride (0x551c)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #19a: wrong kernelBatchStride (0x5518) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBatchStride 64
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBatchStride 64
   ) "kernelBatchStride")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #19b: wrong kernelRoundStride (0x551c) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelRoundStride 64
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelRoundStride 64
   ) "kernelRoundStride")
 
   -- Tamper 20: Missing disabled chunkSlot[15] (0x20) on taskId > 0 (carry-over check)
@@ -612,37 +612,37 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 22: Wrong chunkSlot encoding (0x41 on external input)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #22: chunkSlot 0x41 on external-input kernel rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkSlot 0) 0x0041
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkSlot 0) 0x0041
   ) "must encode 0x21")
 
   -- Tamper 23: Cout > 16 on ocg = 0 neMatmul rejected (silicon 16-slot limit)
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #23a: ocg=0 neMatmul Cout=17 (> 16) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regCout 17
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regCout 17
   ) "exceeds 16 chunk slots")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #23b: ocg=0 neMatmul Cout=32 (> 16) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regCout 32
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regCout 32
   ) "exceeds 16 chunk slots")
 
   -- Tamper 24: Bad neOp rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #24: bad neOp (0x00103c01) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeOp 0x00103c01
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeOp 0x00103c01
   ) "neOp")
 
   -- Tamper 25: Invalid neTile (ocg != 0, fat != 0, WU != 0) rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #25a: neTile ocg=1 rejected" (do
     let w ← encodeWord neTileLayout #[("ocg", 1), ("fat", 0), ("WU", 0)]
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
   ) "ocg=0, fat=0, WU=0")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #25b: neTile fat=1 rejected" (do
     let w ← encodeWord neTileLayout #[("ocg", 0), ("fat", 1), ("WU", 0)]
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
   ) "ocg=0, fat=0, WU=0")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #25c: neTile WU=1 rejected" (do
     let w ← encodeWord neTileLayout #[("ocg", 0), ("fat", 0), ("WU", 1)]
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regNeTile w
   ) "ocg=0, fat=0, WU=0")
 
   -- Tamper 26: Under-provisioned 2^F < Mi rejected (M=16 with F=3, logNE=3 => 2^3=8 < 16)
@@ -695,7 +695,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
         { name := "b", shape := { c := 32, h := 1, w := 32 }, shortName := "b" }
       ]
       nodes := #[
-        { id := "c0", inputs := #["x"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 1) none .none },
+        { id := "c0", inputs := #["x"], op := .conv1x1 8 8 (mkTestW1x1 8 8 1) none .none },
         { id := "mm", inputs := #["c0", "b"], op := .matmul 1 false false f16PosOne }
       ]
     } with
@@ -737,7 +737,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 29: Misaligned kernelBaseLo % 64 != 0 rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #29: misaligned kernelBaseLo (32 % 64 != 0) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBaseLo 32
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regKernelBaseLo 32
   ) "not 64-byte aligned")
 
   -- Tamper 30: Spurious barSlot on non-BAR register rejected
@@ -756,18 +756,18 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 31: keepLive=1 (0xc1) on final task rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #31: keepLive=1 (0xc1) on final scratch-produced task rejected" (do
-    let fSlot ← findM5aTaskRegOffset baseProdH17.hwx baseProdH17.info 1 (regChunkSlot 0)
+    let fSlot ← findTaskRegOffset baseProdH17.hwx baseProdH17.info 1 (regChunkSlot 0)
     let orig ← readU32LE baseProdH17.hwx fSlot
-    tamperM5aTaskReg baseProdH17.hwx baseProdH17.info 1 (regChunkSlot 0) (orig ||| ((1 : UInt32) <<< 7))
+    tamperTaskReg baseProdH17.hwx baseProdH17.info 1 (regChunkSlot 0) (orig ||| ((1 : UInt32) <<< 7))
   ) "cannot set keepLive")
 
   -- Tamper 32a & 32b: Wrong chunkOffset[s] and wrong chunkSize[s]
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #32a: wrong chunkOffset[1] rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkOffset 1) 128
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkOffset 1) 128
   ) "chunkOffset[1]")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #32b: wrong chunkSize[0] rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkSize 0) 128
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 (regChunkSize 0) 128
   ) "chunkSize[0]")
 
   -- Tamper 33: Offset/size written on inactive chunk slot (slot 8 when M=8) rejected
@@ -791,16 +791,16 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 34: neMatmul L2 overflow (> 2 MiB) rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #34: neMatmul L2 resBase past 2 MiB rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regResBase 0x001fffc0
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regResBase 0x001fffc0
   ) "exceeds 2 MiB")
 
   -- Tamper 35a & 35b: src1 DMA OOB and res DMA OOB rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #35a: neMatmul src1 DMA out-of-bounds rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regSrc1BaseLo 64
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regSrc1BaseLo 64
   ) "input DMA range")
 
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #35b: neMatmul res DMA out-of-bounds rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regResBaseLo 64
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regResBaseLo 64
   ) "output DMA range")
 
   -- Tamper 36: Intra-task BAR 3 scratch read/write overlap rejected
@@ -817,9 +817,9 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
         { id := "out", inputs := #["mm"], op := .pe1 .abs }
       ]
     }
-    let fKern ← findM5aTaskRegOffset gIntra.hwx gIntra.info 1 regKernelBaseLo
+    let fKern ← findTaskRegOffset gIntra.hwx gIntra.info 1 regKernelBaseLo
     let kernOff ← readU32LE gIntra.hwx fKern
-    tamperM5aTaskReg gIntra.hwx gIntra.info 1 regResBaseLo kernOff
+    tamperTaskReg gIntra.hwx gIntra.info 1 regResBaseLo kernOff
   ) "intra-task BAR 3 scratch overlap")
 
   -- Tamper 37: Multi-batch matmul consumer reading single-batch scratch producer with depKind=2 rejected
@@ -846,7 +846,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
     let wBadDep ← encodeWord (srcDepMultiLayout "src1Dep") #[
       ("code", srcDepCodeDma), ("task", 1), ("depDist", 0), ("depKind", 2)
     ]
-    tamperM5aTaskReg gMbCons.hwx gMbCons.info 1 regSrc1Dep wBadDep
+    tamperTaskReg gMbCons.hwx gMbCons.info 1 regSrc1Dep wBadDep
   ) "S5")
 
   -- Tamper 38: Coalesced 2-word BAR-4 record for chunkSlot[0..1] rejected (single-word granularity)
@@ -876,7 +876,7 @@ public def runMatmulTransformerTests (parallel : Bool := true) : IO (Array TestR
 
   -- Tamper 39: Invalid resDmaNStride (< M * rowBN) rejected
   tasks := tasks.push (fun () => checkErr "m5d neg tamper #39: invalid resDmaNStride (< M * rowBN) rejected" (do
-    tamperM5aTaskReg baseExtH17.hwx baseExtH17.info 0 regResDmaNStride 64
+    tamperTaskReg baseExtH17.hwx baseExtH17.info 0 regResDmaNStride 64
   ) "resDmaNStride")
 
   runTasks parallel tasks

@@ -15,7 +15,7 @@ open Vane.Backend.LayoutSelect
 open Vane.Backend.SyncAndEmit
 
 /-!
-# Audit PR 2 (S-03): Standalone TCB Verifier (`Vane.Verify`) S5 Hardening Tests
+# Standalone TCB Verifier (`Vane.Verify`) Boundary Hardening Tests
 
 Directly exercises `Vane.Verify.verifyHwxTasksWithFootprints` (without `Vane.Backend.ValidateDag`)
 to confirm the 5-module TCB verifier enforces:
@@ -32,7 +32,7 @@ to confirm the 5-module TCB verifier enforces:
 11. Periodic `WriteCoverage` precision in Phase 5 (`writeSuppliesLiveBytes`): hole counterexample, symmetric hole, shared live stripes rejection, and overwritten periodic stripe acceptance.
 -/
 
-namespace VerifyS5HardeningTests
+namespace VerifyBoundaryHardeningTests
 
 private def mkTy (c h w : Nat) : TensorType :=
   { shape := #[1, c, h, w], dtype := .fp16 }
@@ -901,7 +901,7 @@ private def testPeriodicKeepLiveOverwrittenStripeAccepted : Except String Unit :
   ]
   verifyProgramHazards fps
 
-public def runVerifyS5HardeningTests (parallel : Bool := true) : IO (Array TestResult) := do
+public def runVerifyBoundaryHardeningTests (parallel : Bool := true) : IO (Array TestResult) := do
   let tasks : Array (Unit → TestResult) := #[
     fun () => checkOk "s5-tcb-verify: stale src1DepDist (p > i-1-d and d >= i) rejected directly by verifyHwxTasksWithFootprints"
       testStaleSrc1DepDist,
@@ -934,4 +934,4 @@ public def runVerifyS5HardeningTests (parallel : Bool := true) : IO (Array TestR
   ]
   runTasks parallel tasks
 
-end VerifyS5HardeningTests
+end VerifyBoundaryHardeningTests

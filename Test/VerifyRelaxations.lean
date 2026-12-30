@@ -162,11 +162,11 @@ public def runVerifyRelaxationsTests (parallel : Bool := true) : IO (Array TestR
   -- Shared clean fixtures
   let fConvDirect ← spawnFixture parallel "relax conv direct" fun () =>
     let sh : Conv1x1Shape := { h := 4, w := 16, cin := 8, cout := 8 }
-    compileConv .h17 sh.toConvSpec (mkM5aW1x1 8 8 1) none false
+    compileConv .h17 sh.toConvSpec (mkTestW1x1 8 8 1) none false
   let fConvStaged ← spawnFixture parallel "relax conv staged" fun () =>
     let sh : ConvSpec := { kernelSize := 1, h := 2, w := 64, cin := 8, cout := 8 }
     let t : Tiling := { logNE := 3, f := 3, fat := 0, ocg := 0, shPref := 3, shMax := 3, tileHeight := 1 }
-    compileConvSingleWithTiling .h17 sh (mkM5aW1x1 8 8 1) none .none t
+    compileConvSingleWithTiling .h17 sh (mkTestW1x1 8 8 1) none .none t
   let fNeActDirect ← spawnFixture parallel "relax neAct direct" fun () =>
     compileNeAct .h17 .relu 8 4 16
   let fNeActStaged ← spawnFixture parallel "relax neAct staged" fun () =>

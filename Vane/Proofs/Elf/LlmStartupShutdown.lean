@@ -255,7 +255,7 @@ theorem llm_startup_ok {spec buf srv} (P : CompiledLlmPlan spec buf srv)
     hfd0, hfd1, hfd3, hfd4, hfree0, hslots0, hdm0, hfn0, hshm0, hwt0, hflt0, hld0, _⟩ :=
     initVaneServerState_llm_valid P.L hParse hVal hShm hShmMatch hWt hWtFd
   refine ⟨s0, hInit, ?_⟩
-  refine llm_phase0_run (P := P) (ctx := ctx) hrun0 hpc0 hmem0Eq
+  refine llm_startup_open_run (P := P) (ctx := ctx) hrun0 hpc0 hmem0Eq
     (by rcases hfd4 with ⟨d4, h1, h2, _⟩; exact ⟨d4, h1, h2⟩)
     hwt0 hWtFd hWtSz hWtBytes hWtUnmapped ?_
   intro s1 wBase hrun1 hpc1 hmem1 hwt1 hperm1 hbss1 hos1 hdev1 hx19 hx20 hx21 hx22 hx23 hx24 hx25 hx28
@@ -317,7 +317,7 @@ theorem llm_startup_fault {spec buf srv} (P : CompiledLlmPlan spec buf srv)
   have hProgsPos : 0 < P.L.bundle.numProgs := P.L.numProgs_eq ▸ P.L.numProgs_pos
   have hProgsLe : P.L.bundle.numProgs ≤ LLM_MAX_PROGRAM_SLOTS := P.L.numProgs_eq ▸ P.L.numProgs_le
   have hMaxSlotsV : LLM_MAX_PROGRAM_SLOTS = 1019 := rfl
-  refine llm_phase0_run (P := P) (ctx := ctx) hrun0 hpc0 hmem0Eq
+  refine llm_startup_open_run (P := P) (ctx := ctx) hrun0 hpc0 hmem0Eq
     (by rcases hfd4 with ⟨d4, h1, h2, _⟩; exact ⟨d4, h1, h2⟩)
     hwt0 hWtFd hWtSz hWtBytes hWtUnmapped ?_
   intro s1 wBase hrun1 hpc1 hmem1 _ _ _ hos1 hdev1 hx19 _ hx21 _ _ hx24 _ hx28

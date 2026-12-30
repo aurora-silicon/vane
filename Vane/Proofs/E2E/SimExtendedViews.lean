@@ -1,6 +1,6 @@
 module
 
-public import Vane.Proofs.E2E.SimExtendedViews.Legacy
+public import Vane.Proofs.E2E.SimExtendedViews.BaseBridge
 public import Vane.Proofs.E2E.SimExtendedViews.Helpers
 public import Vane.Proofs.E2E.SimExtendedViews.ReshapeTranspose
 public import Vane.Proofs.E2E.SimExtendedViews.UnsqueezeSqueeze
@@ -15,7 +15,7 @@ public section
 /-!
 # Extended ONNX View Ops & Legacy Bridge Simulation (`Vane.Proofs.E2E.SimExtendedViews`)
 
-Proves 0-ULP simulation against `evalOnnxNodeExtended` for the extended view ops. `Split` and `Slice` are kept here; the legacy bridge, shared helpers, `Reshape`/`Transpose`, and `Unsqueeze`/`Squeeze` live in the `SimExtendedViews.Legacy`, `SimExtendedViews.Helpers`, `SimExtendedViews.ReshapeTranspose`, and `SimExtendedViews.UnsqueezeSqueeze` submodules, publicly re-exported above.
+Proves 0-ULP simulation against `evalOnnxNodeExtended` for the extended view ops. `Split` and `Slice` are kept here; the base bridge, shared helpers, `Reshape`/`Transpose`, and `Unsqueeze`/`Squeeze` live in the `SimExtendedViews.BaseBridge`, `SimExtendedViews.Helpers`, `SimExtendedViews.ReshapeTranspose`, and `SimExtendedViews.UnsqueezeSqueeze` submodules, publicly re-exported above.
 -/
 
 namespace Vane.Proofs.E2E
@@ -232,7 +232,7 @@ theorem lowerSplitExtended_sim
         unfold lowerOnnxNode
         simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte,
           hDisjI, hDisjQ, hDisjD, hOp, hSp]
-      exact liftLegacyStep_sim hRel hFresh (fun _ _ hm => by cases hm) hLegStep (fun hEvSub => by
+      exact liftBaseStep_sim hRel hFresh (fun _ _ hm => by cases hm) hLegStep (fun hEvSub => by
         have hExt : OnnxNodeEnvExtends [] evalSt.fp16Inits (restrictOnnxValEnv st.mp evalSt.env) evalSt.env nd.outputs.toList := by
           unfold OnnxNodeEnvExtends
           exact ⟨(fun _ _ h => by cases h),
@@ -524,7 +524,7 @@ theorem lowerSliceExtended_sim
         simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte,
           hDisjI, hDisjQ, hDisjD, hOp]
         rw [hSl]; rfl
-      exact liftLegacyStep_sim hRel hFresh (fun _ _ hm => by cases hm) hLegStep (fun hEvSub => by
+      exact liftBaseStep_sim hRel hFresh (fun _ _ hm => by cases hm) hLegStep (fun hEvSub => by
         have hExt : OnnxNodeEnvExtends [] evalSt.fp16Inits (restrictOnnxValEnv st.mp evalSt.env) evalSt.env nd.outputs.toList := by
           unfold OnnxNodeEnvExtends
           exact ⟨(fun _ _ h => by cases h),

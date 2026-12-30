@@ -1,11 +1,11 @@
 module
 
 public import Vane.Backend.Validate2DStripDag
+public import Vane.Proofs.BackendStripDag.Common
 import Vane.Proofs.Backend2DStripDag.Strip2DConv
 import Vane.Proofs.BackendDag.Conv
 import Vane.Proofs.BackendDag.Shared
 import Vane.Proofs.BackendDag.SingleOp
-public import Vane.Proofs.BackendDag.Core.MemPort
 import Vane.Proofs.BackendDag.Core
 
 public section
@@ -27,14 +27,6 @@ open Vane.Spec Vane.Spec.Machine Vane.Proofs
 -- 3. Single-Tile Invariant & Step Soundness
 -- ============================================================================
 
-/-- Graph inputs in `inMap` hold full-frame `surfaceOf` tensors matching `vEnv`. -/
-@[expose] def Strip2DInputMatch (hFull wFull : Nat) (vEnv : DagEnv) (inMap : Strip2DInputMap)
-    (st : ProgState) : Prop :=
-  ∀ v surf fullD, (v, surf, fullD) ∈ inMap →
-    0 < fullD.c ∧ fullD.h = hFull ∧ fullD.w = wFull ∧
-    ∃ t : Tensor UInt16 fullD, lookupDagVal vEnv v = some ⟨fullD, t⟩ ∧
-      st.readBuf (.inputSurf surf.sect.addr surf.span.toNat) = .ok (surfaceOf fullD t)
-
 /-- Output surface 0 already matches `tOut` on all previously completed columns `col < x0`
     AND on all previously completed rows `r < rowBound` inside the current column `[x0, x1)`. -/
 @[expose] def Output2DMatch (out0 : ValidatedSurface) (outDims : TensorDims)
@@ -49,7 +41,7 @@ open Vane.Spec Vane.Spec.Machine Vane.Proofs
     (vEnv : DagEnv) (inMap : Strip2DInputMap) (loc : Strip2DLiveLocMap)
     (st : ProgState) : Prop :=
   (∃ y, st.outputs = #[(out0, y)]) ∧
-  Strip2DInputMatch hFull wFull vEnv inMap st ∧
+  StripInputMatch hFull wFull vEnv inMap st ∧
   ∀ v reg d rLo rHi cLo cHi, (v, reg, d, rLo, rHi, cLo, cHi) ∈ loc →
     ∃ (_hRLt : rLo < rHi) (hRHiLe : rHi ≤ hFull)
       (_hCLoGe : inX0 ≤ cLo) (_hCLoHi : cLo < cHi) (_hCHiLe : cHi ≤ inX1)
@@ -126,7 +118,7 @@ private theorem resolve2DStripInput_sound
     cases isCroppedOut with
     | true =>
       dsimp only [baseX, tileW] at hRes ⊢; simp only [↓reduceIte] at hRes ⊢
-      apply strip2d_ebind_g hRes; clear hRes; intro hDEq hPure; cases hPure
+      apply strip_ebind_guard hRes; clear hRes; intro hDEq hPure; cases hPure
       have hD : surfD = fullD := by
         have hEq := of_decide_eq_true hDEq
         cases surfD; cases fullD; simp only [TensorDims.mk.injEq] at hEq hSH hSW hInH hInW ⊢
@@ -138,7 +130,7 @@ private theorem resolve2DStripInput_sound
         fun ch oy ox _ _ => rfl⟩
     | false =>
       dsimp only [baseX, tileW] at hRes ⊢; simp only [Bool.false_eq_true, ↓reduceIte] at hRes ⊢
-      apply strip2d_ebind_g hRes; clear hRes; intro hDEq hPure; cases hPure
+      apply strip_ebind_guard hRes; clear hRes; intro hDEq hPure; cases hPure
       have hD : surfD = fullD := by
         have hEq := of_decide_eq_true hDEq
         cases surfD; cases fullD; simp only [TensorDims.mk.injEq] at hEq hSH hSW hInH hInW ⊢
@@ -150,13 +142,13 @@ private theorem resolve2DStripInput_sound
         fun ch oy ox _ _ => rfl⟩
   | none =>
     rw [hIn] at hRes
-    apply strip2d_ebind_some hRes; clear hRes; rintro ⟨reg, d, vLo, vHi, cLo', cHi'⟩ hLoc hRes
+    apply strip_ebind_some hRes; clear hRes; rintro ⟨reg, d, vLo, vHi, cLo', cHi'⟩ hLoc hRes
     rcases hInv.2.2 v reg d vLo vHi cLo' cHi' (strip2d_lookup2DStripLoc_mem hLoc) with
       ⟨hVLoHi, hVHiLe, hCLoGe, hCLoHi, hCHiLe, _, fullD', t, localT, baseX', hFH', hFW', hDC', hDH', _, hBaseCase, htLookup, hRegM, hLocalEq⟩
     cases isCroppedOut with
     | true =>
       dsimp only [baseX, tileW] at hRes ⊢; simp only [↓reduceIte] at hRes ⊢
-      apply strip2d_ebind_g2 hRes; clear hRes; intro hMeta hCols hPure; cases hPure
+      apply strip_ebind_guard2 hRes; clear hRes; intro hMeta hCols hPure; cases hPure
       simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hMeta hCols
       rcases hMeta with ⟨⟨⟨⟨⟨hVLoEq, hVHiEq⟩, hDC⟩, hDH⟩, hDW⟩, _⟩
       subst vLo; subst vHi
@@ -188,7 +180,7 @@ private theorem resolve2DStripInput_sound
       exact congrArg (t ch _) (Fin.ext (by dsimp only; omega))
     | false =>
       dsimp only [baseX, tileW] at hRes ⊢; simp only [Bool.false_eq_true, ↓reduceIte] at hRes ⊢
-      apply strip2d_ebind_g hRes; clear hRes; intro hMeta hPure; cases hPure
+      apply strip_ebind_guard hRes; clear hRes; intro hMeta hPure; cases hPure
       simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hMeta
       rcases hMeta with ⟨⟨hVLoEq, hVHiEq⟩, hDEq⟩
       subst vLo; subst vHi; subst d
@@ -301,13 +293,13 @@ private theorem validate2DStripNodeTask_sound
   cases nd with
   | unary inId outId dims op =>
     dsimp only [validate2DStripNodeTask] at hBody
-    rcases strip2d_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
+    rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨⟨⟨hDimH, hDimW⟩, hInLoEq⟩, hInHiEq⟩; subst inLo; subst inHi
     rcases hNdV with ⟨hc0, _, _, _, _, hOpV⟩
-    apply strip2d_ebind hBody; clear hBody; rintro ⟨srcReg, cLo', cHi'⟩ hResIn hOpBody
-    apply strip2d_ebind hOpBody; clear hOpBody; rintro ⟨dst', stages'⟩ hOpOk hPure
+    apply strip_ebind hBody; clear hBody; rintro ⟨srcReg, cLo', cHi'⟩ hResIn hOpBody
+    apply strip_ebind hOpBody; clear hOpBody; rintro ⟨dst', stages'⟩ hOpOk hPure
     have hP := (Except.ok.inj hPure).symm
     rcases Prod.mk.inj hP with ⟨rfl, hP2⟩
     rcases Prod.mk.inj hP2 with ⟨rfl, hP3⟩
@@ -347,13 +339,13 @@ private theorem validate2DStripNodeTask_sound
       fun ch oy ox h1 h2 => congrArg (evalDagUnaryOp op) (hLocalSrcEq ch oy ox h1 h2), hOutPres, hFrame⟩
   | binary xId zId outId xDims zDims outDims binOp rev =>
     dsimp only [validate2DStripNodeTask] at hBody
-    rcases strip2d_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
+    rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨⟨⟨⟨⟨⟨⟨hxH, hxW⟩, hzH⟩, hzW⟩, hoH⟩, hoW⟩, hInLoEq⟩, hInHiEq⟩; subst inLo; subst inHi
     rcases hNdV with ⟨hc0, _, _, _, _, _, houtEq, hbx, hbz⟩
-    apply strip2d_ebind2 hBody; clear hBody; rintro ⟨xReg, cLo1, cHi1⟩ ⟨zReg, cLo2, cHi2⟩ hResX hResZ hBody
-    apply strip2d_ebind_g hBody; clear hBody; intro hColOk hBody
+    apply strip_ebind2 hBody; clear hBody; rintro ⟨xReg, cLo1, cHi1⟩ ⟨zReg, cLo2, cHi2⟩ hResX hResZ hBody
+    apply strip_ebind_guard hBody; clear hBody; intro hColOk hBody
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hColOk
     have hBinBody : (do
         guardOk (classifyTask task == TaskKind.peOp) ""
@@ -365,11 +357,11 @@ private theorem validate2DStripNodeTask_sound
           { zDims with h := outHi - outLo, w := tileW }
           { outDims with h := outHi - outLo, w := tileW } xReg zReg taskId) = .ok (dst, stages) ∧
         cLo = max cLo1 cLo2 ∧ cHi = min cHi1 cHi2 := by
-      apply strip2d_ebind_g hBody; clear hBody; intro h1 hBody
-      apply strip2d_ebind hBody; clear hBody; intro w h2 hBody
-      apply strip2d_ebind hBody; clear hBody; intro m h3 hBody
-      apply strip2d_ebind_g hBody; clear hBody; intro h4 hBody
-      apply strip2d_ebind hBody; clear hBody; rintro ⟨d', s'⟩ h5 hPure; cases hPure
+      apply strip_ebind_guard hBody; clear hBody; intro h1 hBody
+      apply strip_ebind hBody; clear hBody; intro w h2 hBody
+      apply strip_ebind hBody; clear hBody; intro m h3 hBody
+      apply strip_ebind_guard hBody; clear hBody; intro h4 hBody
+      apply strip_ebind hBody; clear hBody; rintro ⟨d', s'⟩ h5 hPure; cases hPure
       exact ⟨by simp only [guardOk, h1, h2, h3, h4, bind, Except.bind, ↓reduceIte]; exact h5, rfl, rfl⟩
     rcases hBinBody with ⟨hBinOk, rfl, rfl⟩
     rcases resolve2DStripInput_sound hInv hxH hxW hOutHiLe hTileBounds hResX with
@@ -406,7 +398,7 @@ private theorem validate2DStripNodeTask_sound
     rw [hX1, hZ1]; rfl
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
     dsimp only [validate2DStripNodeTask] at hBody
-    rcases strip2d_guard3_ok hBody with ⟨hOutIv, hInIv, hSpat, hBody1⟩
+    rcases strip_guard3_ok hBody with ⟨hOutIv, hInIv, hSpat, hBody1⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv hInIv
     rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩; rcases hInIv with ⟨_, hInHiLe⟩
     simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hSpat
@@ -428,11 +420,11 @@ private theorem validate2DStripNodeTask_sound
         cLo = (if kh == 3 then (if cLo' == 0 then 0 else cLo' + 1) else cLo') ∧
         cHi = (if kh == 3 then (if cHi' == wFull then wFull else cHi' - 1) else cHi') ∧
         (kh = 3 → cLo < cHi ∧ cHi ≤ wFull) := by
-      apply strip2d_ebind_g2 hBody1; clear hBody1; intro hKOk hHaloOk hB
-      apply strip2d_ebind hB; clear hB; rintro ⟨srcReg, cLo', cHi'⟩ hResIn hB
-      apply strip2d_ebind_g hB; clear hB; intro hClsB hB
+      apply strip_ebind_guard2 hBody1; clear hBody1; intro hKOk hHaloOk hB
+      apply strip_ebind hB; clear hB; rintro ⟨srcReg, cLo', cHi'⟩ hResIn hB
+      apply strip_ebind_guard hB; clear hB; intro hClsB hB
       have hCls : classifyTask task = .neConv := by cases hC : classifyTask task <;> rw [hC] at hClsB <;> first | rfl | cases hClsB
-      apply strip2d_ebind hB; clear hB; rintro ⟨d', s'⟩ hConv hB
+      apply strip_ebind hB; clear hB; rintro ⟨d', s'⟩ hConv hB
       have hKernel : (kh = 1 ∧ kw = 1 ∧ pt = 0 ∧ pl = 0) ∨ (kh = 3 ∧ kw = 3 ∧ pt = 1 ∧ pl = 1 ∧ isCroppedOut = false) := by
         simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hKOk
         rcases hKOk with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ | ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
@@ -447,7 +439,7 @@ private theorem validate2DStripNodeTask_sound
         exact ⟨srcReg, cLo, cHi, Or.inl ⟨rfl, rfl, rfl, rfl⟩, of_decide_eq_true hHaloOk, hResIn, hCls, hConv, rfl, rfl,
           fun hc => by cases hc⟩
       · simp only [show ((3 : Nat) == 3) = true from rfl, ↓reduceIte] at hB
-        apply strip2d_ebind_g hB; clear hB; intro hNextOk hPure; cases hPure
+        apply strip_ebind_guard hB; clear hB; intro hNextOk hPure; cases hPure
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hNextOk
         exact ⟨srcReg, cLo', cHi', Or.inr ⟨rfl, rfl, rfl, rfl, hCropF⟩, of_decide_eq_true hHaloOk, hResIn, hCls, hConv,
           rfl, rfl, fun _ => hNextOk⟩
@@ -537,7 +529,7 @@ private theorem validate2DStripNodeTask_sound
       exact hEqConv
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
     dsimp only [validate2DStripNodeTask] at hBody
-    rcases strip2d_guard3_ok hBody with ⟨hOutIv, hInIv, hSpat, hBody1⟩
+    rcases strip_guard3_ok hBody with ⟨hOutIv, hInIv, hSpat, hBody1⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv hInIv
     rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩; rcases hInIv with ⟨_, hInHiLe⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
@@ -555,11 +547,11 @@ private theorem validate2DStripNodeTask_sound
         cLo = (if kh == 3 then (if cLo' == 0 then 0 else cLo' + 1) else cLo') ∧
         cHi = (if kh == 3 then (if cHi' == wFull then wFull else cHi' - 1) else cHi') ∧
         (kh = 3 → cLo < cHi ∧ cHi ≤ wFull) := by
-      apply strip2d_ebind_g2 hBody1; clear hBody1; intro hKOk hHaloOk hB
-      apply strip2d_ebind hB; clear hB; rintro ⟨srcReg, cLo', cHi'⟩ hResIn hB
-      apply strip2d_ebind_g hB; clear hB; intro hClsB hB
+      apply strip_ebind_guard2 hBody1; clear hBody1; intro hKOk hHaloOk hB
+      apply strip_ebind hB; clear hB; rintro ⟨srcReg, cLo', cHi'⟩ hResIn hB
+      apply strip_ebind_guard hB; clear hB; intro hClsB hB
       have hCls : classifyTask task = .neConv := by cases hC : classifyTask task <;> rw [hC] at hClsB <;> first | rfl | cases hClsB
-      apply strip2d_ebind hB; clear hB; rintro ⟨d', s'⟩ hConv hB
+      apply strip_ebind hB; clear hB; rintro ⟨d', s'⟩ hConv hB
       have hKernel : (kh = 1 ∧ kw = 1 ∧ pt = 0 ∧ pl = 0) ∨ (kh = 3 ∧ kw = 3 ∧ pt = 1 ∧ pl = 1 ∧ isCroppedOut = false) := by
         simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hKOk
         rcases hKOk with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ | ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
@@ -574,7 +566,7 @@ private theorem validate2DStripNodeTask_sound
         exact ⟨srcReg, cLo, cHi, Or.inl ⟨rfl, rfl, rfl, rfl⟩, of_decide_eq_true hHaloOk, hResIn, hCls, hConv, rfl, rfl,
           fun hc => by cases hc⟩
       · simp only [show ((3 : Nat) == 3) = true from rfl, ↓reduceIte] at hB
-        apply strip2d_ebind_g hB; clear hB; intro hNextOk hPure; cases hPure
+        apply strip_ebind_guard hB; clear hB; intro hNextOk hPure; cases hPure
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hNextOk
         exact ⟨srcReg, cLo', cHi', Or.inr ⟨rfl, rfl, rfl, rfl, hCropF⟩, of_decide_eq_true hHaloOk, hResIn, hCls, hConv,
           rfl, rfl, fun _ => hNextOk⟩
@@ -645,7 +637,7 @@ private theorem validate2DStripNodeTask_sound
       exact hLocalOutRawEq ch oy ⟨ox.val, hTileSub.symm ▸ ox.isLt⟩ hXLo hXHi
   | _ =>
     dsimp only [validate2DStripNodeTask] at hBody
-    exact False.elim (strip2d_ebind_g2 hBody fun _ _ h => by cases h)
+    exact False.elim (strip_ebind_guard2 hBody fun _ _ h => by cases h)
 
 private theorem strip2DLoc_mem_toLiveLoc {loc : Strip2DLiveLocMap}
     {v : ValueId} {reg : MemRegion} {d : TensorDims} {rLo rHi cLo cHi : Nat}
@@ -729,8 +721,8 @@ private theorem validate2DStripStep_sound
       Strip2DLiveStateMatch out0 hFull wFull inX0 inX1 x0 x1 vEnv' inMap loc' st' ∧
       Output2DMatch out0 fullOutDims tOut x0 x1 y0 st' := by
   unfold validate2DStripStep at hVal
-  apply strip2d_ebind_g hVal; clear hVal; intro hNodupB hVal
-  apply strip2d_ebind hVal; clear hVal; rintro ⟨dst, stages, cLo, cHi⟩ hBody hTail
+  apply strip_ebind_guard hVal; clear hVal; intro hNodupB hVal
+  apply strip_ebind hVal; clear hVal; rintro ⟨dst, stages, cLo, cHi⟩ hBody hTail
   dsimp only at hTail
   have hGate :
       (if nd.outId == descOutId then
@@ -748,21 +740,21 @@ private theorem validate2DStripStep_sound
     cases hIsOut : (nd.outId == descOutId) with
     | true =>
       simp only [hIsOut, ↓reduceIte] at hTail ⊢
-      apply strip2d_ebind_g3 hTail; clear hTail; intro hBand hDimsB hRegB hTail
+      apply strip_ebind_guard3 hTail; clear hTail; intro hBand hDimsB hRegB hTail
       simp only [Bool.and_eq_true, beq_iff_eq] at hBand
       rcases hBand with ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
       exact ⟨⟨h1, h2, h3, h4, of_decide_eq_true hDimsB, of_decide_eq_true hRegB⟩, hTail⟩
     | false =>
       simp only [hIsOut, Bool.false_eq_true, ↓reduceIte] at hTail ⊢
-      apply strip2d_ebind_g hTail; clear hTail; intro hNotOut hTail
+      apply strip_ebind_guard hTail; clear hTail; intro hNotOut hTail
       exact ⟨(fun a sp hEq => by rw [hEq] at hNotOut; cases hNotOut), hTail⟩
   rcases hGate with ⟨hOutGate, hTail⟩
-  apply strip2d_ebind2 hTail; clear hTail; intro ⟨⟩ ⟨⟩ hDisjAll hStageAll hPure; cases hPure
+  apply strip_ebind2 hTail; clear hTail; intro ⟨⟩ ⟨⟩ hDisjAll hStageAll hPure; cases hPure
   have hFreshV := lookupDagVal_none_of_shape_none hDom hNdV.fresh
   rcases validate2DStripNodeTask_sound hTileBounds hNodupB hNdV hInv hBody with
     ⟨outT, localOut, st', hOutLoHi, hOutHiLe, hOutH, hOutW, hCLoGe, hCLoHi, hCHiLe, hCropCols,
      hEval, hStep, hDstV, hOuts', hDstM, hLocalOutEq, hOutPres, hFrame⟩
-  have hInPres : Strip2DInputMatch hFull wFull ((nd.outId, ⟨nd.outDims, outT⟩) :: vEnv) inMap st' := by
+  have hInPres : StripInputMatch hFull wFull ((nd.outId, ⟨nd.outDims, outT⟩) :: vEnv) inMap st' := by
     intro v surf d hm
     rcases hInv.2.1 v surf d hm with ⟨hc, hh, hw, t, htLookup, hRead⟩
     have hNe : nd.outId ≠ v := fun hEq => by subst hEq; rw [hFreshV] at htLookup; cases htLookup
@@ -827,7 +819,7 @@ theorem strip2d_validate2DStripSteps_sound
     cases tasks with | nil => cases hVal | cons task tasks =>
     cases ivs with | nil => cases hVal | cons iv ivs =>
     rcases iv with ⟨⟨outLo, outHi⟩, ⟨inLo, inHi⟩⟩; rcases hNodesV with ⟨hndV, hrestV⟩
-    apply strip2d_ebind hVal; clear hVal; intro loc' hStepVal hRestVal
+    apply strip_ebind hVal; clear hVal; intro loc' hStepVal hRestVal
     rcases validate2DStripStep_sound hTileBounds hY01 hY1Le hX1Le hX0Mod hXEdge hndV hDom hInv hOutPrev hStepVal with
       ⟨vEnv', st', hEv1, hRun1, hDom', hInv', hOutPrev'⟩
     rcases ih hrestV hDom' hInv' hOutPrev' hRestVal with ⟨vEnvF, stF, hEvRest, hRunRest, hInvF, hOutPrevF⟩

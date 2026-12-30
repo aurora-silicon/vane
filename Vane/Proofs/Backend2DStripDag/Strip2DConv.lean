@@ -2,7 +2,7 @@ module
 
 public import Vane.Backend.Validate2DStripDag
 public import Vane.Proofs.StripHelpers
-import Vane.Proofs.BackendWStripDag
+import Vane.Proofs.BackendStripDag.Common
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.BackendDag.Conv
 import Vane.Proofs.BackendDag.Shared
@@ -13,7 +13,7 @@ public section
 /-!
 # Backend2DStripDag `Strip2DConv`
 
-Monadic helpers, 2D sub-rectangle slicing, halo bridges, and 2D convolution equivalence.
+2D sub-rectangle slicing, halo bridges, and 2D convolution equivalence.
 -/
 
 namespace Vane.Proofs
@@ -23,71 +23,6 @@ open Vane.Lut Vane.Pe Vane.Tiling Vane.IR Vane.Ane
 open Vane.Backend.Cascade Vane.Backend.ValidatePe Vane.Backend.ValidateNeAct
 open Vane.Backend.ValidateDag Vane.Backend.Validate2DStripDag
 open Vane.Spec Vane.Spec.Machine Vane.Proofs Vane.Proofs.ProofHelpers
-
-theorem strip2d_ebind {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
-    (h : (m >>= f) = .ok r) (k : ∀ a, m = .ok a → f a = .ok r → P) : P := by
-  cases hm : m with | error _ => rw [hm] at h; cases h | ok a => rw [hm] at h; exact k a hm h
-
-theorem strip2d_ebind2 {α β γ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {f : α → β → Except String γ} {r : γ} (h : (m1 >>= fun a => m2 a >>= fun b => f a b) = .ok r)
-    (k : ∀ a b, m1 = .ok a → m2 a = .ok b → f a b = .ok r → P) : P :=
-  strip2d_ebind h fun a ha h => strip2d_ebind h fun b hb h => k a b ha hb h
-
-theorem strip2d_ebind_d {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
-    (h : (m >>= f) = .ok r) (k : ∀ a, f a = .ok r → P) : P := strip2d_ebind h fun a _ hf => k a hf
-
-theorem strip2d_ebind_g {β : Type} {P : Prop} {c : Bool} {msg : String} {f : Unit → Except String β} {r : β}
-    (h : (guardOk c msg >>= f) = .ok r) (k : c = true → f () = .ok r → P) : P := by
-  cases c with | true => exact k rfl h | false => cases h
-
-theorem strip2d_ebind_g2 {β : Type} {P : Prop} {c1 c2 : Bool} {m1 m2 : String} {f : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => f) = .ok r)
-    (k : c1 = true → c2 = true → f = .ok r → P) : P :=
-  strip2d_ebind_g h fun h1 h => strip2d_ebind_g h fun h2 h => k h1 h2 h
-
-theorem strip2d_ebind_g3 {β : Type} {P : Prop} {c1 c2 c3 : Bool} {m1 m2 m3 : String} {f : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ => f) = .ok r)
-    (k : c1 = true → c2 = true → c3 = true → f = .ok r → P) : P :=
-  strip2d_ebind_g2 h fun h1 h2 h => strip2d_ebind_g h fun h3 h => k h1 h2 h3 h
-
-theorem strip2d_guard3_ok {β : Type} {c1 c2 c3 : Bool} {m1 m2 m3 : String} {f : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ => f) = .ok r) :
-    c1 = true ∧ c2 = true ∧ c3 = true ∧ f = .ok r :=
-  strip2d_ebind_g3 h fun h1 h2 h3 hf => ⟨h1, h2, h3, hf⟩
-
-theorem strip2d_ebind_eq {α β : Type} [BEq α] [LawfulBEq α] {P : Prop} {a b : α} {msg : String}
-    {f : Unit → Except String β} {r : β} (h : (guardOk (a == b) msg >>= f) = .ok r)
-    (k : a = b → f () = .ok r → P) : P := strip2d_ebind_g h fun hc hf => k (beq_iff_eq.mp hc) hf
-
-theorem strip2d_ebind_some {α β : Type} {P : Prop} {o : Option α} {msg : String} {f : α → Except String β} {r : β}
-    (h : (requireSome o msg >>= f) = .ok r) (k : ∀ a, o = some a → f a = .ok r → P) : P := by
-  cases o with | none => cases h | some a => exact k a rfl h
-
-private theorem int_sub_toNat_lt {a b n : Nat} (h0 : 0 ≤ (a : Int) - (b : Int))
-    (hLt : (a : Int) - (b : Int) < (n : Int)) : ((a : Int) - (b : Int)).toNat < n :=
-  Int.ofNat_lt.mp (by rw [Int.toNat_of_nonneg h0]; exact hLt)
-
-private theorem lt_min_iff_of_lt_right2d {x a b : Nat} (hb : x < b) : x < min a b ↔ x < a := by
-  rcases Nat.le_total a b with h | h
-  · rw [Nat.min_eq_left h]
-  · rw [Nat.min_eq_right h]; exact ⟨fun _ => Nat.lt_of_lt_of_le hb h, fun _ => hb⟩
-
-private theorem alignUp64_self_of_mod32 {n : Nat} (h : n % 32 = 0) : alignUp (2 * n) 64 = 2 * n := by
-  unfold alignUp
-  have h64 : (2 * n) % 64 = 0 := by omega
-  simp only [show ((64 : Nat) == 0) = false from rfl, h64, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
-
-private theorem alignUp64_add_of_mod32 {x0 w : Nat} (hx0 : x0 % 32 = 0) :
-    2 * x0 + alignUp (2 * w) 64 = alignUp (2 * (x0 + w)) 64 := by
-  unfold alignUp
-  have hMod : (2 * (x0 + w)) % 64 = (2 * w) % 64 := by omega
-  simp only [show ((64 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte, hMod]
-  split <;> omega
-
-private theorem alignUp64_mono {a b : Nat} (hab : a ≤ b) : alignUp a 64 ≤ alignUp b 64 := by
-  unfold alignUp
-  simp only [show ((64 : Nat) == 0) = false from rfl, Bool.false_eq_true, ↓reduceIte]
-  split <;> split <;> rename_i h1 h2 <;> simp only [beq_iff_eq] at h1 h2 <;> omega
 
 -- ============================================================================
 -- 1. 2D Sub-Rectangle Output Write Preservation & Crop Region Transport
@@ -109,11 +44,8 @@ theorem strip2d_output2DSurfRegion_outside
   intro p b
   have hRowGe : 2 * d.w ≤ surfRow d := alignUp64_ge (2 * d.w)
   have hRowPos : 0 < surfRow d := by omega
-  have hColBound : 2 * x0 + alignUp (2 * (x1 - x0)) 64 ≤ surfRow d := by
-    have h1 := alignUp64_add_of_mod32 (w := x1 - x0) hx0Mod
-    rw [Nat.add_sub_of_le (Nat.le_of_lt hx01)] at h1
-    rw [h1]
-    exact alignUp64_mono (by omega)
+  have hColBound : 2 * x0 + alignUp (2 * (x1 - x0)) 64 ≤ surfRow d :=
+    alignUp64_stripCol_le hx0Mod (Nat.le_of_lt hx01) hx1
   have hWriteGe2W : 2 * (x1 - x0) ≤ alignUp (2 * (x1 - x0)) 64 := alignUp64_ge _
   by_cases hltBase : b < p.base
   · exact ⟨by unfold MemPort.coordOf; exact ite_eq_left hltBase,
@@ -287,46 +219,6 @@ theorem strip2d_cropColRegion_matches {st : ProgState} {reg : MemRegion}
 -- 2. 2D Halo-Padded 1x1 & 3x3 `neConv` / `neConvQuant` Exact Equivalence
 -- ============================================================================
 
-private theorem strip2d_halo_row_bridge
-    {hFull outLo outHi inLo inHi kh kw pt pl oy ky : Nat}
-    (hOutBounds : outLo < outHi ∧ outHi ≤ hFull)
-    (hKernel : (kh = 1 ∧ kw = 1 ∧ pt = 0 ∧ pl = 0) ∨ (kh = 3 ∧ kw = 3 ∧ pt = 1 ∧ pl = 1))
-    (hHalo : (inLo, inHi) = haloInBand hFull (if kh == 3 then 1 else 0) outLo outHi)
-    (hoy : oy < outHi - outLo) (hky : ky < kh) :
-    let stripPt := if kh == 3 then stripPadTop outLo else 0
-    ((0 ≤ ((oy + ky : Nat) : Int) - (stripPt : Int) ∧
-      ((oy + ky : Nat) : Int) - (stripPt : Int) < ((inHi - inLo : Nat) : Int)) ↔
-     (0 ≤ (((outLo + oy) + ky : Nat) : Int) - (pt : Int) ∧
-      (((outLo + oy) + ky : Nat) : Int) - (pt : Int) < (hFull : Int))) ∧
-    (0 ≤ ((oy + ky : Nat) : Int) - (stripPt : Int) →
-      ((oy + ky : Nat) : Int) - (stripPt : Int) < ((inHi - inLo : Nat) : Int) →
-      inLo + (((oy + ky : Nat) : Int) - (stripPt : Int)).toNat =
-      ((((outLo + oy) + ky : Nat) : Int) - (pt : Int)).toNat) := by
-  rcases hKernel with ⟨rfl, rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl, rfl⟩
-  · simp only [show ((1 : Nat) == 3) = false from rfl, Bool.false_eq_true, ↓reduceIte,
-      haloInBand, Nat.sub_zero, Nat.add_zero, Prod.mk.injEq] at hHalo ⊢
-    rw [Nat.min_eq_right hOutBounds.2] at hHalo
-    rcases hHalo with ⟨rfl, rfl⟩
-    rw [Nat.lt_one_iff.mp hky, Nat.add_zero, Nat.add_zero]
-    simp only [Int.ofNat_zero, Int.sub_zero, Int.natCast_nonneg, true_and, Int.ofNat_lt, Int.toNat_natCast,
-      hoy, StripHelpers.add_lt_of_sub_lt hoy hOutBounds.2]
-    exact fun _ _ => trivial
-  · simp only [show ((3 : Nat) == 3) = true from rfl, ↓reduceIte, haloInBand, Prod.mk.injEq] at hHalo ⊢
-    rcases hHalo with ⟨rfl, rfl⟩
-    unfold stripPadTop
-    by_cases h0 : outLo = 0
-    · subst h0
-      simp only [beq_self_eq_true, ↓reduceIte, Nat.not_le.mpr Nat.zero_lt_one, Nat.zero_add, Nat.sub_zero]
-      constructor
-      · constructor <;> intro ⟨h1, h2⟩ <;> omega
-      · intro _ _; trivial
-    · have hGe1 : 1 ≤ outLo := Nat.pos_of_ne_zero h0
-      simp only [beq_eq_false_iff_ne.mpr h0, Bool.false_eq_true, ↓reduceIte, hGe1,
-        Int.ofNat_zero, Int.sub_zero, Int.natCast_nonneg, true_and, Int.ofNat_lt, Int.toNat_natCast]
-      constructor
-      · constructor <;> intro h <;> omega
-      · intro _ _; omega
-
 private theorem strip2d_halo_col_bridge
     {wFull inX0 inX1 cLo cHi kh kw pt pl ox kx : Nat}
     (hTile : inX0 ≤ cLo ∧ cLo < cHi ∧ cHi ≤ inX1 ∧ inX1 ≤ wFull)
@@ -422,7 +314,7 @@ theorem strip2d_neConv_eval_eq
   | some tp =>
     rcases convPhaseTapSlots_mem_lt htpMem with ⟨hky, hkx, _⟩
     dsimp only; simp only [Bool.false_eq_true, ↓reduceIte, Nat.mul_one]
-    have hRowB := hInH ▸ strip2d_halo_row_bridge hOutBounds hKernel hHalo hoy hky
+    have hRowB := hInH ▸ strip_halo_row_bridge hOutBounds hKernel hHalo hoy hky
     have hColB := strip2d_halo_col_bridge hTile hKernel hox hkx hValidX
     apply congrArg (macAdd _)
     by_cases h1 : 0 ≤ ((oy + tp / kw : Nat) : Int) - (stripPt : Int) ∧
@@ -500,14 +392,14 @@ theorem strip2d_neConvQuantInt_eval_eq
   intro stripPt readLocal readGlobal
   apply evalNeConvQuantIntPixel_congr (fun _ => rfl) rfl
   · intro ky hky kx hkx
-    have hRowB := (hInH ▸ strip2d_halo_row_bridge hOutBounds hKernel hHalo hoy hky).1
+    have hRowB := (hInH ▸ strip_halo_row_bridge hOutBounds hKernel hHalo hoy hky).1
     have hColB := (strip2d_halo_col_bridge hTile hKernel hox hkx hValidX).1
     exact ⟨fun h1 => let hy := hRowB.mp ⟨h1.1, h1.2.1⟩; let hx := hColB.mp ⟨h1.2.2.1, h1.2.2.2⟩
              ⟨hy.1, hy.2, hx.1, hInW.symm ▸ hx.2⟩,
            fun h2 => let hy := hRowB.mpr ⟨h2.1, h2.2.1⟩; let hx := hColB.mpr ⟨h2.2.2.1, hInW ▸ h2.2.2.2⟩
              ⟨hy.1, hy.2, hx.1, hx.2⟩⟩
   · intro ci _ ky hky kx hkx h1 h2
-    have hYIdx := (hInH ▸ strip2d_halo_row_bridge hOutBounds hKernel hHalo hoy hky).2 h1.1 h1.2.1
+    have hYIdx := (hInH ▸ strip_halo_row_bridge hOutBounds hKernel hHalo hoy hky).2 h1.1 h1.2.1
     rcases (strip2d_halo_col_bridge hTile hKernel hox hkx hValidX).2 h1.2.2.1 h1.2.2.2 with ⟨hXIdx, hXLo, hXHi⟩
     have hyL := int_sub_toNat_lt h1.1 h1.2.1
     have hyG := int_sub_toNat_lt h2.1 h2.2.1

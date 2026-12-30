@@ -16,7 +16,7 @@ public section
 /-!
 # Persistent `VaneServer` Startup Load Loop (`Vane.Proofs.Elf.ServerLoadLoop`)
 
-Proves Phase 0 (`srvPhase0_run`, `pcAt 0 → 9`) and Phase 1 (`srvLoadLoop_run`, `pcAt 9 → 48`),
+Proves Phase 0 (`srv_startup_open_run`, `pcAt 0 → 9`) and Phase 1 (`srvLoadLoop_run`, `pcAt 9 → 48`),
 opening `/dev/accel/accel0` and invoking `IOCTL_ANE_H16_LOAD_EXT` once per program slot while
 preserving `ServerMemOk`, `perm`, and zero-initialized `.bss` above `inBaseBssOff`.
 -/
@@ -1014,7 +1014,7 @@ theorem srvLoadLoop_run {target : TaskStream.Target} {chain buf srv}
     exact ih (by omega) hEnd_pc hInvNext hcont
 
 /-- Phase 0 config loads (`pcAt 0 → 9`). -/
-theorem srvPhase0_run {target : TaskStream.Target} {chain buf srv}
+theorem srv_startup_open_run {target : TaskStream.Target} {chain buf srv}
     {P : CompiledServerPlan chain buf srv} {ctx : ServerLoadedCtx P}
     {done : VaneState → List VaneEffect → Prop} {s0 : VaneState}
     (hrun : s0.cpu.status = .Running)

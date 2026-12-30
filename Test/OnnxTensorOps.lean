@@ -461,7 +461,7 @@ private def testReshapeVitClsBridge192 : Except String Unit := do
   checkOnnxConcurrent0Ulp "reshape_cls_192_rev" (pbWrapModel 17 gRev) #[[1, 192]]
     #[mkSurfacePattern dRev 36 neNormFp16Vals] [1, 1, 192]
 
-private def testMatMul2dM1 : Except String Unit := do
+private def testMatMul2d : Except String Unit := do
   -- 2D MatMul with m == 1: [1, 16] x [16, 8] -> [1, 8]
   let nMm := pbNode "MatMul" "mm_2d_m1" #["a", "b"] #["y"] #[]
   let g := pbGraph "matmul_2d_m1"
@@ -789,7 +789,7 @@ public def runOnnxTensorOpsTests (parallel : Bool := true) : IO (Array TestResul
     fun () => runCheck "onnx-tensor-ops: Concat 4D H=1 W-axis ViT wO=197 (chunked transpose)" (fun () => testConcat4dAxis3WVit197),
     fun () => runCheck "onnx-tensor-ops: Transpose 4D [1,3,197,64]->[1,3,64,197] (H=197 > 128)" (fun () => testTranspose4dVitH197),
     fun () => runCheck "onnx-tensor-ops: Reshape ViT CLS bridge [1,1,192]<->[1,192] (N=192 > 128)" (fun () => testReshapeVitClsBridge192),
-    fun () => runCheck "onnx-tensor-ops: MatMul 2D m==1 [1,16]x[16,8]->[1,8]" (fun () => testMatMul2dM1),
+    fun () => runCheck "onnx-tensor-ops: MatMul 2D m==1 [1,16]x[16,8]->[1,8]" (fun () => testMatMul2d),
     fun () => runCheck "onnx-tensor-ops: Slice 2D o0==1 [4,16]->[1,16]" (fun () => testSlice2dOutRow1),
     fun () => runCheck "onnx-tensor-ops: Binary Add 2D [1,16]+[4,16]->[4,16] (liftBinaryOperand2D)" (fun () => testBinaryAdd2dRow1Broadcast),
     fun () => runCheck "onnx-tensor-ops: Transpose 3D h==1 [1,4,8] perm=[2,1,0] & [1,2,0]" (fun () => testTranspose3dH1NonTrivial)

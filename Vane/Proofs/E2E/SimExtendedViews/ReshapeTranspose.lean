@@ -9,7 +9,7 @@ import Vane.Proofs.E2E.SimTensorOpsHelpers.Concat2D
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
 
 import Vane.Proofs.E2E.SimExtendedViews.Helpers
-import Vane.Proofs.E2E.SimExtendedViews.Legacy
+import Vane.Proofs.E2E.SimExtendedViews.BaseBridge
 public import Vane.Proofs.E2E.SimExtendedOps.Core
 
 import Vane.Proofs.E2E.SimHelpers
@@ -425,7 +425,7 @@ theorem lowerTransposeExtended_sim
       simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte,
         hDisjI, hDisjQ, hDisjD, hOp]
       rw [hTr]; rfl
-    exact liftLegacyStep_sim hRel hFresh (fun _ _ hm => by cases hm) hLegStep (fun hEvSub => by
+    exact liftBaseStep_sim hRel hFresh (fun _ _ hm => by cases hm) hLegStep (fun hEvSub => by
       have hExt : OnnxNodeEnvExtends [] evalSt.fp16Inits (restrictOnnxValEnv st.mp evalSt.env) evalSt.env nd.outputs.toList := by
         unfold OnnxNodeEnvExtends
         exact ⟨(fun _ _ h => by cases h),

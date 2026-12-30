@@ -1,82 +1,31 @@
 module
-import Vane.Proofs.BackendDag.Shared
-public import Vane.Backend.ValidatePe
 public import Vane.Spec.DagAneDesc
 
 import Vane.Proofs.BackendPe
-import Vane.Proofs.ProofHelpers
 import Vane.Proofs.StripHelpers
-import Vane.Proofs.WordLayout
 
 public section
 
 /-!
-# BackendWStripDag — Arithmetic & Monadic Helpers
+# BackendWStripDag — Arithmetic & Packed-Output Offset Helpers
 -/
 
 namespace Vane.Proofs
 
 open Vane.Binary Vane.Float16 Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify
 open Vane.Lut Vane.Pe Vane.Tiling Vane.IR Vane.Ane
-open Vane.Backend.ValidatePe
-open Vane.Backend.ValidateDag
-open Vane.Spec Vane.Spec.Machine Vane.Proofs Vane.Proofs.ProofHelpers
+open Vane.Spec Vane.Spec.Machine Vane.Proofs
 
 -- ============================================================================
--- 0. Compact Zero-Omega Arithmetic & Monadic Helpers
+-- 0. Compact Zero-Omega Arithmetic Helpers
 -- ============================================================================
-
-theorem mod64_of_two_mul_mod32 {n : Nat} (h : n % 32 = 0) : (2 * n) % 64 = 0 := by
-  have hdm := Nat.div_add_mod n 32; rw [h, Nat.add_zero] at hdm
-  rw [← hdm, ← Nat.mul_assoc, Nat.mul_comm 64]; exact Nat.mul_mod_left _ 64
-
-theorem lt_two_mul_of_div2_lt_wstrip {x n : Nat} (h : x / 2 < n) : x < 2 * n := by
-  rw [← Nat.div_add_mod x 2, Nat.mul_comm 2 (x / 2), Nat.mul_comm 2 n]
-  exact mul_add_lt_mul h (Nat.mod_lt x Nat.two_pos)
 
 theorem add_succ_eq_succ_add (a b : Nat) : a + (b + 1) = (a + 1) + b := by
   rw [Nat.add_assoc, Nat.add_comm b 1, ← Nat.add_assoc]
 
-theorem ebind_wstrip {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
-    (h : (m >>= f) = .ok r) (k : ∀ a, m = .ok a → f a = .ok r → P) : P := by
-  cases hm : m with | error _ => rw [hm] at h; cases h | ok a => rw [hm] at h; exact k a hm h
-
-theorem ebind3_wstrip {α β γ δ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {m3 : α → β → Except String γ} {f : α → β → γ → Except String δ} {r : δ}
-    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => f a b c) = .ok r)
-    (k : ∀ a b c, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → f a b c = .ok r → P) : P :=
-  ebind_wstrip h fun a h1 h => ebind_wstrip h fun b h2 h => ebind_wstrip h fun c h3 h => k a b c h1 h2 h3 h
-
-theorem ebind4_wstrip {α β γ δ ε : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {m3 : α → β → Except String γ} {m4 : α → β → γ → Except String δ} {f : α → β → γ → δ → Except String ε} {r : ε}
-    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => f a b c d) = .ok r)
-    (k : ∀ a b c d, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → m4 a b c = .ok d → f a b c d = .ok r → P) : P :=
-  ebind_wstrip h fun a h1 h => ebind3_wstrip h fun b c d h2 h3 h4 h => k a b c d h1 h2 h3 h4 h
-
-theorem ebind5_wstrip {α β γ δ ε ζ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {m3 : α → β → Except String γ} {m4 : α → β → γ → Except String δ} {m5 : α → β → γ → δ → Except String ε}
-    {f : α → β → γ → δ → ε → Except String ζ} {r : ζ}
-    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => m5 a b c d >>= fun e => f a b c d e) = .ok r)
-    (k : ∀ a b c d e, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → m4 a b c = .ok d → m5 a b c d = .ok e → f a b c d e = .ok r → P) : P :=
-  ebind_wstrip h fun a h1 h => ebind4_wstrip h fun b c d e h2 h3 h4 h5 h => k a b c d e h1 h2 h3 h4 h5 h
-
 theorem ite_prop_map_congr_then {p : Prop} [Decidable p] {α β : Type} (f : α → β) {a b c : α} (h : f a = f b) :
     f (if p then a else c) = f (if p then b else c) := by
   by_cases hp : p <;> simp only [hp, ↓reduceIte, h]
-
-theorem bind_guard_ok_2 {β : Type} {c1 c2 : Bool} {m1 m2 : String} {k : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => k) = .ok r) :
-    c1 = true ∧ c2 = true ∧ k = .ok r :=
-  let p1 := bind_guard_ok h; let p2 := bind_guard_ok p1.2; ⟨p1.1, p2.1, p2.2⟩
-
-theorem bind_guard_ok_4 {β : Type} {c1 c2 c3 c4 : Bool} {m1 m2 m3 m4 : String} {k : Except String β} {r : β}
-    (h : (guardOk c1 m1 >>= fun _ => guardOk c2 m2 >>= fun _ => guardOk c3 m3 >>= fun _ => guardOk c4 m4 >>= fun _ => k) = .ok r) :
-    c1 = true ∧ c2 = true ∧ c3 = true ∧ c4 = true ∧ k = .ok r :=
-  let p1 := bind_guard_ok_2 h; let p2 := bind_guard_ok_2 p1.2.2; ⟨p1.1, p1.2.1, p2.1, p2.2.1, p2.2.2⟩
-
-theorem alignUp64_add_mul64 (a b : Nat) (ha : a % 64 = 0) :
-    alignUp (a + b) 64 = a + alignUp b 64 :=
-  Nat.add_comm a b ▸ Nat.add_comm (alignUp b 64) a ▸ alignUp_add_dvd b a 64 ha
 
 -- ============================================================================
 -- 1. `packedOutOffset` Arithmetic & Disjointness Lemmas

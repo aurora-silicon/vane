@@ -7,9 +7,9 @@ public import Vane.Proofs.BackendWStripDag.Strip
 public import Vane.Backend.ValidateWStripDag
 public import Vane.Spec.CoreFp16Sem
 import Vane.Proofs.BackendDag
+import Vane.Proofs.BackendStripDag.Common
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.StripHelpers
-import Vane.Proofs.WordLayout
 
 public section
 
@@ -45,13 +45,6 @@ open Vane.Spec Vane.Spec.Machine Vane.Proofs Vane.Proofs.ProofHelpers
 -- 5. `outputWStripSurfRegionAt` Column-Band & Packed-Slot Preservation
 -- ============================================================================
 
-private theorem alignUp64_wStrip_le {d : TensorDims} {w0 w1 : Nat}
-    (hw032 : w0 % 32 = 0) (hw01 : w0 ≤ w1) (hw1 : w1 ≤ d.w) :
-    2 * w0 + alignUp (2 * (w1 - w0)) 64 ≤ surfRow d := by
-  rw [← alignUp64_add_mul64 (2 * w0) (2 * (w1 - w0)) (mod64_of_two_mul_mod32 hw032),
-      ← Nat.mul_add, Nat.add_sub_of_le hw01]
-  exact alignUp_mono (Nat.mul_le_mul_left 2 hw1)
-
 private theorem outputWStrip_extent_bound
     {out0 : ValidatedSurface} {d : TensorDims} {dst : MemRegion} {slotOff w0 w1 : Nat}
     (hH1 : d.h = 1) (hcPos : 0 < d.c)
@@ -64,7 +57,7 @@ private theorem outputWStrip_extent_bound
   dsimp only [outputWStripSurfRegionAt] at hLay hBase hChan
   have hPlaneEq : surfPlane d = surfRow d := by unfold surfPlane; rw [hH1, Nat.one_mul]
   have hSpanEq : surfSpan d = d.c * surfRow d := by unfold surfSpan; rw [hPlaneEq]
-  have hSumAlign := alignUp64_wStrip_le hw032 (Nat.le_of_lt hw01) hw1
+  have hSumAlign := alignUp64_stripCol_le hw032 (Nat.le_of_lt hw01) hw1
   have hChanGt1 : d.c > 1 → dst.port.chanStride = surfRow d := fun hc1 =>
     (hChan.resolve_left (Nat.ne_of_gt hc1)).trans hPlaneEq
   refine ⟨hBase, hLay, hChanGt1, ?_⟩
@@ -77,32 +70,6 @@ private theorem outputWStrip_extent_bound
         Nat.add_comm (2 * (w1 - w0)), alignUp64_add_mul64 _ _ hMulDvd,
         ← pred_mul_add hcPos, Nat.add_assoc, Nat.add_left_comm (2 * w0), ← Nat.add_assoc, Nat.add_assoc slotOff]
     exact Nat.add_le_add_left (Nat.add_le_add_left hSumAlign _) slotOff
-
-theorem chw_outside_of_not_both {p : MemPort} {c h w b : Nat}
-    (hLay : p.layout = .chw) (hltBase : ¬ b < p.base)
-    (hNotBoth : let rem := (b - p.base) % p.chanStride
-      ¬(rem / p.rowStride < h ∧ rem % p.rowStride < alignUp (2 * w) 64)) :
-    p.coordOf c h w b = none ∧ p.inWrittenRow c h w (p.extent c h w) b = false := by
-  let rem := (b - p.base) % p.chanStride
-  constructor
-  · unfold MemPort.coordOf; simp only [hltBase, ↓reduceIte, hLay]
-    exact ite_eq_right fun ⟨_, hy, _, hx⟩ => hNotBoth ⟨hy, Nat.lt_of_lt_of_le (lt_two_mul_of_div2_lt_wstrip hx) (alignUp64_ge _)⟩
-  · unfold MemPort.inWrittenRow; rw [hLay]; dsimp only
-    cases hOut : (b < p.base || b ≥ p.base + p.extent c h w)
-    · simp only [Bool.false_eq_true, ↓reduceIte]
-      by_cases hy : (b - p.base) % p.chanStride / p.rowStride < h
-      · simp only [decide_eq_false (show ¬((b - p.base) % p.chanStride % p.rowStride < alignUp (2 * w) 64) from fun h => hNotBoth ⟨hy, h⟩), Bool.and_false]
-      · simp only [decide_eq_false hy, Bool.and_false, Bool.false_and]
-    · simp only [↓reduceIte]
-
-theorem memPort_outside_of_slot_bounds {p : MemPort} {c h w slotOff slotEnd b : Nat}
-    (hs : memPortStridesOk p c h w) (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
-    (hBase : slotOff ≤ p.base) (hEnd : p.base + p.extent c h w ≤ slotEnd)
-    (hOut : b < slotOff ∨ slotEnd ≤ b) :
-    p.coordOf c h w b = none ∧ p.inWrittenRow c h w (p.extent c h w) b = false :=
-  let hDisj := hOut.imp (fun h => Nat.lt_of_lt_of_le h hBase) (Nat.le_trans hEnd)
-  ⟨memPort_coordOf_disjoint hs hc hh hw hDisj,
-   memPort_inWrittenRow_false_of_disjoint p c h w _ b hDisj⟩
 
 /-- Writing W-strip `[w0, w1)` of output slot `slotOff` through any `dst` equivalent to
     `outputWStripSurfRegionAt out0 d slotOff w0` leaves every byte outside
@@ -137,7 +104,7 @@ theorem outputWStrip_outside_col
   have hPlaneEq : surfPlane d = surfRow d := by unfold surfPlane; rw [hH1, Nat.one_mul]
   have hbEq : b = slotOff + ch * surfRow d + 2 * col := by
     simp only [b, surfOffset, hPlaneEq, Nat.zero_mul, Nat.add_zero, Nat.add_assoc]
-  have hSumAlign := alignUp64_wStrip_le hw032 (Nat.le_of_lt hw01) hw1
+  have hSumAlign := alignUp64_stripCol_le hw032 (Nat.le_of_lt hw01) hw1
   have h2w0Le : 2 * w0 ≤ surfRow d := Nat.le_trans (Nat.le_add_right _ _) hSumAlign
   by_cases hltBase : b < dst.port.base
   · exact ⟨by unfold MemPort.coordOf; exact ite_eq_left hltBase,
@@ -149,7 +116,7 @@ theorem outputWStrip_outside_col
       · exact absurd (hbEq.symm ▸ Nat.add_lt_add_left (Nat.mul_lt_mul_of_pos_left hLt Nat.two_pos) slotOff)
           (Nat.not_lt.mpr (hBase ▸ hgeBase))
       · have hAlignEq : alignUp (2 * (w1 - w0)) 64 = 2 * (w1 - w0) :=
-          alignUp_of_dvd (mod64_of_two_mul_mod32 (hTail32 (Nat.lt_of_le_of_lt hGe hcol)))
+          alignUp64_self_of_mod32 (hTail32 (Nat.lt_of_le_of_lt hGe hcol))
         have hExtEq : dst.port.extent d.c 1 (w1 - w0) = 2 * (w1 - w0) := by
           unfold MemPort.extent; rw [hLay, hc1]; simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero, hAlignEq]
         have hDisj : dst.port.base + dst.port.extent d.c 1 (w1 - w0) ≤ b := by
@@ -176,7 +143,7 @@ theorem outputWStrip_outside_col
           have hRemLt : 2 * col - 2 * w0 < surfRow d :=
             Nat.lt_of_le_of_lt (Nat.sub_le _ _) (Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hcol Nat.two_pos) (alignUp64_ge _))
           rw [hDiff, (div_mod_linear (a := ch) hRemLt).2,
-              alignUp_of_dvd (mod64_of_two_mul_mod32 (hTail32 (Nat.lt_of_le_of_lt hGe hcol))), ← Nat.mul_sub]
+              alignUp64_self_of_mod32 (hTail32 (Nat.lt_of_le_of_lt hGe hcol)), ← Nat.mul_sub]
           exact Nat.mul_le_mul_left 2 (Nat.sub_le_sub_right hGe w0)
       refine chw_outside_of_not_both hLay hltBase fun ⟨hy, hxb⟩ => ?_
       have hdm := Nat.div_add_mod ((b - dst.port.base) % dst.port.chanStride) dst.port.rowStride
@@ -217,13 +184,13 @@ private theorem validateDagViewCopy_sound_neNorm
     simp only [hNodupB, taskKind_eq_of_beq hView, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     exact hStep
   · simp only [hView] at hVal
-    refine ebind4_wstrip hVal fun _ _ _ _ hCls hDwReg hDwDec hPgi hVal1 => ?_; clear hVal
+    refine strip_ebind4 hVal fun _ _ _ _ hCls hDwReg hDwDec hPgi hVal1 => ?_; clear hVal
     have hCls := taskKind_eq_of_beq (guardOk_ok_dag hCls); have hPgi := beq_iff_eq.mp (guardOk_ok_dag hPgi)
-    refine ebind5_wstrip hVal1 fun _ _ _ _ _ hNcReg hKindDec hWideDec hNcOk hNtReg hVal2 => ?_; clear hVal1
+    refine strip_ebind5 hVal1 fun _ _ _ _ _ hNcReg hKindDec hWideDec hNcOk hNtReg hVal2 => ?_; clear hVal1
     have hNcOk := guardOk_ok_dag hNcOk; simp only [Bool.and_eq_true, beq_iff_eq] at hNcOk
-    refine ebind5_wstrip hVal2 fun _ _ _ _ _ hOcgDec hOcg hOpReg hNoShDec hReluDec hVal3 => ?_; clear hVal2
+    refine strip_ebind5 hVal2 fun _ _ _ _ _ hOcgDec hOcg hOpReg hNoShDec hReluDec hVal3 => ?_; clear hVal2
     have hOcg := beq_iff_eq.mp (guardOk_ok_dag hOcg)
-    refine ebind5_wstrip hVal3 fun _ _ _ _ _ hLutDec hBits hScReg hScDec hSc hOne => ?_; clear hVal3
+    refine strip_ebind5 hVal3 fun _ _ _ _ _ hLutDec hBits hScReg hScDec hSc hOne => ?_; clear hVal3
     have hBits := guardOk_ok_dag hBits; simp only [Bool.and_eq_true, beq_iff_eq] at hBits
     have hSc := beq_iff_eq.mp (guardOk_ok_dag hSc)
     obtain ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩ :=
@@ -239,23 +206,6 @@ private theorem validateDagViewCopy_sound_neNorm
 -- ============================================================================
 -- 7. `validateWSliceTasks_sound`, `validateWStitchTasks_sound`, & Loop Induction
 -- ============================================================================
-
-theorem surfaceOf_getD_subWindow (fullD : TensorDims) (t : Tensor UInt16 fullD)
-    {y0 x0 : Nat} {ch : Fin fullD.c} {oy ox : Nat}
-    (hy : y0 + oy < fullD.h) (hx : x0 + ox < fullD.w) :
-    (surfaceOf fullD t).getD
-      (({ layout := .chw, base := y0 * surfRow fullD + 2 * x0,
-          chanStride := surfPlane fullD, rowStride := surfRow fullD } : MemPort).offset ch.val oy ox / 2) none =
-    some (t ch ⟨y0 + oy, hy⟩ ⟨x0 + ox, hx⟩) := by
-  let p : MemPort := { layout := .chw, base := y0 * surfRow fullD + 2 * x0, chanStride := surfPlane fullD, rowStride := surfRow fullD }
-  have hOffEq : p.offset ch.val oy ox =
-      ({ layout := .chw, base := 0, chanStride := surfPlane fullD, rowStride := surfRow fullD } : MemPort).offset
-        ch.val (y0 + oy) (x0 + ox) := by
-    simp only [p, MemPort.offset, Nat.zero_add, Nat.add_mul, Nat.mul_add,
-      Nat.add_assoc, Nat.add_left_comm, Nat.add_comm]
-  change (surfaceOf fullD t).getD (p.offset ch.val oy ox / 2) none = _
-  rw [hOffEq]
-  exact surfaceOf_getD_inputPort fullD t ch ⟨y0 + oy, hy⟩ ⟨x0 + ox, hx⟩
 
 private theorem regionMatches_inputWStripRegionFromBase
     {st : ProgState} {reg : MemRegion} {fullD : TensorDims} {t : Tensor UInt16 fullD}
@@ -312,7 +262,7 @@ private theorem validateWSliceTasks_sound
   | (vIn, baseReg, fullDims, normedIn) :: restIns, taskId, task :: restTasks, remTasks, nextTaskId, loc, locFinal, st,
       hSlM, hInv, hVal => by
     unfold validateWSliceTasks at hVal
-    refine ebind5_wstrip hVal fun _ p _ _ _ hLayB hCopy hNotOutB hDisjAll hStageAll hRestVal => ?_; clear hVal
+    refine strip_ebind5 hVal fun _ p _ _ _ hLayB hCopy hNotOutB hDisjAll hStageAll hRestVal => ?_; clear hVal
     rcases p with ⟨dst, stages⟩; dsimp only at hCopy hNotOutB hDisjAll hStageAll hRestVal
     have hLay : baseReg.port.layout = .chw := by
       have hB := guardOk_ok_dag hLayB
@@ -459,13 +409,13 @@ private theorem validateWStitchTasks_sound
   | oi, taskId, nextTaskId, outSpec :: restOuts, task :: restTasks, remTasks, loc, st,
       hLen, hIdxEq, hInv, hOutM, hVal => by
     unfold validateWStitchTasks at hVal
-    refine ebind4_wstrip hVal fun locT _ _ p hLocOut hDimsB hNormOk hCopy hVal4 => ?_; clear hVal
+    refine strip_ebind4 hVal fun locT _ _ p hLocOut hDimsB hNormOk hCopy hVal4 => ?_; clear hVal
     rcases locT with ⟨srcReg, srcD, srcNorm⟩; rcases p with ⟨dst, stages⟩
     dsimp only at hDimsB hNormOk hCopy hVal4
     have hLocOut := requireSome_ok_dag hLocOut
     obtain rfl : srcD = { outSpec.dims with w := w1 - w0 } := of_decide_eq_true (guardOk_ok_dag hDimsB)
     have hNormOk := guardOk_ok_dag hNormOk
-    refine ebind3_wstrip hVal4 fun _ _ _ hEquiv hDisjAll hStageAll hRestVal => ?_; clear hVal4
+    refine strip_ebind3 hVal4 fun _ _ _ hEquiv hDisjAll hStageAll hRestVal => ?_; clear hVal4
     have hEquiv := guardOk_ok_dag hEquiv
     have hOiLt : oi < allOuts.size := hLen ▸ Nat.add_lt_add_left (Nat.zero_lt_succ restOuts.length) oi
     have hSpecEq : outSpec = allOuts[oi]'hOiLt := hIdxEq 0 (Nat.zero_lt_succ _)
@@ -805,18 +755,18 @@ theorem validateWStripDagHwx_sound
         elemAt desc.outputs[oi].dims (packedOutOffset desc.outputs oi.val) y ch r col =
           some (desc.eval (extractMultiDagAne_valid hDesc) xs oi ch r col) := by
   unfold validateWStripDagHwx at hVal; rw [hDesc] at hVal
-  refine ebind_wstrip hVal fun _ _ hVal0 => ?_; clear hVal
-  refine ebind5_wstrip hVal0 fun _ _ _ _ out0Spec _ _ hStripWOk _ _ hVal1 => ?_; clear hVal0
+  refine strip_ebind hVal fun _ _ hVal0 => ?_; clear hVal
+  refine strip_ebind5 hVal0 fun _ _ _ _ out0Spec _ _ hStripWOk _ _ hVal1 => ?_; clear hVal0
   have hStripWOk := guardOk_ok_dag hStripWOk
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hStripWOk
-  refine ebind5_wstrip hVal1 fun _ _ _ _ _ hOut0DimsB hSCountB hInsLoop hOutsLoop hNodesLoop hVal2 => ?_; clear hVal1
+  refine strip_ebind5 hVal1 fun _ _ _ _ _ hOut0DimsB hSCountB hInsLoop hOutsLoop hNodesLoop hVal2 => ?_; clear hVal1
   have hOut0Dims := guardOk_ok_dag hOut0DimsB
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hOut0Dims
   have hGt1 : 1 < out0Spec.dims.w := Nat.lt_of_le_of_lt hStripWOk.1 hOut0Dims.2
-  refine ebind5_wstrip hVal2 fun text tasks _ _ _ hSlice hDecode hTGe hInSzB hOutSzB hVal3 => ?_; clear hVal2
-  refine ebind3_wstrip hVal3 fun _ _ out0 hInNdB hOutNdB hOut0 hVal4 => ?_; clear hVal3
+  refine strip_ebind5 hVal2 fun text tasks _ _ _ hSlice hDecode hTGe hInSzB hOutSzB hVal3 => ?_; clear hVal2
+  refine strip_ebind3 hVal3 fun _ _ out0 hInNdB hOutNdB hOut0 hVal4 => ?_; clear hVal3
   dsimp only at hVal4; obtain ⟨_, hVal5⟩ := ex_bind_ite_ws hVal4; clear hVal4
-  refine ebind_wstrip hVal5 fun baseLoc hBaseLoc hLoop => ?_; clear hVal5
+  refine strip_ebind hVal5 fun baseLoc hBaseLoc hLoop => ?_; clear hVal5
   rw [← Array.forIn_toList] at hInsLoop hOutsLoop hNodesLoop
   have hSCountEq := beq_iff_eq.mp (guardOk_ok_dag hSCountB)
   have hInEach : ∀ inp ∈ desc.inputs.toList,

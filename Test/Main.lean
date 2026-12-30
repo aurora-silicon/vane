@@ -26,9 +26,9 @@ import Test.VerifyHardening
 import Test.VerifyOrderingHardening
 import Test.VerifyLutQuantHardening
 import Test.MultiBatchL2Sync
-import Test.VerifyS5Hardening
+import Test.VerifyBoundaryHardening
 import Test.VerifyPeReduceViewHardening
-import Test.VerifyS8ParityHardening
+import Test.VerifyParityHardening
 import Test.VerifyRelaxations
 import Test.Partition
 import Test.VerifyChain
@@ -99,15 +99,15 @@ public def main (args : List String) : IO UInt32 := do
     timedSuite "VerifyOrderingHardeningTests.runVerifyOrderingHardeningTests"
       (fun () => VerifyOrderingHardeningTests.runVerifyOrderingHardeningTests parallel),
     timedSuite "VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests" (fun () => VerifyLutQuantHardeningTests.runVerifyLutQuantHardeningTests parallel),
-    timedSuite "VerifyS5HardeningTests.runVerifyS5HardeningTests" (fun () => VerifyS5HardeningTests.runVerifyS5HardeningTests parallel),
+    timedSuite "VerifyBoundaryHardeningTests.runVerifyBoundaryHardeningTests" (fun () => VerifyBoundaryHardeningTests.runVerifyBoundaryHardeningTests parallel),
     timedSuite "ConvNMTests.runConvNMTests" (fun () => ConvNMTests.runConvNMTests parallel),
     timedSuite "PhaseConvTests.runPhaseConvTests" (fun () => PhaseConvTests.runPhaseConvTests parallel),
     timedSuite "PhaseConvEdgePadTests.runPhaseConvEdgePadTests" (fun () => PhaseConvEdgePadTests.runPhaseConvEdgePadTests parallel),
     timedSuite "MultiBatchL2SyncTests.runMultiBatchL2SyncTests" (fun () => MultiBatchL2SyncTests.runMultiBatchL2SyncTests parallel),
     timedSuite "VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests"
       (fun () => VerifyPeReduceViewHardeningTests.runVerifyPeReduceViewHardeningTests parallel),
-    timedSuite "VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests"
-      (fun () => VerifyS8ParityHardeningTests.runVerifyS8ParityHardeningTests parallel),
+    timedSuite "VerifyParityHardeningTests.runVerifyParityHardeningTests"
+      (fun () => VerifyParityHardeningTests.runVerifyParityHardeningTests parallel),
     timedSuite "VerifyRelaxationsTests.runVerifyRelaxationsTests"
       (fun () => VerifyRelaxationsTests.runVerifyRelaxationsTests parallel),
     timedSuite "PartitionTests.runPartitionTests"

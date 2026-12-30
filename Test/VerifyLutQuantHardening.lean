@@ -48,12 +48,12 @@ private def expectErrContains {α : Type} (label needle : String) (res : Except 
 
 private def patchReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) (val : UInt32) :
     Except String ByteArray := do
-  let off ← findM5aTaskRegOffset hwx info taskIdx regAddr
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
   putU32LE hwx off val
 
 private def readReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
     Except String UInt32 := do
-  let off ← findM5aTaskRegOffset hwx info taskIdx regAddr
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
   readU32LE hwx off
 
 private def patchKernWord (hwx : ByteArray) (info : HwxInfo) (wordIdx : Nat) (val : UInt16) :

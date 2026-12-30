@@ -157,7 +157,7 @@ private def mkUnfusedQuantConvActGraph (tgt : Target) (inTy outTy : TensorType)
 
 private def patchReg (hwx : ByteArray) (info : HwxInfo) (taskIdx : Nat) (regAddr : Nat) (val : UInt32) :
     Except String ByteArray := do
-  let off ← findM5aTaskRegOffset hwx info taskIdx regAddr
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
   putU32LE hwx off val
 
 private def verifyTamperedFails (label needle : String) (hwx : ByteArray) : Except String Unit := do
@@ -362,7 +362,7 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
     let some kSecI8 := cmI8.info.kernelSection | throw "missing kernelSection on int8+gelu"
 
     -- 5a. relu=1 && lut=1 rejected by verifyHwx AND Machine.runProgram
-    let fOpI8 ← findM5aTaskRegOffset cmI8.hwx cmI8.info 0 regNeOp
+    let fOpI8 ← findTaskRegOffset cmI8.hwx cmI8.info 0 regNeOp
     let origOpI8 ← readU32LE cmI8.hwx fOpI8
     let hwxReluLut ← putU32LE cmI8.hwx fOpI8 (origOpI8 ||| ((1 : UInt32) <<< 16))
     verifyTamperedFails "qlut-tamper-relu-and-lut" "neOp cannot enable both relu (bit 16) and lut (bit 17)" hwxReluLut
@@ -372,13 +372,13 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
       (Machine.runProgram hwxReluLut infoReluLut inSurf4)
 
     -- 5b. Wrong quantized+LUT chunk size (shrinking chunk 0 size register by 64B) rejected
-    let fSz0 ← findM5aTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkSize 0)
+    let fSz0 ← findTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkSize 0)
     let origSz0 ← readU32LE cmI8.hwx fSz0
     let hwxBadSz ← putU32LE cmI8.hwx fSz0 (origSz0 - 64)
     verifyTamperedFails "qlut-tamper-wrong-chunk-size" "quantized size" hwxBadSz
 
     -- 5c. Corrupted LUT reserved words 44..45 (byte offset 0x58 in chunk 0 of __KERN_0) rejected by verifyHwx & Machine
-    let fOff0 ← findM5aTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkOffset 0)
+    let fOff0 ← findTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkOffset 0)
     let cOff0 := (← readU32LE cmI8.hwx fOff0).toNat
     let lutBaseI8 := kSecI8.offset.toNat + cOff0
     let hwxBadLutRes ← putU32LE cmI8.hwx (lutBaseI8 + 0x58) 0xdeadbeef
@@ -391,7 +391,7 @@ public def quantLutStrictTasks (parallel : Bool := true) : Array (Unit → TestR
     let mut secondChunkOff? : Option Nat := none
     for s in [1:16] do
       if secondChunkOff?.isNone then
-        match findM5aTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkOffset s) with
+        match findTaskRegOffset cmI8.hwx cmI8.info 0 (regChunkOffset s) with
         | .ok fOffS =>
           let cOffS := (← readU32LE cmI8.hwx fOffS).toNat
           if cOffS != cOff0 then

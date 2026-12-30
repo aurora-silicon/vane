@@ -67,7 +67,7 @@ private def checkPositiveMultiBatchL2 (target : Target) (label : String)
     throw s!"{label} ({target.name}): expected task 1 sync.src1WaitPe22 = true"
   if fps[1]!.sync.src1HandoffPe then
     throw s!"{label} ({target.name}): expected redundant src1HandoffPe = false when src1WaitPe22 = true"
-  let off ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
+  let off ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
   let cfg ← readU32LE cm.hwx off
   if (cfg &&& (0x00400000 : UInt32)) == 0 then
     throw s!"{label} ({target.name}): expected bit 22 (0x00400000) set in task 1 0x4104, got {toHex cfg.toNat}"
@@ -83,7 +83,7 @@ private def checkNegativeMultiBatchL2Tamper (target : Target) : Except String Un
   let (_, fps) ← verifyHwxTasksWithFootprints cm.hwx cm.info (requireKnownTask := true)
   if !fps[0]!.isMultiBatch || !fps[1]!.sync.src1WaitPe22 then
     throw s!"neg tamper ({target.name}): precondition failed (isMultiBatch={fps[0]!.isMultiBatch}, waitPe22={fps[1]!.sync.src1WaitPe22})"
-  let off ← findM5aTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
+  let off ← findTaskRegOffset cm.hwx cm.info 1 regSrc1Cfg
   let origCfg ← readU32LE cm.hwx off
   -- Clear bit 22 (src1WaitPe22) and set bit 3 (src1HandoffPe), reproducing the failing 0x4104=0x108 pattern
   let badCfgWithHandoff : UInt32 := (origCfg &&& (~~~(0x00400000 : UInt32))) ||| (0x00000008 : UInt32)

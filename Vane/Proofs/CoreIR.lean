@@ -11,7 +11,7 @@ namespace Vane.Proofs
 open Vane.IR
 
 -- ============================================================================
--- 23. Parameterized SSA TensorIR, Rewriter & Polymorphic evalCore Proofs (C1)
+-- 23. Parameterized SSA TensorIR, Rewriter & Polymorphic evalCore Proofs
 -- ============================================================================
 
 theorem list_nodup_getElem_inj {α : Type} {l : List α} (hnd : l.Nodup)

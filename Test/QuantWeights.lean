@@ -106,7 +106,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
   for tgt in allTargets do
     tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): int8 per-tensor, per-channel, per-channel+ZP, pexp>0, biasShift>0 compile & verify" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
-      let bias32 := mkM5aBias 32
+      let bias32 := mkTestBias 32
       -- per-tensor
       let qPt : Vane.Quant.QuantWeightSpec := {
         format := .int8, codes := mkQuantCodes (32 * 32) 256 1, scales := #[0.0625]
@@ -120,11 +120,11 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       }
       let cPc ← compileConv1x1Quant tgt sh qPc (some bias32) false
       matrixVerify tgt cPc.hwx cPc.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
-      let fComPc ← findM5aTaskRegOffset cPc.hwx cPc.info 0 regNeCommon
+      let fComPc ← findTaskRegOffset cPc.hwx cPc.info 0 regNeCommon
       let wComPc ← readU32LE cPc.hwx fComPc
       if (wComPc &&& ((1 : UInt32) <<< 27)) != 0 then
         throw s!"{tgt.name} 1x1 int8: 0x003c bit 27 (wide3x3) must be 0 on 1x1 conv"
-      let fSbPc ← findM5aTaskRegOffset cPc.hwx cPc.info 0 regScalarBias
+      let fSbPc ← findTaskRegOffset cPc.hwx cPc.info 0 regScalarBias
       let wSbPc ← readU32LE cPc.hwx fSbPc
       if wSbPc != 0 then
         throw s!"{tgt.name} 1x1 int8: expected explicit 0x490c == 0 when biasShift=0, got {toHex wSbPc.toNat}"
@@ -136,11 +136,11 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       }
       let cZp ← compileConv1x1Quant tgt sh qZp (some bias32) false
       matrixVerify tgt cZp.hwx cZp.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
-      let fCfg ← findM5aTaskRegOffset cZp.hwx cZp.info 0 regNeCfg
+      let fCfg ← findTaskRegOffset cZp.hwx cZp.info 0 regNeCfg
       let wCfg ← readU32LE cZp.hwx fCfg
       if (wCfg &&& ((1 : UInt32) <<< 28)) != 0 then
         throw s!"{tgt.name} int8+ZP: 0x4900 bit 28 must be 0 when hasZP=1"
-      let fCom ← findM5aTaskRegOffset cZp.hwx cZp.info 0 regNeCommon
+      let fCom ← findTaskRegOffset cZp.hwx cZp.info 0 regNeCommon
       let wCom ← readU32LE cZp.hwx fCom
       if (wCom &&& ((1 : UInt32) <<< 27)) != 0 then
         throw s!"{tgt.name} int8+ZP: 0x003c bit 27 must be 0 when hasZP=1"
@@ -151,7 +151,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       }
       let cTiny ← compileConv1x1Quant tgt sh qTiny none false
       matrixVerify tgt cTiny.hwx cTiny.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
-      let fSc ← findM5aTaskRegOffset cTiny.hwx cTiny.info 0 regNeScale
+      let fSc ← findTaskRegOffset cTiny.hwx cTiny.info 0 regNeScale
       let wSc ← readU32LE cTiny.hwx fSc
       if (wSc >>> 16) != 2 then
         throw s!"{tgt.name} int8 tiny scale: expected pexp=2 in 0x4910[31:16], got {wSc >>> 16}"
@@ -163,7 +163,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       }
       let cBs1 ← compileConv1x1Quant tgt sh1 qBs1 (some (mkConstBiasBytes 1 1.5)) false
       matrixVerify tgt cBs1.hwx cBs1.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
-      let fSb ← findM5aTaskRegOffset cBs1.hwx cBs1.info 0 regScalarBias
+      let fSb ← findTaskRegOffset cBs1.hwx cBs1.info 0 regScalarBias
       let wSb ← readU32LE cBs1.hwx fSb
       if wSb != 0x00010000 then
         throw s!"{tgt.name} int8 biasShift: expected 0x490c == 0x00010000, got {toHex wSb.toNat}"
@@ -173,7 +173,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     -- 4. Positive H16 & H17: uint8+ZP, int4 (bias, nobias, 3x3 same & valid), uint4+ZP, pal1/2/4/6/8
     tasks := tasks.push (fun () => checkOk s!"m8a ({tgt.name}): uint8+ZP, int4 (1x1/3x3), uint4+ZP, and pal1/pal2/pal4/pal6/pal8 compile & verify" (do
       let sh : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
-      let bias32 := mkM5aBias 32
+      let bias32 := mkTestBias 32
 
       -- uint8 per-channel + ZP
       let qU8 : Vane.Quant.QuantWeightSpec := {
@@ -197,7 +197,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       let q3 : Vane.Quant.QuantWeightSpec := {
         format := .int4, codes := mkQuantCodes (16 * 16 * 9) 16 8, scales := mkQuantScales 16 0.125
       }
-      let c3Same ← compileConv3x3DenseQuant tgt sh3Same q3 (some (mkM5aBias 16)) true
+      let c3Same ← compileConv3x3DenseQuant tgt sh3Same q3 (some (mkTestBias 16)) true
       matrixVerify tgt c3Same.hwx c3Same.sections { total := 1, neConv := 1, neAct := 0, peOp := 0 }
       let expW3 := tgt == .h17
       if c3Same.wide3x3 != expW3 then
@@ -242,7 +242,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
         if i.val < slice0 then ldexp 1.0 (-15) else 0.0625
       runChecks parallel #[
         fun () => do
-          let cWide ← compileLinearQuant tgt 16 256 640 qWide (some (mkM5aBias 640)) 1 true
+          let cWide ← compileLinearQuant tgt 16 256 640 qWide (some (mkTestBias 640)) 1 true
           if cWide.slices.size < 2 then
             throw s!"{tgt.name}: expected wide 256->640 to split into >= 2 slices, got {cWide.slices}"
           if cWide.slices.foldl (· + ·) 0 != 640 then
@@ -255,7 +255,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
             (some (mkConstBiasBytes 640 1.5)) 1 false
           matrixVerify tgt cWideMix.hwx cWideMix.sections { total := cWideMix.slices.size, neConv := cWideMix.slices.size, neAct := 0, peOp := 0 }
           for si in [:cWideMix.slices.size] do
-            let fSbi ← findM5aTaskRegOffset cWideMix.hwx cWideMix.info si regScalarBias
+            let fSbi ← findTaskRegOffset cWideMix.hwx cWideMix.info si regScalarBias
             let wSbi ← readU32LE cWideMix.hwx fSbi
             if wSbi != 0x00010000 then
               throw s!"{tgt.name}: mixed-biasShift SOK slice {si} expected shared 0x490c=0x00010000, got {toHex wSbi.toNat}"
@@ -272,18 +272,18 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
             ]
           }
           matrixVerify tgt gMixSeq.hwx gMixSeq.sections { total := 2, neConv := 2, neAct := 0, peOp := 0 }
-          let fSb0 ← findM5aTaskRegOffset gMixSeq.hwx gMixSeq.info 0 regScalarBias
+          let fSb0 ← findTaskRegOffset gMixSeq.hwx gMixSeq.info 0 regScalarBias
           let wSb0 ← readU32LE gMixSeq.hwx fSb0
           if wSb0 != 0x00010000 then
             throw s!"{tgt.name}: mixed-biasShift layer 0 expected 0x490c=0x00010000, got {toHex wSb0.toNat}"
-          let fSb1 ← findM5aTaskRegOffset gMixSeq.hwx gMixSeq.info 1 regScalarBias
+          let fSb1 ← findTaskRegOffset gMixSeq.hwx gMixSeq.info 1 regScalarBias
           let wSb1 ← readU32LE gMixSeq.hwx fSb1
           if wSb1 != 0 then
             throw s!"{tgt.name}: mixed-biasShift layer 1 expected explicit 0x490c=0, got {toHex wSb1.toNat}",
         -- Check compression ratios on 256->256 linear (compile 4 formats in parallel)
         fun () => do
           let compTasks : Array (Task (Except String Nat)) := #[
-            fun () => do pure (← compileLinear tgt 16 256 256 (mkM5aW1x1 256 256 1) none 1 false).kernelBytes,
+            fun () => do pure (← compileLinear tgt 16 256 256 (mkTestW1x1 256 256 1) none 1 false).kernelBytes,
             fun () => do pure (← compileLinearQuant tgt 16 256 256 {
               format := .int8, codes := mkQuantCodes (256 * 256) 256 1, scales := mkQuantScales 256 0.0625
             } none 1 false).kernelBytes,
@@ -320,9 +320,9 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
         defaultPlacement := .auto
         inputs := #[{ name := "x", shape := { c := 16, h := 8, w := 16 } }]
         nodes := #[
-          { id := "c1", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same ByteArray.empty (some (mkM5aBias 16)) .relu (some qC1) },
-          { id := "c2", inputs := #["c1"], op := .conv1x1 16 16 ByteArray.empty (some (mkM5aBias 16)) .none (some qC2) },
-          { id := "c3", inputs := #["c2"], op := .linear 16 16 ByteArray.empty (some (mkM5aBias 16)) .none (some qC3) },
+          { id := "c1", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same ByteArray.empty (some (mkTestBias 16)) .relu (some qC1) },
+          { id := "c2", inputs := #["c1"], op := .conv1x1 16 16 ByteArray.empty (some (mkTestBias 16)) .none (some qC2) },
+          { id := "c3", inputs := #["c2"], op := .linear 16 16 ByteArray.empty (some (mkTestBias 16)) .none (some qC3) },
           { id := "out", inputs := #["c3", "x"], op := .pe2 .add false }
         ]
       }
@@ -335,26 +335,26 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
   let shBase : Conv1x1Shape := { h := 8, w := 16, cin := 32, cout := 32 }
   let baseI8H17T ← spawnFixture parallel "baseI8H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 1, scales := mkQuantScales 32 0.0625
-    } (some (mkM5aBias 32)) false
+    } (some (mkTestBias 32)) false
   let baseI8PtH17T ← spawnFixture parallel "baseI8PtH17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 2, scales := #[0.0625]
-    } (some (mkM5aBias 32)) false
+    } (some (mkTestBias 32)) false
   let baseI8ZpH17T ← spawnFixture parallel "baseI8ZpH17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 3,
       scales := mkQuantScales 32 0.0625, zeroPoints := some (mkQuantZps 32 64)
-    } (some (mkM5aBias 32)) false
+    } (some (mkTestBias 32)) false
   let baseI8H16T ← spawnFixture parallel "baseI8H16" fun () => compileConv1x1Quant .h16 shBase {
       format := .int8, codes := mkQuantCodes (32 * 32) 256 4, scales := mkQuantScales 32 0.0625
-    } (some (mkM5aBias 32)) false
+    } (some (mkTestBias 32)) false
   let baseI4H17T ← spawnFixture parallel "baseI4H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .int4, codes := mkQuantCodes (32 * 32) 16 5, scales := mkQuantScales 32 0.125
-    } (some (mkM5aBias 32)) false
+    } (some (mkTestBias 32)) false
   let baseU4H17T ← spawnFixture parallel "baseU4H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .uint4, codes := mkQuantCodes (32 * 32) 16 6, scales := mkQuantScales 32 0.125
     } none false
   let basePal4H17T ← spawnFixture parallel "basePal4H17" fun () => compileConv1x1Quant .h17 shBase {
       format := .pal 4, codes := mkQuantCodes (32 * 32) 16 7, palette := mkQuantPalette 4
-    } (some (mkM5aBias 32)) false
+    } (some (mkTestBias 32)) false
   let baseBsH17T ← spawnFixture parallel "baseBsH17" fun () => compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .int8, codes := mkQuantCodes 32 256 8, scales := #[ldexp 1.0 (-15)]
     } (some (mkConstBiasBytes 1 1.5)) false
@@ -394,61 +394,61 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
 
   -- Tamper 1a: Illegal (wKind, wWidth) = 0x31
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: illegal (wKind=1, wWidth=3) 0x31 in 0x4900 rejected" (do
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg 0x10000031
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg 0x10000031
   ) "illegal weight format in neCfg (wKind=1, wWidth=3)")
 
   -- Tamper 1b: Illegal wKind = 7
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: illegal wKind=7 in 0x4900 rejected" (do
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg 0x10000087
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg 0x10000087
   ) "illegal weight format in neCfg (wKind=7, wWidth=8)")
 
   -- Tamper 1c: sparse = 1 on quantized int8 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: sparse=1 on quantized int8 rejected" (do
-    let fCfg ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeCfg
+    let fCfg ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeCfg
     let orig ← readU32LE baseI8H17.hwx fCfg
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 8))
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 8))
   ) "neCfg sparse=1 is forbidden for quantized weights")
 
   -- Tamper 2: H17 0x4900 bit 28 left set when hasZP = 1
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: H17 0x4900 bit 28 set with hasZP=1 rejected" (do
-    let fCfg ← findM5aTaskRegOffset baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCfg
+    let fCfg ← findTaskRegOffset baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCfg
     let orig ← readU32LE baseI8ZpH17.hwx fCfg
-    tamperM5aTaskReg baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 28))
+    tamperTaskReg baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 28))
   ) "H17 quantized neCfg bit 28 (h17Flag=1) != expected 0")
 
   -- Tamper 3: H16 0x4900 bit 28 erroneously set
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: H16 0x4900 bit 28 set rejected" (do
-    let fCfg ← findM5aTaskRegOffset baseI8H16.hwx baseI8H16.info 0 regNeCfg
+    let fCfg ← findTaskRegOffset baseI8H16.hwx baseI8H16.info 0 regNeCfg
     let orig ← readU32LE baseI8H16.hwx fCfg
-    tamperM5aTaskReg baseI8H16.hwx baseI8H16.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 28))
+    tamperTaskReg baseI8H16.hwx baseI8H16.info 0 regNeCfg (orig ||| ((1 : UInt32) <<< 28))
   ) "H16 neCfg bit 28 (h17Flag) must be 0")
 
   -- Tamper 4a: hasZP = 1 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: hasZP=1 on pal4 rejected" (do
-    let fCfg ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeCfg
+    let fCfg ← findTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeCfg
     let orig ← readU32LE basePal4H17.hwx fCfg
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeCfg ((orig &&& (~~~((1 : UInt32) <<< 28))) ||| ((1 : UInt32) <<< 24))
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regNeCfg ((orig &&& (~~~((1 : UInt32) <<< 28))) ||| ((1 : UInt32) <<< 24))
   ) "neCfg hasZeroPoint=1 is forbidden for fp16 and palette weights")
 
   -- Tamper 4b: 0x003c bit 27 set on H17 quantized conv1x1 (without ZP) rejected (live H17 quarantine guard!)
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 (wide3x3=1) on H17 quantized conv1x1 rejected" (do
-    let fCom ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeCommon
+    let fCom ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeCommon
     let orig ← readU32LE baseI8H17.hwx fCom
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon wide3x3=1 must be 0 for 1x1 conv")
 
   -- Tamper 4c: 0x003c bit 27 set on H16 quantized conv3x3 rejected
   let baseI43x3H16 ← match compileConv3x3DenseQuant .h16
       { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
       { format := .int4, codes := mkQuantCodes (16 * 16 * 9) 16 11, scales := mkQuantScales 16 0.125 }
-      (some (mkM5aBias 16)) false with
+      (some (mkTestBias 16)) false with
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseI43x3H16 setup failed: {e}")
 
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 (wide3x3=1) on H16 quantized conv3x3 rejected" (do
-    let fCom ← findM5aTaskRegOffset baseI43x3H16.hwx baseI43x3H16.info 0 regNeCommon
+    let fCom ← findTaskRegOffset baseI43x3H16.hwx baseI43x3H16.info 0 regNeCommon
     let orig ← readU32LE baseI43x3H16.hwx fCom
-    tamperM5aTaskReg baseI43x3H16.hwx baseI43x3H16.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
+    tamperTaskReg baseI43x3H16.hwx baseI43x3H16.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon wide3x3=1 is illegal on h16")
 
   -- Tamper 4d: 0x003c bit 27 left set on H17 3x3 with hasZP = 1 rejected
@@ -456,14 +456,14 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
       { mode := .dense, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
       { format := .int8, codes := mkQuantCodes (16 * 16 * 9) 256 12,
         scales := mkQuantScales 16 0.0625, zeroPoints := some (mkQuantZps 16 64) }
-      (some (mkM5aBias 16)) false with
+      (some (mkTestBias 16)) false with
     | .ok c => pure c
     | .error e => throw (IO.userError s!"baseI8Zp3x3H17 setup failed: {e}")
 
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on H17 3x3 with hasZP=1 rejected" (do
-    let fCom ← findM5aTaskRegOffset baseI8Zp3x3H17.hwx baseI8Zp3x3H17.info 0 regNeCommon
+    let fCom ← findTaskRegOffset baseI8Zp3x3H17.hwx baseI8Zp3x3H17.info 0 regNeCommon
     let orig ← readU32LE baseI8Zp3x3H17.hwx fCom
-    tamperM5aTaskReg baseI8Zp3x3H17.hwx baseI8Zp3x3H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
+    tamperTaskReg baseI8Zp3x3H17.hwx baseI8Zp3x3H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon bit 27 must be 0 when hasZeroPoint=true")
 
   -- Tamper 4e: 0x003c bit 27 left set on H17 unsigned uint4 3x3 rejected
@@ -475,53 +475,53 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     | .error e => throw (IO.userError s!"baseU43x3H17 setup failed: {e}")
 
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on H17 unsigned uint4 3x3 rejected" (do
-    let fCom ← findM5aTaskRegOffset baseU43x3H17.hwx baseU43x3H17.info 0 regNeCommon
+    let fCom ← findTaskRegOffset baseU43x3H17.hwx baseU43x3H17.info 0 regNeCommon
     let orig ← readU32LE baseU43x3H17.hwx fCom
-    tamperM5aTaskReg baseU43x3H17.hwx baseU43x3H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
+    tamperTaskReg baseU43x3H17.hwx baseU43x3H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon bit 27 must be 0 when hasZeroPoint=false or unsigned weight kind (wKind=4)")
 
   -- Tamper 4f: 0x003c bit 27 left set on 1x1 with hasZP = 1 or unsigned uint4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on 1x1 with hasZP=1 rejected" (do
-    let fCom ← findM5aTaskRegOffset baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCommon
+    let fCom ← findTaskRegOffset baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCommon
     let orig ← readU32LE baseI8ZpH17.hwx fCom
-    tamperM5aTaskReg baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
+    tamperTaskReg baseI8ZpH17.hwx baseI8ZpH17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon wide3x3=1 must be 0 for 1x1 conv")
 
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x003c bit 27 set on 1x1 unsigned uint4 rejected" (do
-    let fCom ← findM5aTaskRegOffset baseU4H17.hwx baseU4H17.info 0 regNeCommon
+    let fCom ← findTaskRegOffset baseU4H17.hwx baseU4H17.info 0 regNeCommon
     let orig ← readU32LE baseU4H17.hwx fCom
-    tamperM5aTaskReg baseU4H17.hwx baseU4H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
+    tamperTaskReg baseU4H17.hwx baseU4H17.info 0 regNeCommon (orig ||| ((1 : UInt32) <<< 27))
   ) "neCommon wide3x3=1 must be 0 for 1x1 conv")
 
   -- Tamper 4g: quantized weights combined with depthwise 3x3 conv rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: quantized int8 on depthwise 3x3 conv rejected" (do
     let cDw ← compileConv3x3 .h17 { mode := .depthwise, h := 8, w := 16, cin := 16, cout := 16, stride := 1, pad := .same }
       (mkTaggedWeights3x3 16 1) none false
-    tamperM5aTaskReg cDw.hwx cDw.info 0 regNeCfg 0x10000081
+    tamperTaskReg cDw.hwx cDw.info 0 regNeCfg 0x10000081
   ) "quantized weights (wKind=1) are only supported for dense convolutions")
 
   -- Tamper 4h: quantized weights combined with stride-2 sparse 3x3 conv rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: quantized int8 on stride-2 sparse 3x3 conv rejected" (do
     let cS2 ← compileConv3x3 .h17 { mode := .dense, h := 12, w := 14, cin := 8, cout := 16, stride := 2, pad := .same }
       (mkTaggedWeights3x3 16 8) none false
-    tamperM5aTaskReg cS2.hwx cS2.info 0 regNeCfg 0x10000081
+    tamperTaskReg cS2.hwx cS2.info 0 regNeCfg 0x10000081
   ) "quantized weights (wKind=1) are not supported for stride-2 sparse convolutions")
 
   -- Tamper 5a0: neOp base20 (bit 20) cleared rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 base20 (bit 20) cleared on quantized int8 rejected" (do
-    let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig &&& (~~~((1 : UInt32) <<< 20)))
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig &&& (~~~((1 : UInt32) <<< 20)))
   ) "neOp base20 (bit 20) must be 1")
 
   -- Tamper 5a1: setting fused LUT bit 17 on an un-LUT'd quantized int8 chunk fails chunk size check
   tasks := tasks.push (fun () => checkOk "m8a neg tamper: 0x4904 fused LUT bit 17 set without 128B LUT in quantized int8 rejected" (do
-    let fSz0 ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 (regChunkSize 0)
+    let fSz0 ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 (regChunkSize 0)
     let origSz0 := (← readU32LE baseI8H17.hwx fSz0).toNat
-    let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
     let expectedSubstr := s!"quantized size {origSz0}B != expected {origSz0 + 128}B"
-    match tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 17)) with
+    match tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 17)) with
     | .ok () => throw "expected verifier rejection, but succeeded"
     | .error e =>
       if (e.splitOn expectedSubstr).length <= 1 then
@@ -531,17 +531,17 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
 
   -- Tamper 5a2: neOp relu=1 && lut=1 simultaneously set on quantized int8 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 relu=1 && lut=1 on quantized int8 rejected" (do
-    let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 17))
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| ((1 : UInt32) <<< 16) ||| ((1 : UInt32) <<< 17))
   ) "neOp cannot enable both relu (bit 16) and lut (bit 17)")
 
   -- Tamper 5a3: pal4 with lut=1 and Inf neScale rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: pal4 fused LUT with Inf neScale rejected" (do
-    let fOp ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
     let orig ← readU32LE basePal4H17.hwx fOp
     let hwx1 ← putU32LE basePal4H17.hwx fOp (orig ||| ((1 : UInt32) <<< 17))
-    let fSc ← findM5aTaskRegOffset hwx1 basePal4H17.info 0 regNeScale
+    let fSc ← findTaskRegOffset hwx1 basePal4H17.info 0 regNeScale
     let hwx2 ← putU32LE hwx1 fSc 0x00007c00
     let badInfo ← validateHwx hwx2
     let _ ← verifyHwxTasks hwx2 badInfo (requireKnownTask := true)
@@ -550,44 +550,44 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
 
   -- Tamper 5a: 0x4904 0x3c00 (unscaled) left set on scaled int8
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 0x3c00 bits set on scaled int8 rejected" (do
-    let fOp ← findM5aTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset baseI8H17.hwx baseI8H17.info 0 regNeOp
     let orig ← readU32LE baseI8H17.hwx fOp
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| 0x00003c00)
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeOp (orig ||| 0x00003c00)
   ) "neOp unscaledBits (0xf) must be 0 for scaled integer weights")
 
   -- Tamper 5b: 0x4904 perLaneScale=1 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 perLaneScale=1 on pal4 rejected" (do
-    let fOp ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
     let orig ← readU32LE basePal4H17.hwx fOp
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeOp (orig ||| 0x00004000)
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regNeOp (orig ||| 0x00004000)
   ) "neOp perLaneScale (bit 14) must be 0 for fp16 and palette weights")
 
   -- Tamper 5c: 0x4904 unscaled bits cleared on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4904 unscaled bits cleared on pal4 rejected" (do
-    let fOp ← findM5aTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
+    let fOp ← findTaskRegOffset basePal4H17.hwx basePal4H17.info 0 regNeOp
     let orig ← readU32LE basePal4H17.hwx fOp
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeOp (orig &&& (~~~0x00003c00))
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regNeOp (orig &&& (~~~0x00003c00))
   ) "neOp unscaledBits (0x0) must be 0xf (0x3c00) for fp16 and palette weights")
 
   -- Tamper 6a: 0x4910 non-zero low 16 bits when perLaneScale = 1
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 non-zero low 16 bits with perLaneScale=1 rejected" (do
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeScale 0x00003c00
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeScale 0x00003c00
   ) "neScale low 16 bits (0x3c00) must be 0 when perLaneScale=1")
 
   -- Tamper 6b: 0x4910 zero per-tensor scale rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 zero per-tensor scale rejected" (do
-    tamperM5aTaskReg baseI8PtH17.hwx baseI8PtH17.info 0 regNeScale 0x00000000
+    tamperTaskReg baseI8PtH17.hwx baseI8PtH17.info 0 regNeScale 0x00000000
   ) "per-tensor neScale (0x0) must be a finite positive fp16 value")
 
   -- Tamper 6c: 0x4910 Inf / NaN / negative per-tensor scale rejected
   for (lbl, badVal, hexStr) in #[("+Inf", 0x00007c00, "0x7c00"), ("NaN", 0x00007e00, "0x7e00"), ("negative", 0x0000bc00, "0xbc00")] do
     tasks := tasks.push (fun () => checkQuantTamper s!"m8a neg tamper: 0x4910 {lbl} per-tensor scale rejected" (do
-      tamperM5aTaskReg baseI8PtH17.hwx baseI8PtH17.info 0 regNeScale badVal
+      tamperTaskReg baseI8PtH17.hwx baseI8PtH17.info 0 regNeScale badVal
     ) s!"per-tensor neScale ({hexStr}) must be a finite positive fp16 value")
 
   -- Tamper 6d: 0x4910 pexp = 31 (> 30) rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 pexp=31 (> 30) rejected" (do
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regNeScale ((31 : UInt32) <<< 16)
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regNeScale ((31 : UInt32) <<< 16)
   ) "neScale pexp (31) exceeds maximum 30")
 
   -- Tamper 7a0: Missing 0x490c on quantized int8 rejected (prevents biasShift carry-over!)
@@ -602,17 +602,17 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
 
   -- Tamper 7a: 0x490c biasShift = 16 (> 15) rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c biasShift=16 (> 15) rejected" (do
-    tamperM5aTaskReg baseBsH17.hwx baseBsH17.info 0 regScalarBias ((16 : UInt32) <<< 16)
+    tamperTaskReg baseBsH17.hwx baseBsH17.info 0 regScalarBias ((16 : UInt32) <<< 16)
   ) "scalarBias biasShift (16) exceeds maximum 15")
 
   -- Tamper 7a2: Integer 0x490c low 16 bits != 0 when biasInKernel=1 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=1 on int8 rejected" (do
-    tamperM5aTaskReg baseI8H17.hwx baseI8H17.info 0 regScalarBias 0x00003c00
+    tamperTaskReg baseI8H17.hwx baseI8H17.info 0 regScalarBias 0x00003c00
   ) "scalarBias low 16 bits (0x3c00) must be 0 for quantized weights")
 
   -- Tamper 7a3: Integer 0x490c low 16 bits != 0 when biasInKernel=0 and Cout != 1 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 with biasInKernel=0 and Cout=32 rejected" (do
-    tamperM5aTaskReg baseU4H17.hwx baseU4H17.info 0 regScalarBias 0x00003c00
+    tamperTaskReg baseU4H17.hwx baseU4H17.info 0 regScalarBias 0x00003c00
   ) "scalarBias low 16 bits (0x3c00) must be 0 for quantized weights")
 
   -- Tamper 7a4: Integer 0x490c non-zero low 16 bits when biasInKernel=0 and Cout=1 rejected
@@ -620,27 +620,27 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     let cI8C1 ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .int8, codes := mkQuantCodes 32 256 15, scales := #[0.0625]
     } none false
-    tamperM5aTaskReg cI8C1.hwx cI8C1.info 0 regScalarBias f16QNaN.toUInt32
+    tamperTaskReg cI8C1.hwx cI8C1.info 0 regScalarBias f16QNaN.toUInt32
   ) "scalarBias low 16 bits (0x7e00) must be 0 for quantized weights")
 
   -- Tamper 7b: 0x490c biasShift = 1 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c biasShift=1 on pal4 rejected" (do
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00010000
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00010000
   ) "scalarBias biasShift (1) must be 0 for palette weights")
 
   -- Tamper 7b1: 0x490c low 16 bits != 0 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x490c low 16 bits != 0 on pal4 Cout=32 rejected" (do
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00003c00
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regScalarBias 0x00003c00
   ) "scalarBias low 16 bits (0x3c00) must be 0 for palette weights")
 
   -- Tamper 7c: 0x4910 != 0x3c00 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 != 0x3c00 on pal4 rejected" (do
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeScale 0x00004000
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regNeScale 0x00004000
   ) "!= expected fp16 1.0 (0x3c00) for palette weights")
 
   -- Tamper 7d: 0x4910 pexp = 1 on pal4 rejected
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: 0x4910 pexp=1 on pal4 rejected" (do
-    tamperM5aTaskReg basePal4H17.hwx basePal4H17.info 0 regNeScale 0x00013c00
+    tamperTaskReg basePal4H17.hwx basePal4H17.info 0 regNeScale 0x00013c00
   ) "neScale pexp (1) must be 0 for palette weights")
 
   -- Tamper 8a: Corrupted int4 decode table byte in __KERN_0
@@ -713,7 +713,7 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
     let cPal1 ← compileConv1x1Quant .h17 { h := 8, w := 16, cin := 32, cout := 1 } {
       format := .pal 4, codes := mkQuantCodes 32 16 14, palette := mkQuantPalette 4
     } none false
-    tamperM5aTaskReg cPal1.hwx cPal1.info 0 regScalarBias f16PosInf.toUInt32
+    tamperTaskReg cPal1.hwx cPal1.info 0 regScalarBias f16PosInf.toUInt32
   ) "scalarBias low 16 bits (0x7c00) must be 0 for palette weights")
 
   -- Tamper 8g: Non-zero quantized chunk tail padding byte in __KERN_0 rejected
@@ -731,9 +731,9 @@ public def runQuantWeightsTests (parallel : Bool := true) : IO (Array TestResult
 
   -- Tamper 9: Truncated/mismatched chunkSize[0] on quantized conv
   tasks := tasks.push (fun () => checkQuantTamper "m8a neg tamper: mismatched chunkSize[0] on quantized conv rejected" (do
-    let fSz ← findM5aTaskRegOffset baseI4H17.hwx baseI4H17.info 0 (regChunkSize 0)
+    let fSz ← findTaskRegOffset baseI4H17.hwx baseI4H17.info 0 (regChunkSize 0)
     let orig ← readU32LE baseI4H17.hwx fSz
-    tamperM5aTaskReg baseI4H17.hwx baseI4H17.info 0 (regChunkSize 0) (orig - 64)
+    tamperTaskReg baseI4H17.hwx baseI4H17.info 0 (regChunkSize 0) (orig - 64)
   ) "quantized size")
 
   runTasks parallel tasks

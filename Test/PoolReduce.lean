@@ -151,7 +151,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
         let s ← verifyHwxTasksSummary c.hwx info (requireKnownTask := true)
         if s.nePool != 1 then
           throw s!"{tgt.name}: expected 1 nePool task, got {repr s}"
-        let fTile ← findM5aTaskRegOffset c.hwx info 0 regNeTile
+        let fTile ← findTaskRegOffset c.hwx info 0 regNeTile
         let wTile ← readU32LE c.hwx fTile
         let ocg := (← decodeFieldChecked neTileLayout wTile "ocg").toNat
         if ocg != 0 then
@@ -219,7 +219,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
               { id := "out", inputs := #["x", "inv_rms"], op := .pe2 .mul false }
             ]
           }
-          let sRms ← verifyM5aGraph rms 2
+          let sRms ← verifyCompiledGraph rms 2
           if rms.scratchBytes != 0 || rms.kernelBytes != 0 || sRms.peReduce != 1 || sRms.peOp != 1 then
             throw s!"rms_norm unexpected scratch={rms.scratchBytes} kern={rms.kernelBytes} summary={repr sRms}",
 
@@ -235,7 +235,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
               { id := "out", inputs := #["xc", "inv_std"], op := .pe2 .mul false }
             ]
           }
-          let sLn ← verifyM5aGraph ln 4
+          let sLn ← verifyCompiledGraph ln 4
           if ln.scratchBytes != 0 || ln.kernelBytes != 0 || sLn.peReduce != 2 || sLn.peOp != 2 then
             throw s!"layer_norm unexpected scratch={ln.scratchBytes} kern={ln.kernelBytes} summary={repr sLn}",
 
@@ -253,7 +253,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
               { id := "out", inputs := #["ex", "inv_s"], op := .pe2 .mul false }
             ]
           }
-          let sSm ← verifyM5aGraph sm 6
+          let sSm ← verifyCompiledGraph sm 6
           if sm.scratchBytes != 0 || sSm.peReduce != 2 || sSm.peOp != 3 || sSm.neAct != 1 then
             throw s!"softmax unexpected scratch={sm.scratchBytes} summary={repr sSm}",
 
@@ -270,7 +270,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
               { id := "sum_ex", inputs := #["ex"], op := .reduce .sum { reduceC := true } }
             ]
           }
-          let sCsm ← verifyM5aGraph csm 5
+          let sCsm ← verifyCompiledGraph csm 5
           if csm.scratchBytes != 0 || sCsm.neChannelReduce != 2 || sCsm.peOp != 2 || sCsm.neAct != 1 then
             throw s!"channel-softmax unexpected scratch={csm.scratchBytes} summary={repr sCsm}",
 
@@ -280,15 +280,15 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
             target := tgt, defaultPlacement := .auto
             inputs := #[{ name := "x", shape := { c := 16, h := 16, w := 16 } }]
             nodes := #[
-              { id := "stem", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkM5aW3x3 16 16 false) (some (mkM5aBias 16)) .relu },
+              { id := "stem", inputs := #["x"], op := .conv3x3 .dense 16 16 1 .same (mkTestW3x3 16 16 false) (some (mkTestBias 16)) .relu },
               { id := "pool", inputs := #["stem"], op := .pool .max 3 3 2 2 .same true },
-              { id := "proj", inputs := #["pool"], op := .conv1x1 16 16 (mkM5aW1x1 16 16 3) (some (mkM5aBias 16)) .relu },
+              { id := "proj", inputs := #["pool"], op := .conv1x1 16 16 (mkTestW1x1 16 16 3) (some (mkTestBias 16)) .relu },
               { id := "skip", inputs := #["proj", "pool"], op := .pe2 .add false },
               { id := "gap", inputs := #["skip"], op := .pool .avg 8 8 1 1 .valid true },
-              { id := "head", inputs := #["gap"], op := .conv1x1 16 8 (mkM5aW1x1 16 8 5) (some (mkM5aBias 8)) .none }
+              { id := "head", inputs := #["gap"], op := .conv1x1 16 8 (mkTestW1x1 16 8 5) (some (mkTestBias 8)) .none }
             ]
           }
-          let sRes ← verifyM5aGraph resnet 6
+          let sRes ← verifyCompiledGraph resnet 6
           if resnet.scratchBytes != 0 || sRes.neConv != 3 || sRes.pePool != 1 || sRes.peOp != 1 || sRes.peReduce != 1 then
             throw s!"resnet unexpected scratch={resnet.scratchBytes} summary={repr sRes}"
       ]
@@ -306,7 +306,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
         { id := "out", inputs := #["x", "inv_rms"], op := .pe2 .mul false }
       ]
     }
-    let _ ← verifyM5aGraph bigRms 2
+    let _ ← verifyCompiledGraph bigRms 2
     if bigRms.scratchBytes == 0 then
       throw "expected auto-spill to DRAM when full tensor + broadcast cannot fit th == out.h in 2 MiB L2"
     pure ()
@@ -355,23 +355,23 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"basePePool setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool kh=6 (> 5) rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset basePePool.hwx basePePool.info 0 regConvCfg
+    let fCfg ← findTaskRegOffset basePePool.hwx basePePool.info 0 regConvCfg
     let origCfg ← readU32LE basePePool.hwx fCfg
     -- Replace kh[12:6] with 6
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((6 : UInt32) <<< 6)
-    tamperM5aTaskReg basePePool.hwx basePePool.info 0 regConvCfg badCfg
+    tamperTaskReg basePePool.hwx basePePool.info 0 regConvCfg badCfg
   ) "must be in 1..5")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool illegal 0x4500 opcode rejected by verifier" (do
-    tamperM5aTaskReg basePePool.hwx basePePool.info 0 regPeOp 0x00000005
+    tamperTaskReg basePePool.hwx basePePool.info 0 regPeOp 0x00000005
   ) "illegal PE pool 0x4500")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool 0x4100 cmpFlags mismatch rejected by verifier" (do
-    tamperM5aTaskReg basePePool.hwx basePePool.info 0 regCmpFlags cmpFlagMinValue
+    tamperTaskReg basePePool.hwx basePePool.info 0 regCmpFlags cmpFlagMinValue
   ) "cmpFlags")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE pool L2 overlap (resBase = src1Base) rejected by verifier" (do
-    tamperM5aTaskReg basePePool.hwx basePePool.info 0 regResBase 0
+    tamperTaskReg basePePool.hwx basePePool.info 0 regResBase 0
   ) "overlapping L2")
 
   let baseNeMaxPool ← match compilePool {
@@ -381,17 +381,17 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"baseNeMaxPool setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE pool max_pool s1 k=9 rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg
+    let fCfg ← findTaskRegOffset baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg
     let origCfg ← readU32LE baseNeMaxPool.hwx fCfg
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((9 : UInt32) <<< 6)
-    tamperM5aTaskReg baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg badCfg
+    tamperTaskReg baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg badCfg
   ) "stride-1 max_pool unsupported")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE pool kh=16 (> 15) rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg
+    let fCfg ← findTaskRegOffset baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg
     let origCfg ← readU32LE baseNeMaxPool.hwx fCfg
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((16 : UInt32) <<< 6)
-    tamperM5aTaskReg baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg badCfg
+    tamperTaskReg baseNeMaxPool.hwx baseNeMaxPool.info 0 regConvCfg badCfg
   ) "must be in 1..15")
 
   let baseNeAvgPool ← match compilePool {
@@ -401,10 +401,10 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"baseNeAvgPool setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE pool avg_pool s1 odd k=9 rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset baseNeAvgPool.hwx baseNeAvgPool.info 0 regConvCfg
+    let fCfg ← findTaskRegOffset baseNeAvgPool.hwx baseNeAvgPool.info 0 regConvCfg
     let origCfg ← readU32LE baseNeAvgPool.hwx fCfg
     let badCfg := (origCfg &&& (~~~((0x7f : UInt32) <<< 6))) ||| ((9 : UInt32) <<< 6)
-    tamperM5aTaskReg baseNeAvgPool.hwx baseNeAvgPool.info 0 regConvCfg badCfg
+    tamperTaskReg baseNeAvgPool.hwx baseNeAvgPool.info 0 regConvCfg badCfg
   ) "stride-1 avg_pool unsupported")
 
   let basePeRed ← match compileReduce {
@@ -414,19 +414,19 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"basePeRed setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce mismatched Wout != Win rejected by verifier" (do
-    tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regWout 16
+    tamperTaskReg basePeRed.hwx basePeRed.info 0 regWout 16
   ) "!= input dims")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce illegal 0x4500 opcode rejected by verifier" (do
-    tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regPeOp 0x00000001
+    tamperTaskReg basePeRed.hwx basePeRed.info 0 regPeOp 0x00000001
   ) "illegal PE reduce 0x4500")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce 0x4100 mismatch rejected by verifier" (do
-    tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regCmpFlags cmpFlagMinValue
+    tamperTaskReg basePeRed.hwx basePeRed.info 0 regCmpFlags cmpFlagMinValue
   ) "cmpFlags")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE reduce th > sH rejected by verifier" (do
-    tamperM5aTaskReg basePeRed.hwx basePeRed.info 0 regTH 7
+    tamperTaskReg basePeRed.hwx basePeRed.info 0 regTH 7
   ) "tileHeight=7 out of range")
 
   let baseNeChanRed ← match compileReduce {
@@ -436,15 +436,15 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"baseNeChanRed setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE channel reduce Cout != 1 rejected by verifier" (do
-    tamperM5aTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regCout 2
+    tamperTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regCout 2
   ) "requires Cout=1")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE channel reduce 0x0030 != (Cin << 16) rejected by verifier" (do
-    tamperM5aTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regDwGroups ((17 : UInt32) <<< 16)
+    tamperTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regDwGroups ((17 : UInt32) <<< 16)
   ) "chanCount=17 != Cin=16")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE channel reduce unknown 0x4904 rejected by verifier" (do
-    tamperM5aTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regNeOp 0x00103c0f
+    tamperTaskReg baseNeChanRed.hwx baseNeChanRed.info 0 regNeOp 0x00103c0f
   ) "unknown NE channel reduce neOp")
 
   -- Reject L2-resident PE2 broadcast consumer when th < outH
@@ -460,8 +460,8 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"baseL2Bcast setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: L2-resident PE2 broadcast consumer with th < outH rejected by verifier" (do
-    let fTh ← findM5aTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regTH
-    let fTile ← findM5aTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regPeTile
+    let fTh ← findTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regTH
+    let fTile ← findTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regPeTile
     let origTile ← readU32LE baseL2Bcast.hwx fTile
     let k := (origTile &&& 0xf).toNat
     let newTh := 4
@@ -490,7 +490,7 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
       inputs := #[{ name := "x", shape := { c := 8, h := 6, w := 32 } }]
       nodes := #[
         { id := "mu", inputs := #["x"], op := .reduce .mean { reduceW := true } },
-        { id := "proj", inputs := #["mu"], op := .conv1x1 8 8 (mkM5aW1x1 8 8 1) none .none }
+        { id := "proj", inputs := #["mu"], op := .conv1x1 8 8 (mkTestW1x1 8 8 1) none .none }
       ]
     }
   let baseRedToPe1DramT ← spawnFixture parallel "baseRedToPe1Dram" fun () => Vane.Graph.compileGraph {
@@ -517,44 +517,44 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
           { id := "out", inputs := #["xc", "inv_std"], op := .pe2 .mul false }
         ]
       }
-      let s ← verifyM5aGraph lnDram 4
+      let s ← verifyCompiledGraph lnDram 4
       if s.peReduce != 2 || s.peOp != 2 || lnDram.scratchBytes == 0 then
         throw s!"{tgt.name} lnDram unexpected summary={repr s} scratch={lnDram.scratchBytes}"
       -- Task 1 (xc): src2Dep reads task 0 (BatchN=6 > 1) -> depKind=1; src1Cfg sets bit 22 (srcStageAhead)
-      let w1s2 ← readU32LE lnDram.hwx (← findM5aTaskRegOffset lnDram.hwx lnDram.info 1 regSrc2Dep)
+      let w1s2 ← readU32LE lnDram.hwx (← findTaskRegOffset lnDram.hwx lnDram.info 1 regSrc2Dep)
       let dk1s2 ← decodeFieldChecked (srcDepMultiLayout "src2Dep") w1s2 "depKind"
       if dk1s2 != 1 then
         throw s!"{tgt.name} lnDram task 1 src2Dep depKind={dk1s2} != 1"
-      let w1c1 ← readU32LE lnDram.hwx (← findM5aTaskRegOffset lnDram.hwx lnDram.info 1 regSrc1Cfg)
+      let w1c1 ← readU32LE lnDram.hwx (← findTaskRegOffset lnDram.hwx lnDram.info 1 regSrc1Cfg)
       if (w1c1 &&& cfgBitWaitPe22) == 0 then
         throw s!"{tgt.name} lnDram task 1 src1Cfg {toHex w1c1.toNat} missing bit 22 (waitPe22 for srcStageAhead)"
       -- Task 2 (inv_std): multi-batch (BatchN=6 > 1) consumer reading scratch -> depKind=1
-      let w2s1 ← readU32LE lnDram.hwx (← findM5aTaskRegOffset lnDram.hwx lnDram.info 2 regSrc1Dep)
+      let w2s1 ← readU32LE lnDram.hwx (← findTaskRegOffset lnDram.hwx lnDram.info 2 regSrc1Dep)
       let dk2s1 ← decodeFieldChecked (srcDepMultiLayout "src1Dep") w2s1 "depKind"
       if dk2s1 != 1 then
         throw s!"{tgt.name} lnDram task 2 src1Dep depKind={dk2s1} != 1"
       -- Task 3 (out): src1Dep reads task 1 (BatchN=1) -> depKind=2; src2Dep reads task 2 (BatchN=6 > 1) -> depKind=1; src1Cfg sets bit 22
-      let w3s1 ← readU32LE lnDram.hwx (← findM5aTaskRegOffset lnDram.hwx lnDram.info 3 regSrc1Dep)
+      let w3s1 ← readU32LE lnDram.hwx (← findTaskRegOffset lnDram.hwx lnDram.info 3 regSrc1Dep)
       let dk3s1 ← decodeFieldChecked (srcDepMultiLayout "src1Dep") w3s1 "depKind"
       if dk3s1 != 2 then
         throw s!"{tgt.name} lnDram task 3 src1Dep depKind={dk3s1} != 2"
-      let w3s2 ← readU32LE lnDram.hwx (← findM5aTaskRegOffset lnDram.hwx lnDram.info 3 regSrc2Dep)
+      let w3s2 ← readU32LE lnDram.hwx (← findTaskRegOffset lnDram.hwx lnDram.info 3 regSrc2Dep)
       let dk3s2 ← decodeFieldChecked (srcDepMultiLayout "src2Dep") w3s2 "depKind"
       if dk3s2 != 1 then
         throw s!"{tgt.name} lnDram task 3 src2Dep depKind={dk3s2} != 1"
-      let w3c1 ← readU32LE lnDram.hwx (← findM5aTaskRegOffset lnDram.hwx lnDram.info 3 regSrc1Cfg)
+      let w3c1 ← readU32LE lnDram.hwx (← findTaskRegOffset lnDram.hwx lnDram.info 3 regSrc1Cfg)
       if (w3c1 &&& cfgBitWaitPe22) == 0 then
         throw s!"{tgt.name} lnDram task 3 src1Cfg {toHex w3c1.toNat} missing bit 22 (waitPe22 for srcStageAhead)"
     -- Also verify NE consumer (peReduce(w) -> DRAM -> neConv1x1) emits depKind=1, depDist=0
-    let _ ← verifyM5aGraph baseRedToNeDram 2
-    let wNe ← readU32LE baseRedToNeDram.hwx (← findM5aTaskRegOffset baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep)
+    let _ ← verifyCompiledGraph baseRedToNeDram 2
+    let wNe ← readU32LE baseRedToNeDram.hwx (← findTaskRegOffset baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep)
     let dkNe ← decodeFieldChecked (srcDepMultiLayout "src1Dep") wNe "depKind"
     let ddNe ← decodeFieldChecked (srcDepMultiLayout "src1Dep") wNe "depDist"
     if dkNe != 1 || ddNe != 0 then
       throw s!"peReduce(w)->neConv1x1 DRAM task 1 src1Dep expected (depKind=1, depDist=0), got ({dkNe}, {ddNe})"
     -- Also verify PE src1 consumer (peReduce(w) -> DRAM -> pe1) emits depKind=1
-    let _ ← verifyM5aGraph baseRedToPe1Dram 2
-    let wPe1 ← readU32LE baseRedToPe1Dram.hwx (← findM5aTaskRegOffset baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep)
+    let _ ← verifyCompiledGraph baseRedToPe1Dram 2
+    let wPe1 ← readU32LE baseRedToPe1Dram.hwx (← findTaskRegOffset baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep)
     let dkPe1 ← decodeFieldChecked (srcDepMultiLayout "src1Dep") wPe1 "depKind"
     if dkPe1 != 1 then
       throw s!"peReduce(w)->pe1 DRAM task 1 src1Dep expected depKind=1, got {dkPe1}"
@@ -562,17 +562,17 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
   ))
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: clearing PE src1Cfg bit 22 when src1Stage overlaps prior PE resStage rejected ([srcStageAhead])" (do
-    let fCfg1 ← findM5aTaskRegOffset baseLnDram.hwx baseLnDram.info 1 regSrc1Cfg
+    let fCfg1 ← findTaskRegOffset baseLnDram.hwx baseLnDram.info 1 regSrc1Cfg
     let origCfg1 ← readU32LE baseLnDram.hwx fCfg1
     let stripped := origCfg1 &&& (~~~cfgBitWaitPe22)
-    tamperM5aTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc1Cfg stripped
+    tamperTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc1Cfg stripped
   ) "[srcStageAhead]")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE src2Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
-    let fDep ← findM5aTaskRegOffset baseLnDram.hwx baseLnDram.info 1 regSrc2Dep
+    let fDep ← findTaskRegOffset baseLnDram.hwx baseLnDram.info 1 regSrc2Dep
     let origDep ← readU32LE baseLnDram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
-    tamperM5aTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc2Dep badDep
+    tamperTaskReg baseLnDram.hwx baseLnDram.info 1 regSrc2Dep badDep
   ) "[multiBatchRaw]")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE non-compute src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected (S5)" (do
@@ -584,24 +584,24 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
         { id := "act", inputs := #["mu"], op := .lut .relu }
       ]
     }
-    let fDep ← findM5aTaskRegOffset gRelu.hwx gRelu.info 1 regSrc1Dep
+    let fDep ← findTaskRegOffset gRelu.hwx gRelu.info 1 regSrc1Dep
     let origDep ← readU32LE gRelu.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
-    tamperM5aTaskReg gRelu.hwx gRelu.info 1 regSrc1Dep badDep
+    tamperTaskReg gRelu.hwx gRelu.info 1 regSrc1Dep badDep
   ) "S5")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: NE compute src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected (S5)" (do
-    let fDep ← findM5aTaskRegOffset baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep
+    let fDep ← findTaskRegOffset baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep
     let origDep ← readU32LE baseRedToNeDram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
-    tamperM5aTaskReg baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep badDep
+    tamperTaskReg baseRedToNeDram.hwx baseRedToNeDram.info 1 regSrc1Dep badDep
   ) "S5")
 
   tasks := tasks.push (fun () => checkErr "m5b neg tamper: PE src1Dep reading BatchN>1 peReduce scratch with depKind=2 rejected ([multiBatchRaw])" (do
-    let fDep ← findM5aTaskRegOffset baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep
+    let fDep ← findTaskRegOffset baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep
     let origDep ← readU32LE baseRedToPe1Dram.hwx fDep
     let badDep := (origDep &&& (~~~((0x3 : UInt32) <<< 28))) ||| ((2 : UInt32) <<< 28)
-    tamperM5aTaskReg baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep badDep
+    tamperTaskReg baseRedToPe1Dram.hwx baseRedToPe1Dram.info 1 regSrc1Dep badDep
   ) "[multiBatchRaw]")
 
   -- 10. [M2] Additional negative verifier tamper tests (H16 staged PE pool direct=1, peReduce 4D DMA OOB, L2 PE2 broadcast handoff)
@@ -613,8 +613,8 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"baseStagedPePoolH16 setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: H16 multi-strip k=5 pePool resCfg/resDep direct=1 rejected by verifier" (do
-    let fCfg ← findM5aTaskRegOffset baseStagedPePoolH16.hwx baseStagedPePoolH16.info 0 regResCfg
-    let fDep ← findM5aTaskRegOffset baseStagedPePoolH16.hwx baseStagedPePoolH16.info 0 regResDep
+    let fCfg ← findTaskRegOffset baseStagedPePoolH16.hwx baseStagedPePoolH16.info 0 regResCfg
+    let fDep ← findTaskRegOffset baseStagedPePoolH16.hwx baseStagedPePoolH16.info 0 regResDep
     let origCfg ← readU32LE baseStagedPePoolH16.hwx fCfg
     let origDep ← readU32LE baseStagedPePoolH16.hwx fDep
     let h1 ← putU32LE baseStagedPePoolH16.hwx fCfg (origCfg ||| ((1 : UInt32) <<< 3))
@@ -639,21 +639,21 @@ public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) 
     | .error e => throw (IO.userError s!"basePeRed4dW setup failed: {e}")
 
   tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: peReduce input 4D DMA stride (sD>1 0x4d20) inflated past input surface capacity rejected" (do
-    let fD ← findM5aTaskRegOffset basePeRed4dChw.hwx basePeRed4dChw.info 0 regSrc1DmaDStride
+    let fD ← findTaskRegOffset basePeRed4dChw.hwx basePeRed4dChw.info 0 regSrc1DmaDStride
     let origD ← readU32LE basePeRed4dChw.hwx fD
-    tamperM5aTaskReg basePeRed4dChw.hwx basePeRed4dChw.info 0 regSrc1DmaDStride (origD + 0x10000)
+    tamperTaskReg basePeRed4dChw.hwx basePeRed4dChw.info 0 regSrc1DmaDStride (origD + 0x10000)
   ) "exceeds")
 
   tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: peReduce output 4D DMA stride (sN>1 0x511c) inflated past output surface capacity rejected" (do
-    let fN ← findM5aTaskRegOffset basePeRed4dW.hwx basePeRed4dW.info 0 regResDmaNStride
+    let fN ← findTaskRegOffset basePeRed4dW.hwx basePeRed4dW.info 0 regResDmaNStride
     let origN ← readU32LE basePeRed4dW.hwx fN
-    tamperM5aTaskReg basePeRed4dW.hwx basePeRed4dW.info 0 regResDmaNStride (origN + 0x10000)
+    tamperTaskReg basePeRed4dW.hwx basePeRed4dW.info 0 regResDmaNStride (origN + 0x10000)
   ) "exceeds")
 
   tasks := tasks.push (fun () => checkErr "m5b [M2] neg tamper: L2-resident PE2 broadcast src2Cfg setting L2 handoff bit rejected by verifier" (do
-    let fCfg2 ← findM5aTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regSrc2Cfg
+    let fCfg2 ← findTaskRegOffset baseL2Bcast.hwx baseL2Bcast.info 1 regSrc2Cfg
     let origCfg2 ← readU32LE baseL2Bcast.hwx fCfg2
-    tamperM5aTaskReg baseL2Bcast.hwx baseL2Bcast.info 1 regSrc2Cfg (origCfg2 ||| cfgBitHandoffPe)
+    tamperTaskReg baseL2Bcast.hwx baseL2Bcast.info 1 regSrc2Cfg (origCfg2 ||| cfgBitHandoffPe)
   ) "must use whole-task wait, not L2 handoff")
 
   runTasks parallel tasks
