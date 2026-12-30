@@ -1,6 +1,5 @@
 module
 
-public import Vane.Backend.SyncAndEmit
 public import Vane.Spec.CoreFp16Sem
 import Test.Harness
 import Vane.Backend.ChannelSplit
@@ -9,6 +8,8 @@ import Vane.Backend.MemoryPlan
 import Vane.IR.Passes.ViewSimplify
 import Vane.Spec.MachineMicroOp
 import Vane.Backend.Cascade
+public import Vane.Backend.SyncAndEmit.Types
+import Vane.Backend.SyncAndEmit
 
 public section
 

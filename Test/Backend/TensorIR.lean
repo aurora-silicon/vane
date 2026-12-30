@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Vane.IR.Pipeline
 import Vane.Backend.LayoutSelect
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16

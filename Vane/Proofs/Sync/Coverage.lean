@@ -1,10 +1,9 @@
 module
 
-public import Vane.Backend.SyncAndEmit
 import all Vane.Verify
-import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.DmaView
 public import Vane.Proofs.Sync.Basic
+public import Vane.Backend.SyncAndEmit.Sync
 
 public section
 

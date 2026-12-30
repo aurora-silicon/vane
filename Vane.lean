@@ -18,6 +18,8 @@ public import Vane.Cli.Inspect
 public import Vane.Pe
 public import Vane.Lut
 public import Vane.Pool
+public import Vane.Pool.Tiling
+public import Vane.Pool.Emit
 public import Vane.Conv
 public import Vane.View
 public import Vane.Matmul
@@ -42,6 +44,9 @@ public import Vane.Backend.LayoutSelect
 public import Vane.Backend.ValidateCoreToAne
 public import Vane.Backend.ChannelSplit
 public import Vane.Backend.Cascade
+public import Vane.Backend.MemoryPlan.TilePlan
+public import Vane.Backend.MemoryPlan.Prep
+public import Vane.Backend.MemoryPlan.Build
 public import Vane.Backend.MemoryPlan
 public import Vane.Backend.ValidatePe
 public import Vane.Backend.ValidateNeAct
@@ -49,8 +54,13 @@ public import Vane.Backend.ValidateDag
 public import Vane.Backend.Validate2DStripDag
 public import Vane.Backend.ValidateStripDag
 public import Vane.Backend.ValidateWStripDag
+public import Vane.Backend.SyncAndEmit.Types
+public import Vane.Backend.SyncAndEmit.Sync
+public import Vane.Backend.SyncAndEmit.Emit
 public import Vane.Backend.SyncAndEmit
 public import Vane.Backend.Partition
+public import Vane.Backend.SpatialTile.Analysis
+public import Vane.Backend.SpatialTile.Plan
 public import Vane.Backend.SpatialTile
 public import Vane.VerifyTile
 public import Vane.VerifyChain

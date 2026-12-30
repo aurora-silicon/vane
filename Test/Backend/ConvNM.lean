@@ -3,6 +3,7 @@ module
 public import Test.Harness
 import Vane.Backend.LayoutSelect
 import Vane.IR.Passes.DecomposeConv
+import Vane.Backend.SyncAndEmit
 
 namespace ConvNMTests
 

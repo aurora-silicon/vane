@@ -1,11 +1,10 @@
 module
 
-public import Vane.Backend.SyncAndEmit
 import all Vane.Verify
-import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
 public import Vane.Proofs.Sync.Basic
 import Vane.Proofs.Verify.Basic
+public import Vane.Backend.SyncAndEmit.Sync
 
 public section
 

@@ -6,6 +6,7 @@ import Vane.Backend.LayoutSelect
 import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
 import Vane.Backend.ValidateWStripDag
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.TaskStream

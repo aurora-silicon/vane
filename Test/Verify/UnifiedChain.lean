@@ -4,6 +4,7 @@ public import Test.Harness
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 import Vane.Cli.Emit
+import Vane.Backend.SyncAndEmit
 
 open Lean (Json)
 open Vane.Binary

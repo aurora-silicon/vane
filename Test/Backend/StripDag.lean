@@ -5,6 +5,7 @@ import Vane.IR.Passes.ViewSimplify
 import Vane.Backend.LayoutSelect
 import Vane.Backend.MemoryPlan
 import Vane.Backend.ValidateStripDag
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16

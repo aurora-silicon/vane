@@ -1,7 +1,6 @@
 module
 
 import all Vane.Verify
-import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Sync.Converged
 public import Vane.Proofs.Sync.StepBasics
 

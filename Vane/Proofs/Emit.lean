@@ -1,12 +1,11 @@
 module
 
-public import Vane.Backend.SyncAndEmit
-import all Vane.Pe
 import all Vane.Pool
+import all Vane.Pe
 import all Vane.View
-import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.WordLayout
+public import Vane.Backend.SyncAndEmit.Emit
 
 public section
 

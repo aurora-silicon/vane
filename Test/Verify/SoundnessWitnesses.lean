@@ -3,7 +3,8 @@ module
 public import Test.Harness
 import Vane.Backend.ChannelSplit
 import Vane.Backend.Cascade
-import Vane.Backend.MemoryPlan
+import Vane.Backend.MemoryPlan.TilePlan
+import Vane.Backend.SyncAndEmit.Sync
 
 -- ============================================================================
 -- Milestone C3: Compiler-to-Verifier Soundness Witnesses

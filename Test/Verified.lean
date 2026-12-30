@@ -13,6 +13,7 @@ public import Test.Verified.QuantWeights
 public import Test.Verified.QuantLut
 public import Test.Verified.WStripBroadcast
 import Vane.Backend.LayoutSelect
+import Vane.Backend.SyncAndEmit
 import Vane.Frontend.Lower
 
 open Vane.Binary

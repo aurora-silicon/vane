@@ -4,6 +4,7 @@ public import Test.Harness
 import Vane.Backend.LayoutSelect
 import Vane.Backend.Cascade
 import Vane.Backend.MemoryPlan
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16

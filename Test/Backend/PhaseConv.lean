@@ -5,6 +5,7 @@ import Test.Verified.Common
 import Vane.Backend.LayoutSelect
 import Vane.IR.Validate
 import Vane.Spec.MachineMicroOp
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.TaskStream

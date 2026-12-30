@@ -5,6 +5,7 @@ import Lean.Data.Json.Parser
 public import Test.Harness
 import Vane.Backend.SpatialTile
 import Vane.Spec.Machine
+import Vane.Backend.SyncAndEmit
 
 open Lean (Json)
 open Vane.Binary

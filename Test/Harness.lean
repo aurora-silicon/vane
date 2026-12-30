@@ -2,6 +2,8 @@ module
 
 public import Vane.Graph
 public import Vane.Frontend.Onnx
+import Vane.Backend.SyncAndEmit
+public import Vane.Pool.Emit
 
 public section
 
