@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.Elf.Llm.StepRules
+import Vane.Proofs.Elf.Core.LeafMem
 import all Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.ServerStepComb
 import all Vane.Proofs.Elf.Core.VaneSep
@@ -36,97 +37,73 @@ open AtomSep.IPM
 public section
 
 -- ============================================================================
--- 0. Shared Memory & Register Preservation Helpers
+-- 0. Memory Frame & Address Preservation Helpers (Delegating to `Core.LeafMem`)
 -- ============================================================================
 
-/-- Memory frame preservation predicate across any leaf/host write sequence. -/
 abbrev MemFramePreserved (m m' : Arm64.Memory) : Prop :=
   m.KeepsFrozen m' ∧
   (∀ a, m'.perm a = m.perm a) ∧
   (∀ a, m.metaReadable a = true → m'.metaReadable a = true)
 
 theorem MemFramePreserved.refl (m : Arm64.Memory) : MemFramePreserved m m :=
-  ⟨keepsFrozen_refl m, fun _ => rfl, fun _ h => h⟩
+  Core.LeafMem.MemFramePreserved.refl m
 
 theorem MemFramePreserved.trans {m1 m2 m3 : Arm64.Memory}
-    (h12 : MemFramePreserved m1 m2) (h23 : MemFramePreserved m2 m3) :
-    MemFramePreserved m1 m3 :=
-  ⟨keepsFrozen_trans h12.1 h23.1, fun a => (h23.2.1 a).trans (h12.2.1 a),
-   fun a hm => h23.2.2 a (h12.2.2 a hm)⟩
+    (h12 : MemFramePreserved m1 m2) (h23 : MemFramePreserved m2 m3) : MemFramePreserved m1 m3 :=
+  Core.LeafMem.MemFramePreserved.trans h12 h23
 
 theorem MemFramePreserved.canRead {m m' : Arm64.Memory} (hf : MemFramePreserved m m')
-    {addr : BitVec 64} {n : Nat} (hr : m.canRead addr n = true) :
-    m'.canRead addr n = true := by
-  induction n generalizing addr with
-  | zero => rfl
-  | succ k ih =>
-    unfold Mem.canRead Mem.allPerm Mem.allMetaReadable at hr ⊢
-    simp only [Bool.and_eq_true] at hr ⊢
-    have hrec := ih (addr := addr + 1#64) (by unfold Mem.canRead; simp [hr.1.2, hr.2.2])
-    unfold Mem.canRead at hrec; simp only [Bool.and_eq_true] at hrec
-    exact ⟨⟨by rw [hf.2.1]; exact hr.1.1, hrec.1⟩, ⟨hf.2.2 _ hr.2.1, hrec.2⟩⟩
+    {addr : BitVec 64} {n : Nat} (hr : m.canRead addr n = true) : m'.canRead addr n = true :=
+  Core.LeafMem.MemFramePreserved.canRead hf hr
 
 theorem MemFramePreserved.canWrite {m m' : Arm64.Memory} (hf : MemFramePreserved m m')
-    {addr : BitVec 64} {n : Nat} (hw : m.canWrite addr n = true) :
-    m'.canWrite addr n = true := by
-  induction n generalizing addr with
-  | zero => rfl
-  | succ k ih =>
-    unfold Mem.canWrite Mem.allPerm at hw ⊢
-    simp only [Bool.and_eq_true] at hw ⊢
-    exact ⟨by rw [hf.2.1]; exact hw.1, ih hw.2⟩
+    {addr : BitVec 64} {n : Nat} (hw : m.canWrite addr n = true) : m'.canWrite addr n = true :=
+  Core.LeafMem.MemFramePreserved.canWrite hf hw
 
 theorem MemFramePreserved.codeLoaded {m m' : Arm64.Memory} (hf : MemFramePreserved m m')
     (hc : LlmCodeLoaded m) : LlmCodeLoaded m' :=
   hc.of_keepsFrozen hf.1
 
 theorem memFramePreserved_write8 {m : Arm64.Memory} {addr : BitVec 64} (b : BitVec 8)
-    (hw : m.canWrite addr 1 = true) :
-    MemFramePreserved m (m.write8 addr b) :=
-  ⟨keepsFrozen_write8_of_canWrite m b hw, fun a => write8_perm m addr b a, fun a hm => by
-    rw [write8_metaReadable_linux]; split <;> simp [hm]⟩
+    (hw : m.canWrite addr 1 = true) : MemFramePreserved m (m.write8 addr b) :=
+  Core.LeafMem.memFramePreserved_write8 b hw
 
 theorem memFramePreserved_writeBytes {m : Arm64.Memory} {addr : BitVec 64} (bs : List (BitVec 8))
-    (hw : m.canWrite addr bs.length = true) :
-    MemFramePreserved m (m.writeBytes addr bs) := by
-  induction bs generalizing m addr with
-  | nil => exact MemFramePreserved.refl m
-  | cons b rest ih =>
-    rcases canWrite_split hw with ⟨h0, hrest⟩
-    have hf0 := memFramePreserved_write8 b h0
-    exact hf0.trans (ih (hf0.canWrite hrest))
+    (hw : m.canWrite addr bs.length = true) : MemFramePreserved m (m.writeBytes addr bs) :=
+  Core.LeafMem.memFramePreserved_writeBytes bs hw
 
 theorem memFramePreserved_write16 {m : Arm64.Memory} {addr : BitVec 64} (v : BitVec 16)
-    (hw : m.canWrite addr 2 = true) :
-    MemFramePreserved m (m.write16 addr v) := by
-  rw [write16_eq_writeBytes_leBytes16]
-  exact memFramePreserved_writeBytes (AsmCore.leBytes16 v) hw
+    (hw : m.canWrite addr 2 = true) : MemFramePreserved m (m.write16 addr v) := by
+  have h16 : m.write16 addr v = m.writeBytes addr (AsmCore.leBytes16 v) := by
+    unfold Mem.write16 AsmCore.leBytes16; simp only [Mem.writeBytes]; rw [BitVec.add_zero]
+  rw [h16]; exact Core.LeafMem.memFramePreserved_writeBytes (AsmCore.leBytes16 v) hw
 
 theorem memFramePreserved_write32 {m : Arm64.Memory} {addr : BitVec 64} (v : BitVec 32)
-    (hw : m.canWrite addr 4 = true) :
-    MemFramePreserved m (m.write32 addr v) := by
-  rw [write32_eq_writeBytes_leBytes32]
-  exact memFramePreserved_writeBytes (AsmCore.leBytes32 v) hw
+    (hw : m.canWrite addr 4 = true) : MemFramePreserved m (m.write32 addr v) :=
+  Core.LeafMem.memFramePreserved_write32 v hw
 
 theorem memFramePreserved_write64 {m : Arm64.Memory} {addr : BitVec 64} (v : BitVec 64)
-    (hw : m.canWrite addr 8 = true) :
-    MemFramePreserved m (m.write64 addr v) := by
-  rw [write64_eq_writeBytes_leBytes64]
-  exact memFramePreserved_writeBytes (AsmCore.leBytes64 v) hw
+    (hw : m.canWrite addr 8 = true) : MemFramePreserved m (m.write64 addr v) :=
+  Core.LeafMem.memFramePreserved_write64 v hw
 
 theorem bv64_add_ofNat_eq (base : BitVec 64) (a b : Nat) :
-    base + BitVec.ofNat 64 a + BitVec.ofNat 64 b = base + BitVec.ofNat 64 (a + b) := by
-  rw [BitVec.add_assoc, bv64_add_ofNat]
+    base + BitVec.ofNat 64 a + BitVec.ofNat 64 b = base + BitVec.ofNat 64 (a + b) :=
+  Core.LeafMem.bv64_add_ofNat_eq base a b
 
 theorem bv64_add_ne_of_lt {base : BitVec 64} {a b : Nat}
     (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hne : a ≠ b) :
-    base + BitVec.ofNat 64 a ≠ base + BitVec.ofNat 64 b := by
-  intro h
-  have hsub := congrArg (fun x => x - base) h
-  simp only [BitVec.add_comm base, BitVec.add_sub_cancel] at hsub
-  have hnat := congrArg BitVec.toNat hsub
-  simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at hnat
-  exact hne hnat
+    base + BitVec.ofNat 64 a ≠ base + BitVec.ofNat 64 b :=
+  Core.LeafMem.bv64_add_ne_of_lt ha hb hne
+
+theorem canWrite_split_add {m : Arm64.Memory} {addr : BitVec 64} {a b : Nat}
+    (hw : m.canWrite addr (a + b) = true) :
+    m.canWrite addr a = true ∧ m.canWrite (addr + BitVec.ofNat 64 a) b = true :=
+  Core.LeafMem.canWrite_split_add hw
+
+theorem canRead_split_add {m : Arm64.Memory} {addr : BitVec 64} {a b : Nat}
+    (hr : m.canRead addr (a + b) = true) :
+    m.canRead addr a = true ∧ m.canRead (addr + BitVec.ofNat 64 a) b = true :=
+  Core.LeafMem.canRead_split_add hr
 
 theorem write64_read8_at (m : Arm64.Memory) (addr : BitVec 64) (v : BitVec 64)
     {j : Nat} (hj : j < 8) :
@@ -153,43 +130,6 @@ theorem write64_read8_disjoint (m : Arm64.Memory) (dst a : BitVec 64) (v : BitVe
     (m.write64 dst v).read8 a = m.read8 a := by
   rw [write64_eq_writeBytes_leBytes64]
   exact writeBytes_read8_outside (by simpa [AsmCore.leBytes64] using hdisj)
-
-theorem canWrite_split_add {m : Arm64.Memory} {addr : BitVec 64} {a b : Nat}
-    (hw : m.canWrite addr (a + b) = true) :
-    m.canWrite addr a = true ∧ m.canWrite (addr + BitVec.ofNat 64 a) b = true := by
-  induction a generalizing addr with
-  | zero => rw [Nat.zero_add] at hw; rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero]; exact ⟨rfl, hw⟩
-  | succ k ih =>
-    rw [Nat.succ_add] at hw
-    unfold Mem.canWrite Mem.allPerm at hw
-    simp only [Bool.and_eq_true] at hw
-    have hrest : m.canWrite (addr + 1#64) (k + b) = true := hw.2
-    rcases ih hrest with ⟨hka, hkb⟩
-    refine ⟨?_, ?_⟩
-    · unfold Mem.canWrite Mem.allPerm
-      simp only [Bool.and_eq_true]
-      exact ⟨hw.1, hka⟩
-    · rwa [bv64_add_one_add_ofNat] at hkb
-
-theorem canRead_split_add {m : Arm64.Memory} {addr : BitVec 64} {a b : Nat}
-    (hr : m.canRead addr (a + b) = true) :
-    m.canRead addr a = true ∧ m.canRead (addr + BitVec.ofNat 64 a) b = true := by
-  induction a generalizing addr with
-  | zero => rw [Nat.zero_add] at hr; rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero]; exact ⟨rfl, hr⟩
-  | succ k ih =>
-    rw [Nat.succ_add] at hr
-    unfold Mem.canRead Mem.allPerm Mem.allMetaReadable at hr
-    simp only [Bool.and_eq_true] at hr
-    have hrest : m.canRead (addr + 1#64) (k + b) = true := by
-      unfold Mem.canRead; simp [hr.1.2, hr.2.2]
-    rcases ih hrest with ⟨hka, hkb⟩
-    refine ⟨?_, ?_⟩
-    · unfold Mem.canRead at hka
-      simp only [Bool.and_eq_true] at hka
-      unfold Mem.canRead Mem.allPerm Mem.allMetaReadable
-      simp only [Bool.and_eq_true]
-      exact ⟨⟨hr.1.1, hka.1⟩, ⟨hr.2.1, hka.2⟩⟩
-    · rwa [bv64_add_one_add_ofNat] at hkb
 
 /-- View `n` consecutive little-endian FP16 halfwords starting at `ptr` as a populated
     `Machine.Surface UInt16` (`Array (Option UInt16)`). -/

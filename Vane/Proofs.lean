@@ -236,6 +236,9 @@ public import Vane.Proofs.Elf.Core.VaneSep.Frame
 public import Vane.Proofs.Elf.Core.VaneSep.Hoare
 public import Vane.Proofs.Elf.Core.VaneSep
 public import Vane.Proofs.Elf.Core.SyscallRules
+public import Vane.Proofs.Elf.Core.LeafMem
+public import Vane.Proofs.Elf.Core.SyscallComb
+public import Vane.Proofs.Elf.Core.IoComb
 public import Vane.Proofs.Elf.Core.Padding
 public import Vane.Proofs.Elf.Core.GuardBridge
 public import Vane.Proofs.Elf.Server.Decode
