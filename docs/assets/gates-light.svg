@@ -1,48 +1,72 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 256" width="860" height="256" role="img" aria-label="Hardened Against AI Slop — Review Intent, Merge Without Fear">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 384" width="860" height="384" role="img" aria-label="Vane Verification and Audit Gates: Kernel-Checked, Pinned, Fail-Closed">
   <!-- Outer Card -->
-  <rect x="1" y="1" width="858" height="254" rx="12" fill="#ffffff" stroke="#d8dee4" stroke-width="1.2" />
+  <rect x="1" y="1" width="858" height="382" rx="12" fill="#ffffff" stroke="#d8dee4" stroke-width="1.2" />
 
   <!-- Card Header -->
   <rect x="18" y="15" width="26" height="20" rx="5" fill="#eef1f4" stroke="#d8dee4" stroke-width="1" />
   <text x="31" y="29" text-anchor="middle" fill="#24292f" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="11" font-weight="700">02</text>
-  <text x="54" y="29.5" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="14" font-weight="700">Hardened Against AI Slop — Review Intent, Merge Without Fear</text>
+  <text x="54" y="29.5" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="14" font-weight="700">Verification &amp; Audit Gates — Kernel-Checked, Pinned, Fail-Closed</text>
 
-  <rect x="668" y="15" width="174" height="20" rx="10" fill="#e6f7f1" stroke="#059669" stroke-width="1" />
-  <text x="755" y="28.5" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10" font-weight="700">4 HARD GATES · ENFORCED</text>
+  <rect x="680" y="15" width="162" height="20" rx="10" fill="#e6f7f1" stroke="#059669" stroke-width="1" />
+  <text x="761" y="28.5" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10" font-weight="700">4 AUDIT GATES · 76 PINS</text>
 
-  <!-- Card 1 (Top-Left) -->
-  <rect x="18" y="48" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
-  <text x="32" y="70" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">1. No Unverified CLI / Disk Bypass</text>
-  <rect x="350" y="57" width="62" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
-  <text x="381" y="69" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
-  <text x="32" y="90" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Blocks emitting unsealed .hwx or manifests outside the sealed chain.</text>
-  <rect x="32" y="102" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="42" y="118.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">private VerifiedUnifiedChain.mk + Emit.lean + vane-audit</text>
+  <!-- Card 1 (Top-Left): proof-audit + leanchecker -->
+  <rect x="18" y="48" width="406" height="108" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
+  <text x="32" y="70" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">1. Proof &amp; Closure Audit</text>
+  <rect x="324" y="57" width="88" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
+  <text x="368" y="69" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.3" font-weight="700">6 CLOSURES</text>
+  <text x="32" y="90" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">Pins all 6 monomorphic E2E &amp; sealing closures (HWX, VaneServer, LlmServer).</text>
+  <text x="32" y="106" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">0 sorry · standard axioms only · zero unsafe/extern/opaque/csimp.</text>
+  <rect x="32" y="118" width="378" height="26" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
+  <text x="42" y="135" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5">proof-audit · leanchecker Vane Vane.Proofs Main Arm64</text>
 
-  <!-- Card 2 (Top-Right) -->
-  <rect x="436" y="48" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
-  <text x="450" y="70" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">2. No Silent Spec / Proof Weakening</text>
-  <rect x="768" y="57" width="62" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
-  <text x="799" y="69" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
-  <text x="450" y="90" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Blocks editing frozen specs, weakening theorems, or widening the TCB.</text>
-  <rect x="450" y="102" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="460" y="118.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">spec-pins.sha256 + 1 E2E closure hash + leanchecker</text>
+  <!-- Card 2 (Top-Right): boundary-audit -->
+  <rect x="436" y="48" width="406" height="108" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
+  <text x="450" y="70" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">2. TCB, Emit &amp; ProofLib Isolation</text>
+  <rect x="748" y="57" width="82" height="17" rx="8.5" fill="#e8f0fe" stroke="#2563eb" stroke-width="0.9" />
+  <text x="789" y="69" text-anchor="middle" fill="#1d4ed8" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.3" font-weight="700">5-MOD TCB</text>
+  <text x="450" y="90" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">Vane.Verify + 5-mod TCB (Init.* only); ProofLib private in Vane.Proofs.*.</text>
+  <text x="450" y="106" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">Cli/Emit.lean sole writer (3 private-mk tokens); 0 bv_decide/macro/elab.</text>
+  <rect x="450" y="118" width="378" height="26" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
+  <text x="460" y="135" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5">boundary-audit · VerifiedUnifiedChain / Elf / LlmServerElf</text>
 
-  <!-- Card 3 (Bottom-Left) -->
-  <rect x="18" y="150" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
-  <text x="32" y="172" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">3. No Unverified ONNX Ops</text>
-  <rect x="350" y="159" width="62" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
-  <text x="381" y="171" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">CLOSED</text>
-  <text x="32" y="192" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Every ONNX op proves into one unbroken E2E soundness theorem.</text>
-  <rect x="32" y="204" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="42" y="220.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">compileOnnxBytes_e2e_sound + OnnxGraphSem + ort-diff</text>
+  <!-- Card 3 (Bottom-Left): repo-pins -->
+  <rect x="18" y="168" width="406" height="108" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
+  <text x="32" y="190" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">3. Spec Pins &amp; Silicon Evidence</text>
+  <rect x="336" y="177" width="76" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
+  <text x="374" y="189" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.3" font-weight="700">76 PINS</text>
+  <text x="32" y="210" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">SHA-256 locks specs, TCB, ELF seal/LLM, CLI, runner, ORT-diff &amp; fixtures.</text>
+  <text x="32" y="226" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">105 H16/H17 EVIDENCE rows pinned to Machine.lean; all .lean loaded.</text>
+  <rect x="32" y="238" width="378" height="26" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
+  <text x="42" y="255" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5">repo-pins · spec-pins.sha256 (76) · EVIDENCE.md (105)</text>
 
-  <!-- Card 4 (Bottom-Right) -->
-  <rect x="436" y="150" width="406" height="90" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
-  <text x="450" y="172" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">4. Machine Spec Anchored to Silicon</text>
-  <rect x="758" y="159" width="72" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
-  <text x="794" y="171" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5" font-weight="700">H16 · H17</text>
-  <text x="450" y="192" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="11.2">Bit-exact simulator matches Linux accel/ane across H16 &amp; H17 Macs.</text>
-  <rect x="450" y="204" width="378" height="25" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
-  <text x="460" y="220.5" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="10.2">vane-runner run-chain · EVIDENCE.md pinned to Machine.lean</text>
+  <!-- Card 4 (Bottom-Right): dead-code + lake shake -->
+  <rect x="436" y="168" width="406" height="108" rx="8" fill="#f6f8fa" stroke="#d8dee4" stroke-width="1" />
+  <text x="450" y="190" fill="#1f2328" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="700">4. Dead-Code &amp; Import Hygiene</text>
+  <rect x="748" y="177" width="82" height="17" rx="8.5" fill="#e6f7f1" stroke="#059669" stroke-width="0.9" />
+  <text x="789" y="189" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.3" font-weight="700">ENFORCED</text>
+  <text x="450" y="210" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">Every Vane.* + Main decl checked reachable from Main, Proofs, or Spec.</text>
+  <text x="450" y="226" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.4">Minimal imports across Vane, Proofs, Main &amp; Test; zero shake: keep.</text>
+  <rect x="450" y="238" width="378" height="26" rx="5" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1" />
+  <text x="460" y="255" fill="#1f2328" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.5">dead-code · lake shake (Vane, Main, Test) · 0 orphans</text>
+
+  <!-- Bottom Strip: Full nix flake check test & differential verification suite -->
+  <rect x="18" y="290" width="824" height="76" rx="8" fill="#f0f3f6" stroke="#d0d7de" stroke-width="1.2" stroke-dasharray="5 3.5" />
+  <text x="32" y="310" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="10.3" font-weight="700" letter-spacing="0.05em">REPRODUCIBLE VERIFICATION &amp; DIFFERENTIAL TEST SUITE — NIX FLAKE CHECK</text>
+
+  <rect x="32" y="321" width="190" height="33" rx="6" fill="#f6f8fa" stroke="#2563eb" stroke-width="1.1" />
+  <text x="127" y="335.5" text-anchor="middle" fill="#1d4ed8" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.6" font-weight="700">lean-tests</text>
+  <text x="127" y="348.5" text-anchor="middle" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="9.3">vane-test · unit &amp; E2E</text>
+
+  <rect x="234" y="321" width="190" height="33" rx="6" fill="#f6f8fa" stroke="#059669" stroke-width="1.1" />
+  <text x="329" y="335.5" text-anchor="middle" fill="#047857" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.6" font-weight="700">go-lint &amp; go-tests</text>
+  <text x="329" y="348.5" text-anchor="middle" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="9.3">go test -race · 0 ext deps</text>
+
+  <rect x="436" y="321" width="190" height="33" rx="6" fill="#f6f8fa" stroke="#d97706" stroke-width="1.1" />
+  <text x="531" y="335.5" text-anchor="middle" fill="#b45309" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.6" font-weight="700">ort-diff</text>
+  <text x="531" y="348.5" text-anchor="middle" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="9.3">ONNX Runtime differential</text>
+
+  <rect x="638" y="321" width="190" height="33" rx="6" fill="#f6f8fa" stroke="#2563eb" stroke-width="1.1" />
+  <text x="733" y="335.5" text-anchor="middle" fill="#1d4ed8" font-family='"SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace' font-size="9.6" font-weight="700">export-tests</text>
+  <text x="733" y="348.5" text-anchor="middle" fill="#59636e" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Helvetica, Arial, sans-serif' font-size="9.3">LLM exporter &amp; ELF suite</text>
 </svg>
