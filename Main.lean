@@ -22,7 +22,8 @@ private def usage : String :=
   "                    [--emit-sections] --out-dir <dir>\n" ++
   "  vane compile-server-elf [<model.onnx> | --model <path>] (--out|-o) <binary> [--target <h17|h16>]\n" ++
   "                          [--placement auto|l2|dram] [--strip-height <off|auto|N>]\n" ++
-  "                          [--partition <off|auto|N>] [--allow-w-strip] [--json]\n" ++
+  "                          [--partition <off|auto|N>] [--spatial-tile <off|GyxGx>]\n" ++
+  "                          [--allow-w-strip] [--json]\n" ++
   "  vane compile-llm-server --manifest <onnx_manifest.json> --out-elf <path> --out-bundle <path>\n" ++
   "                          [--max-slots 4] [--top-k 64] [--max-prefill-tokens N] [--jobs 4] [--json]\n" ++
   "  vane validate --hwx <path> [--check-tasks]\n" ++
@@ -260,6 +261,7 @@ private def formatIoMetaJsonCli (items : Array (String × Nat)) : String :=
 private def cmdCompileServerElf (args : List String) : IO UInt32 := do
   let policy : CompileFlagPolicy := {
     cmdName := "compile-server-elf"
+    allowSpatialTile := true
     allowOutPath := true
     allowPositionalModel := true
     allowJson := true
@@ -288,7 +290,7 @@ private def cmdCompileServerElf (args : List String) : IO UInt32 := do
     placement := cfg.placement
     stripMode := cfg.stripMode
     partitionMode := cfg.partitionMode
-    spatialTileMode := .off
+    spatialTileMode := cfg.spatialTileMode
     allowWStrip := cfg.allowWStrip
   }
 

@@ -4,7 +4,9 @@ public import Test.Harness
 import Test.VaneSim
 import Test.OnnxCommon
 import Vane.Elf.Common
+import Vane.Elf.SpatialServerEmit
 import Vane.Elf.ServerEmit
+import Vane.Elf.Elf64Emit
 import Vane.Spec.FrozenE2E
 
 /-!
@@ -157,6 +159,19 @@ private def mkTwoStageSkipOnnx : ByteArray :=
     #[pbVITyped "x" #[1, 4, 4, 4]] #[pbVITyped "y" #[1, 4, 4, 4]] #[] #[n1, n2, n3, n4]
   pbWrapModel 17 g
 
+/-- Build a 3x3 padded Conv2D `[1, 4, 7, 8] -> [1, 4, 7, 8]` ONNX model whose 2x2 spatial tiling
+    produces 2 unique tile programs (asymmetric top/bottom tile heights with halo crop/stitch) to
+    test multi-program H17 spatial-tile execution AND H16 multi-program spatial-tile rejection. -/
+private def mkConv3x3SpatialOnnx : ByteArray :=
+  let wVals : Array UInt16 := Array.ofFn (n := 4 * 4 * 3 * 3) fun i =>
+    if i.val % 5 == 0 then 0x3800 else if i.val % 3 == 0 then 0xb400 else 0x3000
+  let wInit := pbTensorFp16Raw "w" #[4, 4, 3, 3] wVals
+  let n1 := pbNode "Conv" "c0" #["x", "w"] #["y"]
+    #[pbAttrInts "kernel_shape" #[3, 3], pbAttrInts "pads" #[1, 1, 1, 1]]
+  let g := pbGraph "conv3x3_spatial_tile"
+    #[pbVITyped "x" #[1, 4, 7, 8]] #[pbVITyped "y" #[1, 4, 7, 8]] #[wInit] #[n1]
+  pbWrapModel 17 g
+
 /-- Run one constant-FP16-bit-pattern boundary point on a `VaneServer` ELF (`slot 0`), checking
     exact response (`TAG_SLOT_DONE` or `TAG_ERR errCode`), `accelExecCount`, `exitCode = 0`
     (confirming server stays alive through in-band errors until EOF), SHM preservation on error,
@@ -282,6 +297,20 @@ public def runServerEmitTests (parallel : Bool) : IO (Array TestResult) := do
           throw s!"server _start[{idx}] decode mismatch for {repr ins}: got={repr got}, expected={repr want}"
       | none =>
         throw s!"server _start[{idx}] undecodable: {repr ins} (word={word})"
+    let spInsns ← assemble spatialServerStartAsmItems
+    if ENTRY_OFFSET + spInsns.length * 4 > CFG_OFFSET then
+      throw s!"spatial server _start ({spInsns.length * 4}B) exceeds CFG_OFFSET"
+    if (encodeInstrs spInsns).size != 4 * spInsns.length then
+      throw s!"encodeInstrs(spatial server _start).size = {(encodeInstrs spInsns).size}, expected {4 * spInsns.length}"
+    for (ins, idx) in spInsns.zipIdx do
+      let word := encodeInstr ins
+      let want := expectedArm64Instr ins
+      match Arm64.decode word with
+      | some got =>
+        if got != want then
+          throw s!"spatial server _start[{idx}] decode mismatch for {repr ins}: got={repr got}, expected={repr want}"
+      | none =>
+        throw s!"spatial server _start[{idx}] undecodable: {repr ins} (word={word})"
   ))
 
   -- Test 2: 16 KiB page safety, layout invariants, H16 & H17 single-stage, and H16 multi-stage / spatial-tile reject
@@ -318,10 +347,21 @@ public def runServerEmitTests (parallel : Bool) : IO (Array TestResult) := do
       if (msg.splitOn "multi-stage H16").length <= 1 then
         throw s!"expected multi-stage H16 rejection message, got: {msg}"
 
-    -- Spatial-tile must fail closed
-    match compileOnnxToServerElf reluOnnx { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } } with
-    | .ok _ => throw "expected spatial-tile compile-server-elf to fail closed"
-    | .error _ => pure ()
+    -- Single-program spatial-tile succeeds on both H17 and H16 and is 16 KiB page-safe
+    let srvSp17 ← compileOnnxToServerElf reluOnnx { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    if !checkElf16KPageSafe srvSp17.elfBytes then
+      throw "checkElf16KPageSafe returned false for relu_fp16 spatial-tile 2x2 H17 server ELF"
+    let srvSp16 ← compileOnnxToServerElf reluOnnx { target := .h16, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+    if !checkElf16KPageSafe srvSp16.elfBytes then
+      throw "checkElf16KPageSafe returned false for relu_fp16 spatial-tile 2x2 H16 server ELF"
+
+    -- Multi-program spatial-tile on H16 must fail closed (H16 1-program-per-boot caveat)
+    let conv3x3Onnx := mkConv3x3SpatialOnnx
+    match compileOnnxToServerElf conv3x3Onnx { target := .h16, spatialTileMode := .grid { gridH := 2, gridW := 2 } } with
+    | .ok _ => throw "expected multi-program spatial-tile H16 compile-server-elf to fail closed"
+    | .error msg =>
+      if (msg.splitOn "multi-program spatial_tile on H16").length <= 1 then
+        throw s!"expected multi-program spatial_tile on H16 rejection message, got: {msg}"
   ))
 
   -- Test 3: All 6 byte-level ELF64 header/PHDR tamper mutations rejected by ElfImage.parse
@@ -685,6 +725,107 @@ public def runServerEmitTests (parallel : Bool) : IO (Array TestResult) := do
     if readShmSlice sf2 lay 1 lay.outOffset lay.outBytes != some simBytes1 ||
        readShmSlice sf2 lay 1 lay.outOffset lay.outBytes != some evalBytes1 then
       throw "2-stage skip surviving slot 1 output mismatch vs sim-hwx / evalOnnxBytes"
+  ))
+
+  -- Test 12: Spatial-tile 2x2 server ELF simulation (relu_fp16 single-program + conv3x3 multi-program)
+  -- cross-checked bit-exact against evalOnnxBytes & runUnifiedChainConcurrentOnnx + ERR_FP16_NAN/BAD_SLOT/BAD_TAG + EOF/trunc/fault
+  tasks := tasks.push (fun () => checkOk "vane-server: spatial-tile 2x2 (relu_fp16 & conv3x3) ping-pong bit-exact vs evalOnnxBytes + ERR_FP16_NAN/EOF/trunc/fault" (do
+    let optsSp : CompileOnnxOpts := { target := .h17, spatialTileMode := .grid { gridH := 2, gridW := 2 } }
+
+    -- Part A: relu_fp16 2x2 (1 deduplicated tile program, 4 tile executions per frame)
+    let vseRelu ← compileOnnxToVerifiedServerElf reluOnnx optsSp
+    let srvRelu ← compileOnnxToServerElf reluOnnx optsSp
+    if !checkElf16KPageSafe srvRelu.elfBytes then
+      throw "spatial-tile relu_fp16 failed checkElf16KPageSafe"
+    if vseRelu.inputs.size != 1 || vseRelu.outputs.size != 1 ||
+       vseRelu.inBytes != srvRelu.shmSlotLayout.inBytes ||
+       vseRelu.outBytes != srvRelu.shmSlotLayout.outBytes then
+      throw s!"spatial-tile relu_fp16 VerifiedServerElf metadata mismatch: in={vseRelu.inputs.toList}, out={vseRelu.outputs.toList}"
+    let layR := srvRelu.shmSlotLayout
+    let valsA : Array UInt16 := #[0x3c00, 0xbc00, 0x8000, 0x0000, 0x4000, 0xc200, 0x7c00, 0xfc00, 0x0001, 0x8001, 0x4500, 0xc500]
+    let valsB : Array UInt16 := #[0xc400, 0x4400, 0x3800, 0xb800, 0x0400, 0x8400, 0x7bff, 0xfbff, 0x0000, 0x3c00, 0x4200, 0xbc00]
+    let frameR0 : Array (Surface UInt16) := #[mkReluTestSurface fun ch r col => valsA[(ch * 16 + r * 4 + col) % valsA.size]!]
+    let frameR1 : Array (Surface UInt16) := #[mkReluTestSurface fun ch r col => valsB[(ch * 16 + r * 4 + col) % valsB.size]!]
+    let wantR0 ← evalOnnxBytes reluOnnx optsSp frameR0
+    let wantR1 ← evalOnnxBytes reluOnnx optsSp frameR1
+    let chainR ← Vane.Frontend.Lower.compileOnnxBytes reluOnnx optsSp
+    let tracesR ← buildConcurrentTraces "server-spatial-relu" chainR
+    let simR0 ← runUnifiedChainConcurrentOnnx chainR frameR0 tracesR
+    if surfacesToBytes simR0 != surfacesToBytes wantR0 then
+      throw "spatial-tile relu_fp16 sim-hwx vs evalOnnxBytes mismatch"
+    let baseShmR := List.replicate layR.totalSize 0x5a#8
+    let shmR := overwriteSlice (overwriteSlice baseShmR (0 * layR.slotStride + layR.inOffset) (surfacesToBytes frameR0))
+      (1 * layR.slotStride + layR.inOffset) (surfacesToBytes frameR1)
+    let reqsR :=
+      encodeVaneRequest (.runSlot 300 0) ++
+      encodeVaneRequest (.badTag { tag := 77, flags := 0, reqId := 301 }) ++
+      encodeVaneRequest (.runSlot 302 2) ++
+      encodeVaneRequest (.runSlot 303 1)
+    let wantRespR :=
+      encodeVaneResponse (.slotDone 300 0) ++
+      encodeVaneResponse (.err 301 ERR_BAD_TAG) ++
+      encodeVaneResponse (.err 302 ERR_BAD_SLOT) ++
+      encodeVaneResponse (.slotDone 303 1)
+    let (sfR, outR, trR, _) ← runServerUnderMachine srvRelu reqsR shmR { target := .h17, maxReadChunk := some 1, maxWriteChunk := some 1, fuel := 1500000 } none 30
+    if outR.exitCode != 0#64 || outR.signal.isSome || outR.stdout != wantRespR || !outR.stderr.isEmpty then
+      throw s!"spatial-tile relu_fp16 session failed: exit={outR.exitCode}, stdout={outR.stdout.length}B"
+    if aneOpenCount trR != 1 || aneLoadCount trR != 1 || aneCloseCount trR != 1 || accelExecCount trR != 8 then
+      throw s!"spatial-tile relu_fp16 trace mismatch: open={aneOpenCount trR}, load={aneLoadCount trR}, exec={accelExecCount trR}, close={aneCloseCount trR}"
+    if !checkAllSlotsClosed sfR then
+      throw "spatial-tile relu_fp16 leaked open ANE fd"
+    if readShmSlice sfR layR 0 layR.outOffset layR.outBytes != some (surfacesToBytes wantR0) then
+      throw "spatial-tile relu_fp16 slot 0 output mismatch"
+    if readShmSlice sfR layR 1 layR.outOffset layR.outBytes != some (surfacesToBytes wantR1) then
+      throw "spatial-tile relu_fp16 slot 1 output mismatch"
+
+    -- Part B: ERR_FP16_NAN rejection + survival + truncated header (exit 1) + deviceFault (exit 3)
+    let nanFrameR : Array (Surface UInt16) :=
+      #[mkReluTestSurface fun ch r col => if ch == 1 && r == 3 && col == 4 then 0x7e00 else 0x3c00]
+    let shmNan := overwriteSlice (overwriteSlice baseShmR (0 * layR.slotStride + layR.inOffset) (surfacesToBytes nanFrameR))
+      (1 * layR.slotStride + layR.inOffset) (surfacesToBytes frameR1)
+    let reqsNan := encodeVaneRequest (.runSlot 310 0) ++ encodeVaneRequest (.runSlot 311 1)
+    let wantRespNan := encodeVaneResponse (.err 310 ERR_FP16_NAN) ++ encodeVaneResponse (.slotDone 311 1)
+    let (sfN, outN, trN, _) ← runServerUnderMachine srvRelu reqsNan shmNan { target := .h17, fuel := 1500000 }
+    if outN.exitCode != 0#64 || outN.stdout != wantRespNan || accelExecCount trN != 4 || !checkAllSlotsClosed sfN then
+      throw s!"spatial-tile ERR_FP16_NAN survival failed: exit={outN.exitCode}, exec={accelExecCount trN}"
+    if readShmSlice sfN layR 0 0 layR.slotStride != some ((shmNan.drop 0).take layR.slotStride) then
+      throw "spatial-tile ERR_FP16_NAN mutated slot 0"
+    let (sfTr, outTr, trTr, _) ← runServerUnderMachine srvRelu ((encodeVaneRequest (.runSlot 320 0)).take 9) baseShmR { target := .h17 }
+    if outTr.exitCode != 1#64 || !outTr.stdout.isEmpty || accelExecCount trTr != 0 || !checkAllSlotsClosed sfTr then
+      throw s!"spatial-tile truncated header failed: exit={outTr.exitCode}, exec={accelExecCount trTr}"
+    let (sfDf, outDf, trDf, _) ← runServerUnderMachine srvRelu [] baseShmR { target := .h17 } (some 19#64) 0
+    if outDf.exitCode != 3#64 || !outDf.stdout.isEmpty || aneOpenCount trDf != 0 || accelExecCount trDf != 0 || !checkAllSlotsClosed sfDf then
+      throw s!"spatial-tile deviceFault failed: exit={outDf.exitCode}, open={aneOpenCount trDf}"
+
+    -- Part C: multi-program Conv2D 3x3 (pads=[1,1,1,1]) 2x2 spatial-tile with halo crop/stitch
+    let conv3x3Onnx := mkConv3x3SpatialOnnx
+    let chainC ← Vane.Frontend.Lower.compileOnnxBytes conv3x3Onnx optsSp
+    if chainC.stageHwx.size < 2 then
+      throw s!"expected multi-program spatial-tile conv3x3 (>=2 programs), got {chainC.stageHwx.size}"
+    let srvC ← compileOnnxToServerElf conv3x3Onnx optsSp
+    if !checkElf16KPageSafe srvC.elfBytes then
+      throw "spatial-tile conv3x3 failed checkElf16KPageSafe"
+    let layC := srvC.shmSlotLayout
+    let dC : Vane.Pe.TensorDims := { c := 4, h := 7, w := 8 }
+    let frameC0 : Array (Surface UInt16) := #[mkSurfacePattern dC 5 neNormFp16Vals]
+    let frameC1 : Array (Surface UInt16) := #[mkSurfacePattern dC 9 neNormFp16Vals]
+    let wantC0 ← evalOnnxBytes conv3x3Onnx optsSp frameC0
+    let wantC1 ← evalOnnxBytes conv3x3Onnx optsSp frameC1
+    let shmC := overwriteSlice
+      (overwriteSlice (List.replicate layC.totalSize 0x33#8) (0 * layC.slotStride + layC.inOffset) (surfacesToBytes frameC0))
+      (1 * layC.slotStride + layC.inOffset) (surfacesToBytes frameC1)
+    let reqsC := encodeVaneRequest (.runSlot 400 0) ++ encodeVaneRequest (.runSlot 401 1)
+    let wantRespC := encodeVaneResponse (.slotDone 400 0) ++ encodeVaneResponse (.slotDone 401 1)
+    let (sfC, outC, trC, _) ← runServerUnderMachine srvC reqsC shmC { target := .h17, fuel := 2000000 }
+    if outC.exitCode != 0#64 || outC.signal.isSome || outC.stdout != wantRespC || !outC.stderr.isEmpty then
+      throw s!"spatial-tile conv3x3 session failed: exit={outC.exitCode}, stdout={outC.stdout.length}B"
+    if aneOpenCount trC != chainC.stageHwx.size || aneLoadCount trC != chainC.stageHwx.size ||
+       aneCloseCount trC != chainC.stageHwx.size || accelExecCount trC != 8 || !checkAllSlotsClosed sfC then
+      throw s!"spatial-tile conv3x3 trace mismatch: open={aneOpenCount trC}, load={aneLoadCount trC}, exec={accelExecCount trC}, close={aneCloseCount trC}"
+    if readShmSlice sfC layC 0 layC.outOffset layC.outBytes != some (surfacesToBytes wantC0) then
+      throw "spatial-tile conv3x3 slot 0 output mismatch vs evalOnnxBytes"
+    if readShmSlice sfC layC 1 layC.outOffset layC.outBytes != some (surfacesToBytes wantC1) then
+      throw "spatial-tile conv3x3 slot 1 output mismatch vs evalOnnxBytes"
   ))
 
   runTasks parallel tasks

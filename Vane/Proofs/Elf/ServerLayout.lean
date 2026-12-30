@@ -603,16 +603,16 @@ private theorem emitServerSeg0Tail_layout {chain : VerifiedUnifiedChain}
       simp [List.map_map, Function.comp, toElfStepLayout]
     rw [hm, hStepMatch]; simp [List.map_map, Function.comp]
 
-/-- Universal semantic plan extraction theorem for `Vane.Elf.compileChainToServerElfRaw`. -/
-theorem compileChainToServerElfRaw_plan {chain : VerifiedUnifiedChain} {buf : ByteArray}
-    {srv : CompiledOnnxServer} (h : compileChainToServerElfRaw chain = .ok (buf, srv)) :
+/-- Universal semantic plan extraction theorem for DAG chains under `Vane.Elf.compileChainToServerElfRaw`. -/
+theorem compileChainToServerElfRaw_plan {chain : VerifiedUnifiedChain} {vc : VerifiedChain}
+    {buf : ByteArray} {srv : CompiledOnnxServer}
+    (hKind : chain.kind = .dag vc)
+    (h : compileChainToServerElfRaw chain = .ok (buf, srv)) :
     Nonempty (CompiledServerPlan chain buf srv) := by
   unfold compileChainToServerElfRaw at h
-  cases hkind : chain.kind with
-  | spatialTile _ => simp [hkind] at h
-  | dag vc =>
-    rw [hkind] at h; dsimp only [] at h
-    rcases Layout.except_ite_ok h with ⟨hns0, h⟩
+  rw [hKind] at h; dsimp only [] at h
+  have hkind : chain.kind = .dag vc := hKind
+  · rcases Layout.except_ite_ok h with ⟨hns0, h⟩
     rcases Layout.except_ite_ok h with ⟨hnsMax, h⟩
     rcases Layout.except_ite_ok h with ⟨hStSzNe, h⟩
     rcases Layout.except_ite_ok h with ⟨hH16Ok, h⟩
@@ -1076,10 +1076,11 @@ theorem serverElf_check16KPageSafe {chain buf srv} (L : CompiledServerLayout cha
     allSpansPairwiseDisjoint, List.all_cons, List.all_nil, Bool.and_true,
     page16KSpansDisjoint, hSeg0EndLe1, decide_true, Bool.true_or]
 
-theorem compileChainToServerElfRaw_elf16KPageSafe {chain buf srv}
+theorem compileChainToServerElfRaw_elf16KPageSafe {chain buf srv} {vc : VerifiedChain}
+    (hKind : chain.kind = .dag vc)
     (h : compileChainToServerElfRaw chain = .ok (buf, srv)) :
     Elf16KPageSafe srv.elfBytes := by
-  rcases compileChainToServerElfRaw_plan h with ⟨P⟩
+  rcases compileChainToServerElfRaw_plan hKind h with ⟨P⟩
   exact ⟨⟨serverElfImage P.L, serverElfImage_parse P.L⟩, serverElf_check16KPageSafe P.L⟩
 
 end Vane.Proofs.Elf.ServerLayout

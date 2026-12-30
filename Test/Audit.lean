@@ -1569,7 +1569,8 @@ def auditBoundaries (env : Environment) : BoundaryReport := Id.run do
     `Main, `Vane, `Vane.Proofs, `Vane.Proofs.E2E, `Vane.Proofs.Elf.ServerE2E,
     `Vane.Proofs.Elf.LlmServerE2E, `Vane.Verify,
     `Vane.Cli.Emit, `Vane.Cli.Inspect,
-    `Vane.Elf.Elf64Emit, `Vane.Elf.ServerEmit, `Vane.Elf.LlmBundle, `Vane.Elf.LlmServerAsm, `Vane.Elf.LlmServerEmit,
+    `Vane.Elf.Elf64Emit, `Vane.Elf.ServerEmit, `Vane.Elf.SpatialServerEmit,
+    `Vane.Elf.LlmBundle, `Vane.Elf.LlmServerAsm, `Vane.Elf.LlmServerEmit,
     `Vane.Frontend.Onnx, `Vane.Frontend.Lower,
     `Vane.Spec.OnnxGraphSem, `Vane.Spec.FrozenE2E,
     `Vane.Spec.VaneServer, `Vane.Spec.VaneMachine, `Vane.Spec.LlmServer
@@ -1700,6 +1701,7 @@ def pinnedFixedFiles : List String := [
   "Vane/Elf/LlmBundle.lean",
   "Vane/Elf/LlmServerAsm.lean",
   "Vane/Elf/LlmServerEmit.lean",
+  "Vane/Elf/SpatialServerEmit.lean",
   "Vane/Proofs/Elf/LlmServerE2E.lean",
   "Vane/Sections.lean",
   "Vane/UnifiedChain.lean",

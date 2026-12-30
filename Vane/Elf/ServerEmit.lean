@@ -2,6 +2,7 @@ module
 
 public import Vane.Elf.AArch64Emit
 import Vane.Elf.Common
+import Vane.Elf.SpatialServerEmit
 public import Vane.UnifiedChain
 public import Vane.Spec.VaneServer
 import Vane.Frontend.Lower
@@ -491,8 +492,8 @@ def mkShmSlotLayout (inBytes outBytes : Nat) : ShmSlotLayout :=
 def compileChainToServerElfRaw (chain : VerifiedUnifiedChain) :
     Except String (ByteArray × CompiledOnnxServer) := do
   match chain.kind with
-  | .spatialTile _ =>
-    .error "compile-server-elf: spatial_tile host crop/stitch is not supported yet"
+  | .spatialTile vt =>
+    compileSpatialTiledToServerElfRaw chain vt
   | .dag vc =>
     let part := vc.part
     let numSlots := chain.stageHwx.size

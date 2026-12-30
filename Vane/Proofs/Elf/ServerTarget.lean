@@ -8,6 +8,7 @@ import Vane.Proofs.WeightTemplate
 import all Vane.Frontend.Lower
 import all Vane.UnifiedChain
 import all Vane.VerifyChain
+import all Vane.VerifyTileView
 import all Vane.Backend.LayoutSelect
 import Vane.IR.Passes.LayoutLift
 import all Vane.IR.Passes.CoreFuse
@@ -30,6 +31,7 @@ open Vane.Ane
 open Vane.Spec
 open Vane.Backend.Partition
 open Vane.VerifyChain
+open Vane.VerifyTileView
 open Vane.UnifiedChain
 open Vane.Frontend.Lower
 open Vane.Proofs.ProofHelpers
@@ -293,5 +295,92 @@ theorem compileOnnxBytes_dag_target
         exact absurd heq (by decide)
     · cases hG
   exact ⟨hProgTgt, hPartEq.trans hProgTgt⟩
+
+/-- Target preservation through `compileOnnxBytes` for `.spatialTile vt` chains:
+    both `vt.prog.graph.target` and `vt.tiled.target` equal `opts.target`. -/
+theorem compileOnnxBytes_spatialTile_target
+    {rawOnnx : ByteArray} {opts : CompileOnnxOpts}
+    {chain : VerifiedUnifiedChain} {vt : VerifiedTiledWithViews}
+    (hComp : compileOnnxBytes rawOnnx opts = .ok chain)
+    (hKind : chain.kind = .spatialTile vt) :
+    vt.prog.graph.target = opts.target ∧ vt.tiled.target = opts.target := by
+  unfold compileOnnxBytes at hComp
+  obtain ⟨model, _, hModel⟩ := except_bind_ok hComp
+  unfold compileOnnxModel at hModel
+  obtain ⟨⟨⟩, _, h1⟩ := except_bind_ok hModel
+  obtain ⟨g0, hLowerOnnx, h3⟩ := except_bind_ok h1
+  obtain ⟨aneProg, hLowerAne, h4⟩ := except_bind_ok h3
+  have hG0Tgt : g0.target = opts.target := by
+    unfold lowerOnnxToCore at hLowerOnnx
+    obtain ⟨_, _, hL00⟩ := except_bind_ok hLowerOnnx
+    obtain ⟨_, _, hL0⟩ := except_bind_ok hL00
+    obtain ⟨_, _, hL1⟩ := except_bind_ok hL0
+    obtain ⟨_, hL2⟩ := except_ite_throw_ok hL1
+    obtain ⟨_, _, hL3⟩ := except_bind_ok hL2
+    obtain ⟨_, _, hL4⟩ := except_bind_ok hL3
+    obtain ⟨_, _, hPureG0⟩ := except_bind_ok hL4
+    cases hPureG0; rfl
+  have hAneTgt : aneProg.graph.target = opts.target := by
+    rw [lowerCoreToAne_target hLowerAne,
+        fuseMatmulTransposeBitExactLoop_target,
+        viewSimplify_target,
+        show (dce (fuseConvActBitExactCore (layoutLiftCore g0)).1).target =
+          (fuseConvActBitExactCore (layoutLiftCore g0)).1.target from rfl,
+        fuseConvActBitExactCore_target,
+        show (layoutLiftCore g0).target = g0.target from rfl,
+        hG0Tgt]
+  have hVtProg : vt.prog = aneProg := by
+    by_cases hSp : (opts.spatialTileMode != .off) = true
+    · simp only [hSp, ↓reduceIte] at h4
+      obtain ⟨_, _, hSealSp⟩ := except_bind_ok h4
+      unfold sealUnifiedSpatialTiled at hSealSp
+      split at hSealSp
+      · cases hSealSp
+      · rename_i vt' hVt
+        split at hSealSp
+        · cases hSealSp
+        · split at hSealSp
+          · cases hSealSp
+          · cases hSealSp
+            simp only [UnifiedChainKind.spatialTile.injEq] at hKind
+            subst hKind
+            unfold verifyAndSealTiledWithViews at hVt
+            split at hVt
+            · cases hVt; rfl
+            · cases hVt
+    · have hSpF : (opts.spatialTileMode != .off) = false := Bool.eq_false_iff.mpr hSp
+      simp only [hSpF, Bool.false_eq_true, ↓reduceIte] at h4
+      by_cases hPt : (opts.partitionMode == .off) = true
+      · simp only [hPt, ↓reduceIte] at h4
+        obtain ⟨_, _, hSealS⟩ := Vane.Proofs.compileSingle_sealed h4
+        unfold sealUnifiedSingle at hSealS
+        obtain ⟨part, _, hSP⟩ := except_bind_ok hSealS
+        unfold sealUnifiedPartitioned at hSP
+        split at hSP
+        · cases hSP
+        · split at hSP
+          · cases hSP
+          · split at hSP
+            · cases hSP
+            · cases hSP; cases hKind
+      · have hPtF : (opts.partitionMode == .off) = false := Bool.eq_false_iff.mpr hPt
+        simp only [hPtF, Bool.false_eq_true, ↓reduceIte] at h4
+        obtain ⟨_, _, hSealP⟩ := except_bind_ok h4
+        unfold sealUnifiedPartitioned at hSealP
+        split at hSealP
+        · cases hSealP
+        · split at hSealP
+          · cases hSealP
+          · split at hSealP
+            · cases hSealP
+            · cases hSealP; cases hKind
+  have hProgTgt : vt.prog.graph.target = opts.target := by rw [hVtProg]; exact hAneTgt
+  have hTiledEq : vt.tiled.target = vt.prog.graph.target := by
+    have hv := vt.valid
+    unfold validateSpatialTiledWithViews at hv
+    obtain ⟨hNe, _⟩ := except_ite_throw_ok hv
+    cases ht1 : vt.tiled.target <;> cases ht2 : vt.prog.graph.target <;> simp [ht1, ht2] at hNe ⊢ <;>
+      exact absurd hNe (by decide)
+  exact ⟨hProgTgt, hTiledEq.trans hProgTgt⟩
 
 end Vane.Proofs.Elf.ServerTarget

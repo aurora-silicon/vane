@@ -1,6 +1,7 @@
 module
 
 import Vane.Elf.ServerEmit
+import Vane.Elf.SpatialServerEmit
 public import Vane.UnifiedChain
 public import Vane.Spec.OnnxGraphSem
 import Vane.Frontend.Lower
@@ -48,13 +49,14 @@ structure VerifiedServerElf where
   inputs      : Array (String × Nat)
   outputs     : Array (String × Nat)
 
-/-- Extract ordered `(name, byteSize)` pairs for every runtime graph input and output of a DAG
-    `VerifiedUnifiedChain`, matching the exact contiguous `SHM_SLOT` packing order. -/
-private def extractDagIoMeta (chain : VerifiedUnifiedChain) :
+/-- Extract ordered `(name, byteSize)` pairs for every runtime graph input and output of a
+    `VerifiedUnifiedChain` (`.dag` or `.spatialTile`), matching the exact contiguous `SHM_SLOT`
+    packing order. -/
+private def extractDagIoMeta (chain : VerifiedUnifiedChain) (expectedOutBytes : Nat) :
     Except String (Array (String × Nat) × Array (String × Nat)) :=
   match chain.kind with
-  | .spatialTile _ =>
-    .error "compile-server-elf: spatial_tile host crop/stitch is not supported yet"
+  | .spatialTile vt =>
+    extractSpatialIoMeta vt expectedOutBytes
   | .dag vc => do
     let part := vc.part
     let inputs := part.inputs.map (fun i => (i.name, i.bytes))
@@ -71,8 +73,8 @@ private def extractDagIoMeta (chain : VerifiedUnifiedChain) :
 def compileChainToVerifiedServerElf (chain : VerifiedUnifiedChain) :
     Except String VerifiedServerElf := do
   let (bytes, srv) ← compileChainToServerElfRaw chain
-  let (inputs, outputs) ← extractDagIoMeta chain
   let lay := srv.shmSlotLayout
+  let (inputs, outputs) ← extractDagIoMeta chain lay.outBytes
   pure (VerifiedServerElf.mk (VerifiedElf.mk bytes chain)
     srv.reqNonNaN srv.reqNeNorm lay.numSlots lay.slotStride
     lay.inOffset lay.inBytes lay.outOffset lay.outBytes lay.totalSize
