@@ -228,6 +228,7 @@ public import Vane.Proofs.Elf.Decode
 public import Vane.Proofs.Elf.Layout
 public import Vane.Proofs.Elf.Loader
 public import Vane.Proofs.Elf.StepRules
+public import Vane.Proofs.Elf.Core.StepComb
 public import Vane.Proofs.Elf.SyscallRules
 public import Vane.Proofs.Elf.Padding
 public import Vane.Proofs.Elf.GuardBridge

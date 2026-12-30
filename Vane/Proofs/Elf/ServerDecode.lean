@@ -3,6 +3,7 @@ module
 public import Vane.Elf.ServerEmit
 import all Vane.Elf.ServerEmit
 import all Vane.Proofs.Elf.Decode
+import Vane.Proofs.Elf.Core.StepComb
 
 public section
 
@@ -20,6 +21,7 @@ open Arm64
 open Vane.Elf
 open Vane.Elf.AArch64
 open Vane.Proofs.Elf.Decode
+open Vane.Proofs.Elf.Core.StepComb
 
 -- ============================================================================
 -- 1. Label Table & Chunked Concrete Assembly of `serverStartAsmItems`
@@ -42,26 +44,6 @@ private def serverStartLabelsTable : List (String × Nat) :=
     ("in_ptr_ready", 107), ("payload_read_done", 100), ("read_payload_loop", 87),
     ("hdr_read_done", 81), ("hdr_eof", 79), ("read_hdr_loop", 64),
     ("req_loop", 59), ("mmap_shm", 48), ("zero_load_args", 26), ("load_loop", 9) ]
-
-private theorem list_split9 {α : Type} (l : List α) :
-    l = l.take 40 ++ ((l.drop 40).take 40 ++ ((l.drop 80).take 40 ++
-        ((l.drop 120).take 40 ++ ((l.drop 160).take 40 ++ ((l.drop 200).take 40 ++
-        ((l.drop 240).take 40 ++ ((l.drop 280).take 40 ++ l.drop 320))))))) := by
-  have h8 : (l.drop 280).take 40 ++ l.drop 320 = l.drop 280 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 280)
-  have h7 : (l.drop 240).take 40 ++ l.drop 280 = l.drop 240 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 240)
-  have h6 : (l.drop 200).take 40 ++ l.drop 240 = l.drop 200 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 200)
-  have h5 : (l.drop 160).take 40 ++ l.drop 200 = l.drop 160 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 160)
-  have h4 : (l.drop 120).take 40 ++ l.drop 160 = l.drop 120 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 120)
-  have h3 : (l.drop 80).take 40 ++ l.drop 120 = l.drop 80 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 80)
-  have h2 : (l.drop 40).take 40 ++ l.drop 80 = l.drop 40 := by
-    simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 40)
-  rw [h8, h7, h6, h5, h4, h3, h2, List.take_append_drop]
 
 private def serverStartChunk (k : Nat) : List AsmItem :=
   if k < 8 then (serverStartAsmItems.drop (40 * k)).take 40 else serverStartAsmItems.drop 320
@@ -212,91 +194,12 @@ def serverStartInstrAt (idx : Nat) : AsmInstr :=
   else if idx < 277 then (resolvedServerStartChunk 244 7)[idx - 244]?.getD .svc0
   else (resolvedServerStartChunk 277 8)[idx - 277]?.getD .svc0
 
-private theorem list_getElem_eq_getD {α : Type} (l : List α) (i : Nat) (hi : i < l.length) (d : α) :
-    l[i]'hi = l[i]?.getD d := by
-  rw [List.getElem?_eq_getElem hi]; rfl
-
-private theorem list_append9_getElem {α : Type} (d : α) (c0 c1 c2 c3 c4 c5 c6 c7 c8 : List α)
-    (h0 : c0.length = 38) (h1 : c1.length = 37) (h2 : c2.length = 35) (h3 : c3.length = 35)
-    (h4 : c4.length = 34) (h5 : c5.length = 33) (h6 : c6.length = 32) (h7 : c7.length = 33)
-    (_h8 : c8.length = 1) (idx : Nat) (h : idx < (c0 ++ c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c8).length) :
-    (c0 ++ c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c8)[idx]'h =
-      if idx < 38 then c0[idx]?.getD d
-      else if idx < 75 then c1[idx - 38]?.getD d
-      else if idx < 110 then c2[idx - 75]?.getD d
-      else if idx < 145 then c3[idx - 110]?.getD d
-      else if idx < 179 then c4[idx - 145]?.getD d
-      else if idx < 212 then c5[idx - 179]?.getD d
-      else if idx < 244 then c6[idx - 212]?.getD d
-      else if idx < 277 then c7[idx - 244]?.getD d
-      else c8[idx - 277]?.getD d := by
-  by_cases b0 : idx < 38
-  · simp only [b0, ↓reduceIte]
-    rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2]; omega),
-        List.getElem_append_left (by simp [h0, h1]; omega),
-        List.getElem_append_left (by omega), list_getElem_eq_getD (d := d)]
-  · by_cases b1 : idx < 75
-    · simp only [b0, b1, ↓reduceIte]
-      rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2]; omega),
-          List.getElem_append_left (by simp [h0, h1]; omega),
-          List.getElem_append_right (by omega), list_getElem_eq_getD (d := d)]; simp [h0]
-    · by_cases b2 : idx < 110
-      · simp only [b0, b1, b2, ↓reduceIte]
-        rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2]; omega),
-            List.getElem_append_right (by simp [h0, h1]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1]
-      · by_cases b3 : idx < 145
-        · simp only [b0, b1, b2, b3, ↓reduceIte]
-          rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-              List.getElem_append_right (by simp [h0, h1, h2]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1, h2]
-        · by_cases b4 : idx < 179
-          · simp only [b0, b1, b2, b3, b4, ↓reduceIte]
-            rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-                List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-                List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-                List.getElem_append_right (by simp [h0, h1, h2, h3]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1, h2, h3]
-          · by_cases b5 : idx < 212
-            · simp only [b0, b1, b2, b3, b4, b5, ↓reduceIte]
-              rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                  List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-                  List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-                  List.getElem_append_right (by simp [h0, h1, h2, h3, h4]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1, h2, h3, h4]
-            · by_cases b6 : idx < 244
-              · simp only [b0, b1, b2, b3, b4, b5, b6, ↓reduceIte]
-                rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                    List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-                    List.getElem_append_right (by simp [h0, h1, h2, h3, h4, h5]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1, h2, h3, h4, h5]
-              · by_cases b7 : idx < 277
-                · simp only [b0, b1, b2, b3, b4, b5, b6, b7, ↓reduceIte]
-                  rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                      List.getElem_append_right (by simp [h0, h1, h2, h3, h4, h5, h6]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1, h2, h3, h4, h5, h6]
-                · simp only [b0, b1, b2, b3, b4, b5, b6, b7, ↓reduceIte]
-                  rw [List.getElem_append_right (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega), list_getElem_eq_getD (d := d)]; simp [h0, h1, h2, h3, h4, h5, h6, h7]
-
 /-- `serverStartInstrs[idx]` equals the O(1)-depth chunked lookup `serverStartInstrAt idx`. -/
 theorem serverStartInstrs_getElem_eq_at (idx : Nat) (h : idx < 278) :
     serverStartInstrs[idx]'(serverStartInstrs_length ▸ h) = serverStartInstrAt idx := by
   rcases serverStartChunk_lens with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩
-  exact list_append9_getElem .svc0 _ _ _ _ _ _ _ _ _ h0 h1 h2 h3 h4 h5 h6 h7 h8 idx (serverStartInstrs_length ▸ h)
+  exact list_append9_getElem .svc0 _ _ _ _ _ _ _ _ _ 38 37 35 35 34 33 32 33 1
+    h0 h1 h2 h3 h4 h5 h6 h7 h8 idx (serverStartInstrs_length ▸ h)
 
 /-- Concrete byte length of `encodeInstrs serverStartInstrs` (`1112` bytes). -/
 theorem encodeInstrs_serverStartInstrs_size :
