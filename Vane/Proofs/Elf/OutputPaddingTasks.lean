@@ -50,6 +50,50 @@ open Vane.Proofs.ProofHelpers
 private theorem taskKind_eq_of_beq {a b : TaskKind} (h : (a == b) = true) : a = b := by
   cases a <;> cases b <;> first | rfl | cases h
 
+private theorem ex_skip1 {α β : Type} {m : Except String α} {k : α → Except String β} {r : β}
+    (h : (m >>= k) = .ok r) : ∃ a, k a = .ok r :=
+  (except_bind_ok h).elim fun a h1 => ⟨a, h1.2⟩
+
+private theorem ex_skip2 {α1 α2 β : Type} {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {k : α1 → α2 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => k a1 a2) = .ok r) : ∃ a1 a2, k a1 a2 = .ok r :=
+  (except_bind_2 h).elim fun a1 h1 => h1.elim fun a2 h2 => ⟨a1, a2, h2.2.2⟩
+
+private theorem ex_skip3 {α1 α2 α3 β : Type} {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {m3 : α1 → α2 → Except String α3} {k : α1 → α2 → α3 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => k a1 a2 a3) = .ok r) :
+    ∃ a1 a2 a3, k a1 a2 a3 = .ok r :=
+  (except_bind_3 h).elim fun a1 h1 => h1.elim fun a2 h2 => h2.elim fun a3 h3 => ⟨a1, a2, a3, h3.2.2.2⟩
+
+private theorem ex_skip4 {α1 α2 α3 α4 β : Type} {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {m3 : α1 → α2 → Except String α3} {m4 : α1 → α2 → α3 → Except String α4}
+    {k : α1 → α2 → α3 → α4 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 =>
+          m4 a1 a2 a3 >>= fun a4 => k a1 a2 a3 a4) = .ok r) : ∃ a1 a2 a3 a4, k a1 a2 a3 a4 = .ok r :=
+  (except_bind_4 h).elim fun a1 h1 => h1.elim fun a2 h2 => h2.elim fun a3 h3 => h3.elim fun a4 h4 =>
+    ⟨a1, a2, a3, a4, h4.2.2.2.2⟩
+
+private theorem ex_skip5 {α1 α2 α3 α4 α5 β : Type} {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {m3 : α1 → α2 → Except String α3} {m4 : α1 → α2 → α3 → Except String α4}
+    {m5 : α1 → α2 → α3 → α4 → Except String α5} {k : α1 → α2 → α3 → α4 → α5 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 =>
+          m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 => k a1 a2 a3 a4 a5) = .ok r) :
+    ∃ a1 a2 a3 a4 a5, k a1 a2 a3 a4 a5 = .ok r :=
+  (except_bind_5 h).elim fun a1 h1 => h1.elim fun a2 h2 => h2.elim fun a3 h3 =>
+    h3.elim fun a4 h4 => h4.elim fun a5 h5 => ⟨a1, a2, a3, a4, a5, h5.2.2.2.2.2⟩
+
+private theorem ex_guard_skip {β : Type} {c : Bool} {msg : String} {k : Unit → Except String β} {r : β}
+    (h : (guardOk c msg >>= k) = .ok r) : k () = .ok r := (ex_guard_ok h).2
+
+private theorem ex_ite_skip {β : Type} {c : Bool} {e : String} {k : Unit → Except String β} {r : β}
+    (h : (if c = true then (throw e >>= k) else k ()) = .ok r) : k () = .ok r := (except_ite_throw_ok h).2
+
+private theorem ex_ite_skip2 {β : Type} {c1 c2 : Bool} {e1 e2 : String} {k : Except String β} {r : β}
+    (h : (do
+      if c1 then throw e1
+      if c2 then throw e2
+      k) = .ok r) : k = .ok r := (except_ite_throw_2 h).2.2
+
 -- ============================================================================
 -- 1. `stepNeView` Extractors (Copy, Reshape, Transpose, MatMulTr)
 -- ============================================================================
@@ -66,12 +110,13 @@ private theorem stepNeView_extract_writeNeViewBuf {info : HwxInfo} {ws : Array D
         (if ctrl.transposeCW then c else w) val = .ok stW ∧
       st' = { stW with l2 := l2' } := by
   unfold stepNeView at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have ⟨d1, hD1, hStep⟩ := except_bind_ok hStep; rcases d1 with ⟨batchN, c, h, w⟩
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨ctrl, hCtrl, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨dst, hDst, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨⟨batchN, c, h, w⟩, hD1, hStep⟩
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩; replace hStep := except_bind_ok hStep; rcases hStep with ⟨ctrl, hCtrl, hStep⟩
+  replace hStep := ex_src2_ok hStep; replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨dst, hDst, hStep⟩
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩; replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
   cases hTr : ctrl.transposeCW <;> rw [hTr] at hW <;>
     exact ⟨batchN, c, h, w, ctrl, dst, stW, _, _, hD1, hCtrl, hDst, by simpa [hTr] using hW, rfl⟩
 
@@ -139,16 +184,15 @@ theorem stepNeViewCopy_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagNeViewCopy info out0 ws dims expSrc tid = .ok (dstReg, stages)) :
     OutWriteStep out0 dstReg dims st st' := by
   unfold validateDagNeViewCopy at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
   rcases stepNeView_extract_writeNeViewBuf hRegOk hStep with
     ⟨bn, c, h, w, ctrl, dst, stW, val, l2', hD1, hCtrl, hDst, hW, rfl⟩
-  (try dsimp only [] at hVal); have ⟨dV, hDV, hVal⟩ := except_bind_ok hVal; rcases dV with ⟨bnV, cV, hV, wV⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨ctrlV, hCtrlV, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨hTr, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrc, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOrd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
-  have hDEq := ok_eq_of_eq_ok hDV hD1; cases hDEq
-  have hCEq := ok_eq_of_eq_ok hCtrlV hCtrl; subst hCEq
+  replace hVal := ex_bind_subst hD1 hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_bind_subst hCtrl hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hTr, hVal⟩; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOrd, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩; cases hVal
   simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hDims hTr
   rcases hDims with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
   simp only [hTr, Bool.false_eq_true, ↓reduceIte] at hDst hW
@@ -163,23 +207,30 @@ theorem stepReshape_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagReshape info out0 ws inDims outDims expSrc tid = .ok (dstReg, stages)) :
     OutWriteStep out0 dstReg outDims st st' := by
   unfold validateDagReshape at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
   rcases stepNeView_extract_writeNeViewBuf hRegOk hStep with
     ⟨bn, c, h, w, ctrl, dst, stW, val, l2', hD1, hCtrl, hDst, hW, rfl⟩
-  (try dsimp only [] at hVal); have ⟨dV, hDV, hVal⟩ := except_bind_ok hVal; rcases dV with ⟨bnV, cV, hV, wV⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨ctrlV, hCtrlV, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨hTr, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h5, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOrd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
-  have hDEq := ok_eq_of_eq_ok hDV hD1; cases hDEq
-  have hCEq := ok_eq_of_eq_ok hCtrlV hCtrl; subst hCEq
+  replace hVal := ex_bind_subst hD1 hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_bind_subst hCtrl hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hTr, hVal⟩; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOrd, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩; cases hVal
   simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hDims hTr
   rcases hDims with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
   simp only [hTr, Bool.false_eq_true, ↓reduceIte] at hDst hW
   have hDstEq := ok_eq_of_eq_ok hDstV hDst; subst hDstEq
   rcases decodeNeViewDims_pos hD1 with ⟨_, hc, hh, hw⟩
   exact outWriteStep_with_l2 (neViewDst_toMemRegion3D_outWriteStep hc hh hw hDst hOrd hOut0 hW)
+
+private theorem mul_eq_of_dim1_or {i d s1 s2 : Nat} (hi : i < d) (h : d = 1 ∨ s1 = s2) :
+    i * s1 = i * s2 := by
+  rcases h with rfl | rfl
+  · have : i = 0 := by omega
+    subst this; simp
+  · rfl
 
 private theorem transpose_tmode_finish {out0 : ValidatedSurface}
     {dst : NeViewDstPort} {outDims : TensorDims} {bn c h w outRowSt : Nat}
@@ -215,70 +266,34 @@ private theorem transpose_tmode_finish {out0 : ValidatedSurface}
     ⟨hBn1, hCw, hHh, hWc, hcSt, hhSt⟩
   · have hRow : ∀ ch r, ch < outDims.c → r < outDims.h →
         dst.base + 0 * dst.nStride + r * dst.cStride + ch * dst.hStride =
-        dst.base + ch * (outDims.h * outRowSt) + r * outRowSt := by
-      intro ch r hch hr
-      have h1 : r * dst.cStride = r * outRowSt := by
-        rcases hcSt with hw1 | hcs
-        · have : r = 0 := by omega
-          subst this; simp
-        · exact congrArg (r * ·) hcs
-      have h2 : ch * dst.hStride = ch * (outDims.h * outRowSt) := by
-        rcases hhSt with hh1 | hhs
-        · have : ch = 0 := by omega
-          subst this; simp
-        · exact congrArg (ch * ·) hhs
-      simp only [Nat.zero_mul, Nat.add_zero]; rw [h1, h2]; omega
-    exact outWriteStep_with_l2 (writeNeViewBuf_outWriteStep_of_rowBij hValid rfl rfl rfl hDstDma hCw
-      hOut0' hAx
+        dst.base + ch * (outDims.h * outRowSt) + r * outRowSt := fun ch r hch hr => by
+      simp only [Nat.zero_mul, Nat.add_zero]
+      rw [mul_eq_of_dim1_or (hWh.symm ▸ hr) hcSt, mul_eq_of_dim1_or (hHc.symm ▸ hch) hhSt]; omega
+    exact outWriteStep_with_l2 (writeNeViewBuf_outWriteStep_of_rowBij hValid rfl rfl rfl hDstDma hCw hOut0' hAx
       (fun ch r hch hr => ⟨0, r, ch, by omega, by omega, by omega, hRow ch r hch hr⟩)
       (fun ni oc y hni hoc hy => by
         have hni0 : ni = 0 := by omega
-        subst hni0; exact ⟨y, oc, by omega, by omega, hRow y oc (by omega) (by omega)⟩)
-      hW)
+        subst hni0; exact ⟨y, oc, by omega, by omega, hRow y oc (by omega) (by omega)⟩) hW)
   · have hRow : ∀ ch r, ch < outDims.c → r < outDims.h →
         dst.base + ch * dst.nStride + r * dst.cStride + 0 * dst.hStride =
-        dst.base + ch * (outDims.h * outRowSt) + r * outRowSt := by
-      intro ch r hch hr
-      have h1 : ch * dst.nStride = ch * (outDims.h * outRowSt) := by
-        rcases hnSt with hb1 | hns
-        · have : ch = 0 := by omega
-          subst this; simp
-        · exact congrArg (ch * ·) hns
-      have h2 : r * dst.cStride = r * outRowSt := by
-        rcases hcSt with hw1 | hcs
-        · have : r = 0 := by omega
-          subst this; simp
-        · exact congrArg (r * ·) hcs
-      simp only [Nat.zero_mul, Nat.add_zero]; rw [h1, h2]
-    exact outWriteStep_with_l2 (writeNeViewBuf_outWriteStep_of_rowBij hValid rfl rfl rfl hDstDma hCw
-      hOut0' hAx
+        dst.base + ch * (outDims.h * outRowSt) + r * outRowSt := fun ch r hch hr => by
+      simp only [Nat.zero_mul, Nat.add_zero]
+      rw [mul_eq_of_dim1_or (hBnc.symm ▸ hch) hnSt, mul_eq_of_dim1_or (hWh.symm ▸ hr) hcSt]
+    exact outWriteStep_with_l2 (writeNeViewBuf_outWriteStep_of_rowBij hValid rfl rfl rfl hDstDma hCw hOut0' hAx
       (fun ch r hch hr => ⟨ch, r, 0, by omega, by omega, by omega, hRow ch r hch hr⟩)
       (fun ni oc y hni hoc hy => by
         have hy0 : y = 0 := by omega
-        subst hy0; exact ⟨ni, oc, by omega, by omega, hRow ni oc (by omega) (by omega)⟩)
-      hW)
+        subst hy0; exact ⟨ni, oc, by omega, by omega, hRow ni oc (by omega) (by omega)⟩) hW)
   · have hRow : ∀ ch r, ch < outDims.c → r < outDims.h →
         dst.base + 0 * dst.nStride + ch * dst.cStride + r * dst.hStride =
-        dst.base + ch * (outDims.h * outRowSt) + r * outRowSt := by
-      intro ch r hch hr
-      have h1 : ch * dst.cStride = ch * (outDims.h * outRowSt) := by
-        rcases hcSt with hw1 | hcs
-        · have : ch = 0 := by omega
-          subst this; simp
-        · exact congrArg (ch * ·) hcs
-      have h2 : r * dst.hStride = r * outRowSt := by
-        rcases hhSt with hh1 | hhs
-        · have : r = 0 := by omega
-          subst this; simp
-        · exact congrArg (r * ·) hhs
-      simp only [Nat.zero_mul, Nat.add_zero]; rw [h1, h2]
-    exact outWriteStep_with_l2 (writeNeViewBuf_outWriteStep_of_rowBij hValid rfl rfl rfl hDstDma hCw
-      hOut0' hAx
+        dst.base + ch * (outDims.h * outRowSt) + r * outRowSt := fun ch r hch hr => by
+      simp only [Nat.zero_mul, Nat.add_zero]
+      rw [mul_eq_of_dim1_or (hWc.symm ▸ hch) hcSt, mul_eq_of_dim1_or (hHh.symm ▸ hr) hhSt]
+    exact outWriteStep_with_l2 (writeNeViewBuf_outWriteStep_of_rowBij hValid rfl rfl rfl hDstDma hCw hOut0' hAx
       (fun ch r hch hr => ⟨0, ch, r, by omega, by omega, by omega, hRow ch r hch hr⟩)
       (fun ni oc y hni hoc hy => by
         have hni0 : ni = 0 := by omega
-        subst hni0; exact ⟨oc, y, by omega, by omega, hRow oc y (by omega) (by omega)⟩)
-      hW)
+        subst hni0; exact ⟨oc, y, by omega, by omega, hRow oc y (by omega) (by omega)⟩) hW)
 
 private theorem transpose_tmode_cases {inDims outDims : TensorDims} {dst : NeViewDstPort}
     {bn c h w outRowSt p1 p2 p3 : Nat}
@@ -330,16 +345,14 @@ theorem stepTranspose_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagTranspose info out0 ws inDims outDims perm expSrc tid = .ok (dstReg, stages)) :
     OutWriteStep out0 dstReg outDims st st' := by
   unfold validateDagTranspose at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨hPerm, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hOutD, hVal⟩ := ex_guard_ok hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hPerm, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOutD, hVal⟩
   rcases stepNeView_extract_writeNeViewBuf hRegOk hStep with
     ⟨bn, c, h, w, ctrl, dst, stW, val, l2', hD1, hCtrl, hDst, hW, rfl⟩
-  (try dsimp only [] at hVal); have ⟨dV, hDV, hVal⟩ := except_bind_ok hVal; rcases dV with ⟨bnV, cV, hV, wV⟩
-  have hDEq := ok_eq_of_eq_ok hD1 hDV; cases hDEq
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨ctrlV, hCtrlV, hVal⟩ := except_bind_ok hVal
-  have hCEq := ok_eq_of_eq_ok hCtrl hCtrlV; subst hCEq
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal
-  have hDstEq := ok_eq_of_eq_ok hDst hDstV; subst hDstEq
-  (try dsimp only [] at hVal); have ⟨hDmaG, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hCanon, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrcEq, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
+  replace hVal := ex_bind_subst hD1 hVal; replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_bind_subst hCtrl hVal; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_bind_subst hDst hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDmaG, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
   simp only [Bool.and_eq_true, beq_iff_eq, Bool.not_eq_true'] at hPerm hOutD hDmaG
   rcases hPerm with ⟨⟨hPermSz, hPerm0⟩, hPermV⟩
   rcases hDmaG with ⟨⟨⟨_, hDstDma⟩, _⟩, _⟩
@@ -353,9 +366,13 @@ theorem stepTranspose_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     simp only [hDstDma, Bool.false_eq_true, ↓reduceIte] at hRest
     rcases hRest with ⟨_, _, _, _, hAx⟩
     simp only [hTr, Bool.not_false, Bool.false_eq_true, ↓reduceIte] at hVal hW
-    (try dsimp only [] at hVal); have ⟨_hWpres, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrcSt, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨hDstSt, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨outRowSt, hRowEqP, hVal⟩ := except_bind_ok hVal
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+    replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+    replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDstSt, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨outRowSt, hRowEqP, hVal⟩
+    replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+    cases hVal
     have hRowEq : surfRow outDims = outRowSt := except_pure_ok hRowEqP
     subst hRowEq
     simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hDims hDstSt
@@ -386,16 +403,18 @@ theorem stepTranspose_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
         subst hni0; exact ⟨oc, y, hoc, hy, hRowEq oc y hoc hy⟩)
       hW)
   | true =>
-    rw [hTr] at hDst
+    rw [hTr] at hDst hVal hW
     have hDstP : neViewDstStridesOk dst bn w h c := (decodeNeViewDstPort_props hDst).1
     rcases hDstP with ⟨hBase64, hRest⟩
     simp only [hDstDma, Bool.false_eq_true, ↓reduceIte] at hRest
     rcases hRest with ⟨_, _, _, _, hAx⟩
-    simp only [hTr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hVal hW
-    (try dsimp only [] at hVal); have ⟨hNotWpres, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrcSt, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨hRowStOk, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hDstSt, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨outRowSt, hRowEqP, hVal⟩ := except_bind_ok hVal
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hVal hW
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hNotWpres, hVal⟩
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hRowStOk, hVal⟩
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDstSt, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨outRowSt, hRowEqP, hVal⟩
+    replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩; cases hVal
     have hRowDef := except_pure_ok hRowEqP
     rw [hRowDef] at hRowStOk hDstSt
     simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq,
@@ -422,15 +441,16 @@ theorem stepMatmulTr_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagMatmulTr info out0 ws heads rows cols expSrc tid = .ok (dstReg, stages)) :
     OutWriteStep out0 dstReg { c := heads * cols, h := 1, w := rows } st st' := by
   unfold validateDagMatmulTr at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
   rcases stepNeView_extract_writeNeViewBuf hRegOk hStep with
     ⟨bn, c, h, w, ctrl, dst, stW, val, l2', hD1, hCtrl, hDst, hW, rfl⟩
-  (try dsimp only [] at hVal); have hVal := ex_bind_subst hD1 hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have hVal := ex_bind_subst hCtrl hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hTrOr1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have hVal := ex_bind_subst hDst hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hDmaG, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hCanon, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrcEq, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrcSt, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨hDstSt, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_bind_subst hD1 hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_bind_subst hCtrl hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hTrOr1, hVal⟩; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_bind_subst hDst hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDmaG, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDstSt, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩; cases hVal
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hDims hTrOr1 hDmaG hDstSt
   rcases hDims with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
   rcases hDmaG with ⟨⟨⟨_, hDstDma⟩, _⟩, _⟩
@@ -519,34 +539,33 @@ private theorem stepNeMatmul_raw_extract {info : HwxInfo} {out0 : ValidatedSurfa
       st.writeNeMatmulBuf dst heads m n val = .ok stW ∧
       st' = { stW with l2 := l2' } := by
   unfold validateDagNeMatmulRaw at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨hRelocOk, hVal⟩ := ex_reqNone_ok hVal
-  (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨db, dm, dk, dn⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hSc, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨src, _hSrc, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨_hA1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hA2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hA3, hVal⟩ := ex_guard_ok hVal
-  have ⟨hOut0, hDstEq⟩ :
-      (match dstV.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true) = true ∧ dstV = dst := by
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩; replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRelocOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨db, dm, dk, dn⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩; replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨src, _, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal : (match dstV.target with | .outputSurf addr _ => addr == out0.sect.addr | _ => true) = true ∧ dstV = dst := by
     cases hsL2 : src.isL2 with
     | true =>
-      simp only [hsL2, ↓reduceIte] at hVal
-      (try dsimp only [] at hVal); have ⟨_hB, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hO, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+      simp only [hsL2, ↓reduceIte] at hVal; replace hVal := ex_guard_skip hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hO, hVal⟩; replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩; cases hVal
       exact ⟨hO, rfl⟩
     | false =>
-      simp only [hsL2, Bool.false_eq_true, ↓reduceIte] at hVal
-      (try dsimp only [] at hVal); have ⟨_hB1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hB2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hB3, hVal⟩ := ex_guard_ok hVal
-      (try dsimp only [] at hVal); have ⟨hO, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+      simp only [hsL2, Bool.false_eq_true, ↓reduceIte] at hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hO, hVal⟩; replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩; cases hVal
       exact ⟨hO, rfl⟩
-  subst hDstEq
+  rcases hVal with ⟨hOut0, rfl⟩
+  unfold stepNeMatmul at hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  extract_lets -underBinder +onlyGivenNames jp1 at hStep; rw [hRelocOk] at hStep; dsimp -zeta only [jp1] at hStep; clear jp1
+  replace hStep := ex_bind_subst hD1 hStep; replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_src2_ok hStep; replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_bind_subst hDstV hStep; replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep; replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_ite_skip hStep; replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
   simp only [Bool.and_eq_true, beq_iff_eq] at hDims
   rcases hDims with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
-  unfold stepNeMatmul at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  rw [hRelocOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDstV hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
   rcases decodeNeMatmulDims_pos hD1 with ⟨hbP, hmP, hkP, hnP⟩
   exact ⟨hbP, hmP, hkP, hnP, (decodeNeMatmulDstPort_props hDstV).1,
     out0_addr_of_guard hOut0, stW, _, _, hW, rfl⟩
@@ -559,7 +578,7 @@ theorem stepNeMatmulSingle_outWriteStep {info : HwxInfo} {out0 : ValidatedSurfac
     (hVal : validateDagNeMatmulSingle info out0 totalTasks taskId ws heads m k n scaleBits aReg bReg = .ok (dstReg, stages)) :
     OutWriteStep out0 dstReg { c := heads * m, h := 1, w := n } st st' := by
   unfold validateDagNeMatmulSingle at hVal
-  (try dsimp only [] at hVal); have ⟨pRaw, hRaw, hVal⟩ := except_bind_ok hVal; rcases pRaw with ⟨dst, stg⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨dst, stg⟩, hRaw, hVal⟩
   rcases stepNeMatmul_raw_extract hStep hRaw with
     ⟨hbP, hmP, _, hnP, ⟨hBase64, hMode⟩, hOut0, stW, val, l2', hW, rfl⟩
   cases hL2 : dst.isL2 with
@@ -580,7 +599,7 @@ theorem stepNeMatmulSingle_outWriteStep {info : HwxInfo} {out0 : ValidatedSurfac
     · intro sp ht; cases ht
   | false =>
     simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hVal hMode
-    (try dsimp only [] at hVal); have ⟨hStEq, hVal⟩ := ex_guard_ok hVal; cases hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hStEq, hVal⟩; cases hVal
     simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hStEq
     rcases hMode with ⟨_, hmGe, _, hnGe, _⟩
     let outDims : TensorDims := { c := heads * m, h := 1, w := n }
@@ -728,19 +747,22 @@ private theorem stepTask_neAct_extract {hwx : ByteArray} {info : HwxInfo}
        (lut = 1 ∧ relu = 0 ∧ noShift = 1 ∧ ∃ f, stepOneSrc info task.writes neActLutRegs true f st = .ok st') ∨
        (lut = 1 ∧ relu = 0 ∧ noShift ≠ 1 ∧ ∃ f, stepOneSrc info task.writes neActLutShiftRegs true f st = .ok st')) := by
   unfold stepTask at hStep
-  (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [hCls] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have ⟨dwW, hDw, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨pgi, hPgi, hStep⟩ := except_bind_ok hStep; obtain ⟨hPgi1, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨neO, hNeO, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨noSh, hNoSh, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨relu, hRelu, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨lut, hLut, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨neS, hNeS, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨scV, hScV, hStep⟩ := except_bind_ok hStep
+  replace hStep := ex_ite_skip hStep; rw [hCls] at hStep; dsimp -zeta only at hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨dwW, hDw, hStep⟩; replace hStep := except_bind_ok hStep; rcases hStep with ⟨pgi, hPgi, hStep⟩
+  replace hStep := except_ite_throw_ok hStep; rcases hStep with ⟨hPgi1, hStep⟩
+  replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩; replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩; replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨neO, hNeO, hStep⟩; replace hStep := except_bind_ok hStep; rcases hStep with ⟨noSh, hNoSh, hStep⟩
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨relu, hRelu, hStep⟩; replace hStep := except_bind_ok hStep; rcases hStep with ⟨lut, hLut, hStep⟩
+  replace hStep := ex_ite_skip hStep; replace hStep := except_bind_ok hStep; rcases hStep with ⟨neS, hNeS, hStep⟩
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨scV, hScV, hStep⟩
   have hPgiEq : pgi = 1 := by simp only [bne_eq_false_iff_eq] at hPgi1; exact hPgi1
   refine ⟨noSh, relu, lut, scV, by rw [hDw]; exact hPgiEq ▸ hPgi, by rw [hNeO]; exact hNoSh,
     by rw [hNeO]; exact hRelu, by rw [hNeO]; exact hLut, by rw [hNeS]; exact hScV, ?_⟩
   cases h1 : (lut == 0 && relu == 0) with
   | true =>
     simp only [h1, ↓reduceIte] at hStep
-    (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
+    replace hStep := ex_ite_skip2 hStep
     simp only [Bool.and_eq_true, beq_iff_eq] at h1
     exact Or.inl ⟨h1.1, h1.2, hStep⟩
   | false =>
@@ -748,7 +770,7 @@ private theorem stepTask_neAct_extract {hwx : ByteArray} {info : HwxInfo}
     cases h2 : (lut == 0 && relu == 1) with
     | true =>
       simp only [h2, ↓reduceIte] at hStep
-      (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
+      replace hStep := ex_ite_skip2 hStep
       simp only [Bool.and_eq_true, beq_iff_eq] at h2
       exact Or.inr (Or.inl ⟨h2.1, h2.2, hStep⟩)
     | false =>
@@ -756,7 +778,8 @@ private theorem stepTask_neAct_extract {hwx : ByteArray} {info : HwxInfo}
       cases h3 : (lut == 1 && relu == 0) with
       | true =>
         simp only [h3, ↓reduceIte] at hStep
-        (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨tbl, _hTbl, hStep⟩ := except_bind_ok hStep
+        replace hStep := ex_ite_skip hStep
+        replace hStep := ex_skip1 hStep; rcases hStep with ⟨tbl, hStep⟩
         simp only [Bool.and_eq_true, beq_iff_eq] at h3
         cases h4 : (noSh == 1) with
         | true =>
@@ -764,11 +787,51 @@ private theorem stepTask_neAct_extract {hwx : ByteArray} {info : HwxInfo}
           exact Or.inr (Or.inr (Or.inl ⟨h3.1, h3.2, beq_iff_eq.mp h4, _, hStep⟩))
         | false =>
           simp only [h4, Bool.false_eq_true, ↓reduceIte] at hStep
-          (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
+          replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+          replace hStep := ex_ite_skip hStep
+          replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+          replace hStep := ex_ite_skip hStep
           have hNe1 : noSh ≠ 1 := fun heq => by subst heq; cases h4
           exact Or.inr (Or.inr (Or.inr ⟨h3.1, h3.2, hNe1, _, hStep⟩))
       | false =>
         simp only [h3, Bool.false_eq_true, ↓reduceIte, unsupported] at hStep; cases hStep
+
+private theorem stepTask_dispatch {hwx : ByteArray} {info : HwxInfo}
+    {totalTasks taskId : Nat} {task : DecodedTask} {st st' : ProgState}
+    (hStep : stepTask hwx info totalTasks taskId task st = .ok st') :
+    (classifyTask task = .neView → stepNeView info task.writes st = .ok st') ∧
+    (classifyTask task = .neConv → stepNeConv hwx info totalTasks taskId task.writes st = .ok st') ∧
+    (classifyTask task = .pePool → stepPePool info task.writes st = .ok st') ∧
+    (classifyTask task = .nePool → stepNePool info task.writes st = .ok st') ∧
+    (classifyTask task = .peReduce → stepPeReduce info task.writes st = .ok st') ∧
+    (classifyTask task = .neChannelReduce → stepNeChannelReduce info task.writes st = .ok st') ∧
+    (classifyTask task = .neMatmul → stepNeMatmul info totalTasks taskId task.writes st = .ok st') := by
+  unfold stepTask at hStep
+  replace hStep := ex_ite_skip hStep
+  exact ⟨fun h => by rw [h] at hStep; exact hStep,
+         fun h => by rw [h] at hStep; exact hStep,
+         fun h => by rw [h] at hStep; exact hStep,
+         fun h => by rw [h] at hStep; exact hStep,
+         fun h => by rw [h] at hStep; exact hStep,
+         fun h => by rw [h] at hStep; exact hStep,
+         fun h => by rw [h] at hStep; exact hStep⟩
+
+private theorem stepTask_peTwoSrc {hwx : ByteArray} {info : HwxInfo}
+    {totalTasks taskId : Nat} {task : DecodedTask} {st st' : ProgState} {pcW mode : UInt32}
+    (hStep : stepTask hwx info totalTasks taskId task st = .ok st')
+    (hCls : (classifyTask task == .peOp) = true)
+    (hPc : reg task.writes regPeCommon "peCommon" = .ok pcW)
+    (hMode : decodeFieldChecked peCommonLayout pcW "mode" = .ok mode)
+    (hM2 : (mode == peCommonTwoSrcValue) = true) :
+    stepTwoSrc info task.writes st = .ok st' := by
+  unfold stepTask at hStep
+  replace hStep := ex_ite_skip hStep
+  rw [taskKind_eq_of_beq hCls] at hStep; dsimp -zeta only at hStep
+  replace hStep := ex_bind_subst hPc hStep
+  replace hStep := ex_bind_subst hMode hStep
+  rw [beq_iff_eq.mp hM2] at hStep
+  simp only [beq_self_eq_true, ↓reduceIte] at hStep
+  exact hStep
 
 private theorem stepNeActBody_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
     {totalTasks taskId : Nat} {task : DecodedTask} {dims : TensorDims} {srcReg dst : MemRegion}
@@ -807,6 +870,8 @@ private theorem stepNeActBody_outWriteStep {hwx : ByteArray} {info : HwxInfo} {o
     · rw [hNS0] at hN1; cases hN1
     · exact stepOneSrc_outWriteStep hOne hOneV
 
+-- (neAct finish is inlined cleanly with `replace` + `ex_guard_ok` / `ex_skip2` below)
+
 theorem stepTask_validateDagViewCopy {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
     {totalTasks taskId : Nat} {task : DecodedTask} {dims : TensorDims} {expSrc dst : MemRegion}
     {stages : List L2Range} {st st' : ProgState}
@@ -814,20 +879,21 @@ theorem stepTask_validateDagViewCopy {hwx : ByteArray} {info : HwxInfo} {out0 : 
     (hVal : validateDagViewCopy info out0 task dims expSrc taskId = .ok (dst, stages)) :
     OutWriteStep out0 dst dims st st' := by
   unfold validateDagViewCopy at hVal
-  (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal
+  replace hVal := ex_guard_skip hVal
   cases hCls : classifyTask task with
   | neView =>
     simp only [hCls, show (TaskKind.neView == .neView) = true by decide, ↓reduceIte] at hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [hCls] at hStep
-    exact stepNeViewCopy_outWriteStep hStep hVal
+    exact stepNeViewCopy_outWriteStep ((stepTask_dispatch hStep).1 hCls) hVal
   | neAct =>
     simp only [hCls, show (TaskKind.neAct == .neView) = false by decide, Bool.false_eq_true, ↓reduceIte] at hVal
-    (try dsimp only [] at hVal); have ⟨_hAct, hVal⟩ := ex_guard_ok hVal
+    replace hVal := ex_guard_skip hVal
     rcases stepTask_neAct_extract hCls hStep with ⟨_, _, lutS, _, _, _, _, hLutS, _, hDisj⟩
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨neO, hNeO, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨lutV, hLutV, hVal⟩ := except_bind_ok hVal
-    (try dsimp only [] at hVal); have ⟨hOp, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hSc, hVal⟩ := ex_guard_ok hVal
+    replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨neO, hNeO, hVal⟩; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨lutV, hLutV, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOp, hVal⟩
+    replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
     simp only [Bool.and_eq_true, beq_iff_eq] at hOp
     have hLutEq : lutV = lutS := ok_eq_of_eq_ok hLutV (by rw [hNeO] at hLutS; exact hLutS)
     subst hLutEq
@@ -837,7 +903,7 @@ theorem stepTask_validateDagViewCopy {hwx : ByteArray} {info : HwxInfo} {out0 : 
     · rw [hOp.1.2] at hL1; cases hL1
     · rw [hOp.1.2] at hL1; cases hL1
   | peOp | neConv | pePool | nePool | peReduce | neChannelReduce | neMatmul | unknown =>
-    simp only [hCls] at hVal; (try dsimp only [] at hVal); have ⟨hc, hVal⟩ := ex_guard_ok hVal; cases hc
+    simp only [hCls] at hVal; replace hVal := ex_guard_ok hVal; cases hVal.1
 
 theorem stepTask_validateDagNodeTask {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
     {totalTasks taskId : Nat} {nd : DagAneNode} {task : DecodedTask} {loc : LiveLocMap}
@@ -849,123 +915,116 @@ theorem stepTask_validateDagNodeTask {hwx : ByteArray} {info : HwxInfo} {out0 : 
   cases nd with
   | unary inId outId dims op =>
     dsimp only [DagAneNode.outDims]
-    (try dsimp only [] at hVal); have ⟨pSrc, _hSrc, hVal⟩ := except_bind_ok hVal; rcases pSrc with ⟨srcReg, srcD, srcNorm⟩; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨srcReg, srcD, srcNorm⟩, _, hVal⟩
+    replace hVal := ex_guard_skip hVal
     cases op with
     | peAbs =>
-      have ⟨hCls, hVal⟩ := ex_guard_ok hVal; have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal
-      have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; have ⟨hM1, hVal⟩ := ex_guard_ok hVal
-      have ⟨wOp, hOp, hVal⟩ := except_bind_ok hVal; have ⟨hAbs, hVal⟩ := ex_guard_ok hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM1, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨wOp, hOp, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hAbs, hVal⟩
       exact stepPeAbs_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 (Vane.Proofs.requireSome_ok_dag hOp) hAbs hVal
     | peSquare =>
-      have ⟨hCls, hVal⟩ := ex_guard_ok hVal; have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal
-      have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; have ⟨hM1, hVal⟩ := ex_guard_ok hVal
-      have ⟨wOp, hOp, hVal⟩ := except_bind_ok hVal; have ⟨hSq, hVal⟩ := ex_guard_ok hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM1, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨wOp, hOp, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hSq, hVal⟩
       exact stepPeSquare_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 (Vane.Proofs.requireSome_ok_dag hOp) hSq hVal
     | peChain inS bi sc =>
-      have ⟨hCls, hVal⟩ := ex_guard_ok hVal; have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal
-      have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; have ⟨hM1, hVal⟩ := ex_guard_ok hVal
-      have ⟨hFind, hVal⟩ := ex_reqNone_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-      have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM1, hVal⟩
+      replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hFind, hVal⟩; replace hVal := ex_guard_skip hVal
+      replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
       exact stepPeChain_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 hFind hVal
     | neAct actOp =>
       cases hCond : (actOp == .copy && classifyTask task == .neView) with
       | true =>
         simp only [hCond, ↓reduceIte] at hVal; simp only [Bool.and_eq_true] at hCond
-        unfold stepTask at hStep; have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCond.2] at hStep
-        exact stepNeViewCopy_outWriteStep hStep hVal
+        exact stepNeViewCopy_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCond.2)) hVal
       | false =>
         simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hVal
-        have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-        have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-        have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        have ⟨_, hVal⟩ := ex_guard_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        have ⟨_, hVal⟩ := ex_guard_ok hVal; have ⟨neO, hNeO, hVal⟩ := except_bind_ok hVal
-        have ⟨noV, hNoV, hVal⟩ := except_bind_ok hVal; have ⟨relV, hRelV, hVal⟩ := except_bind_ok hVal
-        have ⟨lutV, hLutV, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
+        replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+        replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+        replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩; replace hVal := ex_guard_skip hVal
+        replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+        replace hVal := except_bind_ok hVal; rcases hVal with ⟨neO, hNeO, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨noV, hNoV, hVal⟩
+        replace hVal := except_bind_ok hVal; rcases hVal with ⟨relV, hRelV, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨lutV, hLutV, hVal⟩
+        replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
         refine stepNeActBody_outWriteStep (srcReg := srcReg) (stages := stages) hStep hCls hNeO hNoV hRelV hLutV ?_
         cases hCfg : Vane.Backend.ValidateNeAct.expectedLutConfig? actOp with
         | none =>
-          rw [hCfg] at hVal; dsimp only at hVal
-          have ⟨hOp, hVal⟩ := ex_guard_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-          simp only [Bool.and_eq_true, beq_iff_eq] at hOp; exact Or.inl ⟨hOp.1.2, hVal⟩
+          rw [hCfg] at hVal; dsimp -zeta only at hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOp, hVal⟩
+          replace hVal := ex_guard_skip hVal; simp only [Bool.and_eq_true, beq_iff_eq] at hOp; exact Or.inl ⟨hOp.1.2, hVal⟩
         | some cfg =>
-          rcases cfg with ⟨_, _, shift?⟩; rw [hCfg] at hVal; dsimp only at hVal
-          have ⟨hLR, hVal⟩ := ex_guard_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-          have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
+          rcases cfg with ⟨_, _, shift?⟩; rw [hCfg] at hVal; dsimp -zeta only at hVal
+          replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hLR, hVal⟩; replace hVal := ex_guard_skip hVal
+          replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
           simp only [Bool.and_eq_true, beq_iff_eq] at hLR
           cases shift? with
-          | none =>
-            dsimp only at hVal; have ⟨hNS, hVal⟩ := ex_guard_ok hVal
-            exact Or.inr (Or.inl ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
+          | none => dsimp -zeta only at hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hNS, hVal⟩; exact Or.inr (Or.inl ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
           | some _ =>
-            dsimp only at hVal; have ⟨hNS, hVal⟩ := ex_guard_ok hVal
-            have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-            have ⟨_, hVal⟩ := ex_guard_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-            have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-            exact Or.inr (Or.inr ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
+            dsimp -zeta only at hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hNS, hVal⟩
+            replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+            replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal; exact Or.inr (Or.inr ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
   | binary xId zId outId xDims zDims outDims binOp rev =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hM2, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep; dsimp only at hStep
-    (try dsimp only [] at hStep); have hStep := ex_bind_subst hPc hStep; (try dsimp only [] at hStep); (try dsimp only [] at hStep); have hStep := ex_bind_subst hMode hStep; (try dsimp only [] at hStep)
-    rw [beq_iff_eq.mp hM2] at hStep; simp only [beq_self_eq_true, ↓reduceIte] at hStep
-    exact stepTwoSrc_outWriteStep hStep hVal
+    replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM2, hVal⟩
+    exact stepTwoSrc_outWriteStep (stepTask_peTwoSrc hStep hCls hPc hMode hM2) hVal
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeConv_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeConv_outWriteStep ((stepTask_dispatch hStep).2.1 (taskKind_eq_of_beq hCls)) hVal
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeConvQuant_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeConvQuant_outWriteStep ((stepTask_dispatch hStep).2.1 (taskKind_eq_of_beq hCls)) hVal
   | pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepPePool_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepPePool_outWriteStep ((stepTask_dispatch hStep).2.2.1 (taskKind_eq_of_beq hCls)) hVal
   | nePool inId outId inDims outDims kh kw sy sx pt pl kind =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNePool_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNePool_outWriteStep ((stepTask_dispatch hStep).2.2.2.1 (taskKind_eq_of_beq hCls)) hVal
   | peReduce inId outId inDims outDims rc rh kind =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepPeReduce_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepPeReduce_outWriteStep ((stepTask_dispatch hStep).2.2.2.2.1 (taskKind_eq_of_beq hCls)) hVal
   | neChannelReduce inId outId inDims outDims kind =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeChannelReduce_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeChannelReduce_outWriteStep ((stepTask_dispatch hStep).2.2.2.2.2.1 (taskKind_eq_of_beq hCls)) hVal
   | reshape inId outId inDims outDims applyNorm =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
     cases applyNorm with
     | true =>
-      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-      unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-      exact stepReshape_outWriteStep hStep hVal
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+      exact stepReshape_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCls)) hVal
     | false =>
-      simp only [Bool.not_false, ↓reduceIte] at hVal; (try dsimp only [] at hVal); have ⟨_hN, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-      unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-      exact stepReshape_outWriteStep hStep hVal
+      simp only [Bool.not_false, ↓reduceIte] at hVal; replace hVal := ex_guard_skip hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+      exact stepReshape_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCls)) hVal
   | transpose inId outId inDims outDims perm =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hN, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepTranspose_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepTranspose_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCls)) hVal
   | matmulTr inId outId heads rows cols =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepMatmulTr_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepMatmulTr_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCls)) hVal
   | neMatmul aId bId outId heads m k n m0 totalM scaleBits =>
-    (try dsimp only [] at hVal); have ⟨_hSingle, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeMatmulSingle_outWriteStep hStep hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeMatmulSingle_outWriteStep ((stepTask_dispatch hStep).2.2.2.2.2.2 (taskKind_eq_of_beq hCls)) hVal
   | constAnchor inId outId inDims =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeViewCopy_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeViewCopy_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCls)) hVal
   | slice4D inId outId inDims outDims c0 h0 w0 cStep hStep' =>
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hN, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hL, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨_hT, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hC, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeViewCopy_outWriteStep hStep hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeViewCopy_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCls)) hVal
   | _ => cases hVal
 
 theorem stepTask_validateStripNodeTask {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
@@ -978,79 +1037,71 @@ theorem stepTask_validateStripNodeTask {hwx : ByteArray} {info : HwxInfo} {out0 
       nd task outLo outHi inLo inHi stripLoc = .ok (dst, stages)) :
     OutWriteStep out0 dst { nd.outDims with h := outHi - outLo } st st' := by
   unfold validateStripNodeTask at hVal
-  (try dsimp only [] at hVal); have ⟨_hO, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hI, hVal⟩ := ex_guard_ok hVal
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
   cases nd with
   | unary inId outId dims op =>
     dsimp only [DagAneNode.outDims]
-    (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨srcReg, _hSrc, hVal⟩ := except_bind_ok hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := except_bind_ok hVal; rcases hVal with ⟨srcReg, _, hVal⟩
     cases op with
     | peAbs =>
-      have ⟨hCls, hVal⟩ := ex_guard_ok hVal; have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal
-      have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; have ⟨hM1, hVal⟩ := ex_guard_ok hVal
-      have ⟨wOp, hOp, hVal⟩ := except_bind_ok hVal; have ⟨hAbs, hVal⟩ := ex_guard_ok hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM1, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨wOp, hOp, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hAbs, hVal⟩
       exact stepPeAbs_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 (Vane.Proofs.requireSome_ok_dag hOp) hAbs hVal
     | peSquare =>
-      have ⟨hCls, hVal⟩ := ex_guard_ok hVal; have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal
-      have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; have ⟨hM1, hVal⟩ := ex_guard_ok hVal
-      have ⟨wOp, hOp, hVal⟩ := except_bind_ok hVal; have ⟨hSq, hVal⟩ := ex_guard_ok hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM1, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨wOp, hOp, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hSq, hVal⟩
       exact stepPeSquare_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 (Vane.Proofs.requireSome_ok_dag hOp) hSq hVal
     | peChain inS bi sc =>
-      have ⟨hCls, hVal⟩ := ex_guard_ok hVal; have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal
-      have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; have ⟨hM1, hVal⟩ := ex_guard_ok hVal
-      have ⟨hFind, hVal⟩ := ex_reqNone_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-      have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
+      replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM1, hVal⟩
+      replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hFind, hVal⟩; replace hVal := ex_guard_skip hVal
+      replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
       exact stepPeChain_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 hFind hVal
     | neAct actOp =>
       cases hCond : (actOp == .copy && classifyTask task == .neView) with
       | true =>
         simp only [hCond, ↓reduceIte] at hVal; simp only [Bool.and_eq_true] at hCond
-        unfold stepTask at hStep; have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCond.2] at hStep
-        exact stepNeViewCopy_outWriteStep hStep hVal
+        exact stepNeViewCopy_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCond.2)) hVal
       | false =>
         simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hVal
-        have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-        have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-        have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        have ⟨_, hVal⟩ := ex_guard_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        have ⟨_, hVal⟩ := ex_guard_ok hVal; have ⟨neO, hNeO, hVal⟩ := except_bind_ok hVal
-        have ⟨noV, hNoV, hVal⟩ := except_bind_ok hVal; have ⟨relV, hRelV, hVal⟩ := except_bind_ok hVal
-        have ⟨lutV, hLutV, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
+        replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+        replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+        replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩; replace hVal := ex_guard_skip hVal
+        replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+        replace hVal := except_bind_ok hVal; rcases hVal with ⟨neO, hNeO, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨noV, hNoV, hVal⟩
+        replace hVal := except_bind_ok hVal; rcases hVal with ⟨relV, hRelV, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨lutV, hLutV, hVal⟩
+        replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
         refine stepNeActBody_outWriteStep (srcReg := srcReg) (stages := stages) hStep hCls hNeO hNoV hRelV hLutV ?_
         cases hCfg : Vane.Backend.ValidateNeAct.expectedLutConfig? actOp with
         | none =>
-          rw [hCfg] at hVal; dsimp only at hVal
-          have ⟨hOp, hVal⟩ := ex_guard_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-          simp only [Bool.and_eq_true, beq_iff_eq] at hOp; exact Or.inl ⟨hOp.1.2, hVal⟩
+          rw [hCfg] at hVal; dsimp -zeta only at hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOp, hVal⟩
+          replace hVal := ex_guard_skip hVal; simp only [Bool.and_eq_true, beq_iff_eq] at hOp; exact Or.inl ⟨hOp.1.2, hVal⟩
         | some cfg =>
-          rcases cfg with ⟨_, _, shift?⟩; rw [hCfg] at hVal; dsimp only at hVal
-          have ⟨hLR, hVal⟩ := ex_guard_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-          have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
+          rcases cfg with ⟨_, _, shift?⟩; rw [hCfg] at hVal; dsimp -zeta only at hVal
+          replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hLR, hVal⟩; replace hVal := ex_guard_skip hVal
+          replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_skip hVal
           simp only [Bool.and_eq_true, beq_iff_eq] at hLR
           cases shift? with
-          | none =>
-            dsimp only at hVal; have ⟨hNS, hVal⟩ := ex_guard_ok hVal
-            exact Or.inr (Or.inl ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
+          | none => dsimp -zeta only at hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hNS, hVal⟩; exact Or.inr (Or.inl ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
           | some _ =>
-            dsimp only at hVal; have ⟨hNS, hVal⟩ := ex_guard_ok hVal
-            have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-            have ⟨_, hVal⟩ := ex_guard_ok hVal; have ⟨_, _, hVal⟩ := except_bind_ok hVal
-            have ⟨_, _, hVal⟩ := except_bind_ok hVal; have ⟨_, hVal⟩ := ex_guard_ok hVal
-            exact Or.inr (Or.inr ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
+            dsimp -zeta only at hVal; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hNS, hVal⟩
+            replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+            replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal; exact Or.inr (Or.inr ⟨hLR.1, beq_iff_eq.mp hNS, hVal⟩)
   | binary xId zId outId xDims zDims outDims binOp rev =>
-    (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hM2, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep; dsimp only at hStep
-    (try dsimp only [] at hStep); have hStep := ex_bind_subst hPc hStep; (try dsimp only [] at hStep); (try dsimp only [] at hStep); have hStep := ex_bind_subst hMode hStep; (try dsimp only [] at hStep)
-    rw [beq_iff_eq.mp hM2] at hStep; simp only [beq_self_eq_true, ↓reduceIte] at hStep
-    exact stepTwoSrc_outWriteStep hStep hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM2, hVal⟩
+    exact stepTwoSrc_outWriteStep (stepTask_peTwoSrc hStep hCls hPc hMode hM2) hVal
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
-    (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeConv_outWriteStep hStep hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeConv_outWriteStep ((stepTask_dispatch hStep).2.1 (taskKind_eq_of_beq hCls)) hVal
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
-    (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeConvQuant_outWriteStep hStep hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    exact stepNeConvQuant_outWriteStep ((stepTask_dispatch hStep).2.1 (taskKind_eq_of_beq hCls)) hVal
   | _ => cases hVal
 
 theorem stepTask_validate2DStripNodeTask {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
@@ -1063,94 +1114,86 @@ theorem stepTask_validate2DStripNodeTask {hwx : ByteArray} {info : HwxInfo} {out
       isCroppedOut nd task outLo outHi inLo inHi loc = .ok (dst, stages, cLo, cHi)) :
     OutWriteStep out0 dst { nd.outDims with h := outHi - outLo, w := if isCroppedOut then x1 - x0 else inX1 - inX0 } st st' := by
   unfold validate2DStripNodeTask at hVal
-  (try dsimp only [] at hVal); have ⟨_hO, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hI, hVal⟩ := ex_guard_ok hVal
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
   cases nd with
   | unary inId outId dims op =>
     dsimp only [DagAneNode.outDims]
-    (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨pSrc, _hSrc, hVal⟩ := except_bind_ok hVal; rcases pSrc with ⟨srcReg, cL, cH⟩
-    (try dsimp only [] at hVal); have ⟨p, hU, hVal⟩ := except_bind_ok hVal; cases hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨srcReg, cL, cH⟩, _, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨p, hU, hVal⟩; cases hVal
     unfold validate2DStripUnaryOp at hU
     cases op with
     | peAbs =>
-      have ⟨hCls, hU⟩ := ex_guard_ok hU; have ⟨pcW, hPc, hU⟩ := except_bind_ok hU
-      have ⟨mode, hMode, hU⟩ := except_bind_ok hU; have ⟨hM1, hU⟩ := ex_guard_ok hU
-      have ⟨wOp, hOp, hU⟩ := except_bind_ok hU; have ⟨hAbs, hU⟩ := ex_guard_ok hU
+      replace hU := ex_guard_ok hU; rcases hU with ⟨hCls, hU⟩; replace hU := except_bind_ok hU; rcases hU with ⟨pcW, hPc, hU⟩
+      replace hU := except_bind_ok hU; rcases hU with ⟨mode, hMode, hU⟩; replace hU := ex_guard_ok hU; rcases hU with ⟨hM1, hU⟩
+      replace hU := except_bind_ok hU; rcases hU with ⟨wOp, hOp, hU⟩; replace hU := ex_guard_ok hU; rcases hU with ⟨hAbs, hU⟩
       exact stepPeAbs_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 (Vane.Proofs.requireSome_ok_dag hOp) hAbs hU
     | peSquare =>
-      have ⟨hCls, hU⟩ := ex_guard_ok hU; have ⟨pcW, hPc, hU⟩ := except_bind_ok hU
-      have ⟨mode, hMode, hU⟩ := except_bind_ok hU; have ⟨hM1, hU⟩ := ex_guard_ok hU
-      have ⟨wOp, hOp, hU⟩ := except_bind_ok hU; have ⟨hSq, hU⟩ := ex_guard_ok hU
+      replace hU := ex_guard_ok hU; rcases hU with ⟨hCls, hU⟩; replace hU := except_bind_ok hU; rcases hU with ⟨pcW, hPc, hU⟩
+      replace hU := except_bind_ok hU; rcases hU with ⟨mode, hMode, hU⟩; replace hU := ex_guard_ok hU; rcases hU with ⟨hM1, hU⟩
+      replace hU := except_bind_ok hU; rcases hU with ⟨wOp, hOp, hU⟩; replace hU := ex_guard_ok hU; rcases hU with ⟨hSq, hU⟩
       exact stepPeSquare_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 (Vane.Proofs.requireSome_ok_dag hOp) hSq hU
     | peChain inS bi sc =>
-      have ⟨hCls, hU⟩ := ex_guard_ok hU; have ⟨pcW, hPc, hU⟩ := except_bind_ok hU
-      have ⟨mode, hMode, hU⟩ := except_bind_ok hU; have ⟨hM1, hU⟩ := ex_guard_ok hU
-      have ⟨hFind, hU⟩ := ex_reqNone_ok hU; have ⟨_, hU⟩ := ex_guard_ok hU
-      have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU
+      replace hU := ex_guard_ok hU; rcases hU with ⟨hCls, hU⟩; replace hU := except_bind_ok hU; rcases hU with ⟨pcW, hPc, hU⟩
+      replace hU := except_bind_ok hU; rcases hU with ⟨mode, hMode, hU⟩; replace hU := ex_guard_ok hU; rcases hU with ⟨hM1, hU⟩
+      replace hU := ex_reqNone_ok hU; rcases hU with ⟨hFind, hU⟩; replace hU := ex_guard_skip hU
+      replace hU := ex_skip3 hU; rcases hU with ⟨_, _, _, hU⟩
       exact stepPeChain_outWriteStep hStep (taskKind_eq_of_beq hCls) hPc hMode hM1 hFind hU
     | neAct actOp =>
       cases hCond : (actOp == .copy && classifyTask task == .neView) with
       | true =>
         simp only [hCond, ↓reduceIte] at hU; simp only [Bool.and_eq_true] at hCond
-        unfold stepTask at hStep; have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCond.2] at hStep
-        exact stepNeViewCopy_outWriteStep hStep hU
+        exact stepNeViewCopy_outWriteStep ((stepTask_dispatch hStep).1 (taskKind_eq_of_beq hCond.2)) hU
       | false =>
         simp only [hCond, Bool.false_eq_true, ↓reduceIte] at hU
-        have ⟨hCls, hU⟩ := ex_guard_ok hU
-        have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, hU⟩ := ex_guard_ok hU
-        have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU
-        have ⟨_, hU⟩ := ex_guard_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU
-        have ⟨_, hU⟩ := ex_guard_ok hU; have ⟨neO, hNeO, hU⟩ := except_bind_ok hU
-        have ⟨noV, hNoV, hU⟩ := except_bind_ok hU; have ⟨relV, hRelV, hU⟩ := except_bind_ok hU
-        have ⟨lutV, hLutV, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU
+        replace hU := ex_guard_ok hU; rcases hU with ⟨hCls, hU⟩
+        replace hU := ex_skip2 hU; rcases hU with ⟨_, _, hU⟩; replace hU := ex_guard_skip hU
+        replace hU := ex_skip3 hU; rcases hU with ⟨_, _, _, hU⟩; replace hU := ex_guard_skip hU
+        replace hU := ex_skip2 hU; rcases hU with ⟨_, _, hU⟩; replace hU := ex_guard_skip hU
+        replace hU := except_bind_ok hU; rcases hU with ⟨neO, hNeO, hU⟩; replace hU := except_bind_ok hU; rcases hU with ⟨noV, hNoV, hU⟩
+        replace hU := except_bind_ok hU; rcases hU with ⟨relV, hRelV, hU⟩; replace hU := except_bind_ok hU; rcases hU with ⟨lutV, hLutV, hU⟩
+        replace hU := ex_skip2 hU; rcases hU with ⟨_, _, hU⟩
         refine stepNeActBody_outWriteStep (srcReg := srcReg) (stages := p.2) hStep hCls hNeO hNoV hRelV hLutV ?_
         cases hCfg : Vane.Backend.ValidateNeAct.expectedLutConfig? actOp with
         | none =>
-          rw [hCfg] at hU; dsimp only at hU
-          have ⟨hOp, hU⟩ := ex_guard_ok hU; have ⟨_, hU⟩ := ex_guard_ok hU
-          simp only [Bool.and_eq_true, beq_iff_eq] at hOp; exact Or.inl ⟨hOp.1.2, hU⟩
+          rw [hCfg] at hU; dsimp -zeta only at hU; replace hU := ex_guard_ok hU; rcases hU with ⟨hOp, hU⟩
+          replace hU := ex_guard_skip hU; simp only [Bool.and_eq_true, beq_iff_eq] at hOp; exact Or.inl ⟨hOp.1.2, hU⟩
         | some cfg =>
-          rcases cfg with ⟨_, _, shift?⟩; rw [hCfg] at hU; dsimp only at hU
-          have ⟨hLR, hU⟩ := ex_guard_ok hU; have ⟨_, hU⟩ := ex_guard_ok hU
-          have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, hU⟩ := ex_guard_ok hU
+          rcases cfg with ⟨_, _, shift?⟩; rw [hCfg] at hU; dsimp -zeta only at hU
+          replace hU := ex_guard_ok hU; rcases hU with ⟨hLR, hU⟩; replace hU := ex_guard_skip hU
+          replace hU := ex_skip1 hU; rcases hU with ⟨_, hU⟩; replace hU := ex_guard_skip hU
           simp only [Bool.and_eq_true, beq_iff_eq] at hLR
           cases shift? with
-          | none =>
-            dsimp only at hU; have ⟨hNS, hU⟩ := ex_guard_ok hU
-            exact Or.inr (Or.inl ⟨hLR.1, beq_iff_eq.mp hNS, hU⟩)
+          | none => dsimp -zeta only at hU; replace hU := ex_guard_ok hU; rcases hU with ⟨hNS, hU⟩; exact Or.inr (Or.inl ⟨hLR.1, beq_iff_eq.mp hNS, hU⟩)
           | some _ =>
-            dsimp only at hU; have ⟨hNS, hU⟩ := ex_guard_ok hU
-            have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU
-            have ⟨_, hU⟩ := ex_guard_ok hU; have ⟨_, _, hU⟩ := except_bind_ok hU
-            have ⟨_, _, hU⟩ := except_bind_ok hU; have ⟨_, hU⟩ := ex_guard_ok hU
-            exact Or.inr (Or.inr ⟨hLR.1, beq_iff_eq.mp hNS, hU⟩)
+            dsimp -zeta only at hU; replace hU := ex_guard_ok hU; rcases hU with ⟨hNS, hU⟩
+            replace hU := ex_skip2 hU; rcases hU with ⟨_, _, hU⟩; replace hU := ex_guard_skip hU
+            replace hU := ex_skip2 hU; rcases hU with ⟨_, _, hU⟩; replace hU := ex_guard_skip hU; exact Or.inr (Or.inr ⟨hLR.1, beq_iff_eq.mp hNS, hU⟩)
   | binary xId zId outId xDims zDims outDims binOp rev =>
-    (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hC, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨pcW, hPc, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨mode, hMode, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hM2, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨p, hTwo, hVal⟩ := except_bind_ok hVal; cases hVal
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep; dsimp only at hStep
-    (try dsimp only [] at hStep); have hStep := ex_bind_subst hPc hStep; (try dsimp only [] at hStep); (try dsimp only [] at hStep); have hStep := ex_bind_subst hMode hStep; (try dsimp only [] at hStep)
-    rw [beq_iff_eq.mp hM2] at hStep; simp only [beq_self_eq_true, ↓reduceIte] at hStep
-    exact stepTwoSrc_outWriteStep hStep hTwo
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩; replace hVal := except_bind_ok hVal; rcases hVal with ⟨pcW, hPc, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨mode, hMode, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hM2, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨p, hTwo, hVal⟩; cases hVal
+    exact stepTwoSrc_outWriteStep (stepTask_peTwoSrc hStep hCls hPc hMode hM2) hTwo
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
-    (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨p, hConv, hVal⟩ := except_bind_ok hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨p, hConv, hVal⟩
     have hDstEq : p = (dst, stages) := by
-      split at hVal
-      · (try dsimp only [] at hVal); have ⟨_hC, hVal⟩ := ex_guard_ok hVal; cases hVal; rfl
-      · cases hVal; rfl
+      cases h3 : (kh == 3 && kw == 3 && pt == 1 && pl == 1) with
+      | true => simp only [h3, ↓reduceIte] at hVal; replace hVal := ex_guard_skip hVal; cases hVal; rfl
+      | false => simp only [h3, Bool.false_eq_true, ↓reduceIte] at hVal; cases hVal; rfl
     subst hDstEq
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeConv_outWriteStep hStep hConv
+    exact stepNeConv_outWriteStep ((stepTask_dispatch hStep).2.1 (taskKind_eq_of_beq hCls)) hConv
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
-    (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨p, hConv, hVal⟩ := except_bind_ok hVal
+    replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+    replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩; replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCls, hVal⟩
+    replace hVal := except_bind_ok hVal; rcases hVal with ⟨p, hConv, hVal⟩
     have hDstEq : p = (dst, stages) := by
-      split at hVal
-      · (try dsimp only [] at hVal); have ⟨_hC, hVal⟩ := ex_guard_ok hVal; cases hVal; rfl
-      · cases hVal; rfl
+      cases h3 : (kh == 3 && kw == 3 && pt == 1 && pl == 1) with
+      | true => simp only [h3, ↓reduceIte] at hVal; replace hVal := ex_guard_skip hVal; cases hVal; rfl
+      | false => simp only [h3, Bool.false_eq_true, ↓reduceIte] at hVal; cases hVal; rfl
     subst hDstEq
-    unfold stepTask at hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rw [taskKind_eq_of_beq hCls] at hStep
-    exact stepNeConvQuant_outWriteStep hStep hConv
+    exact stepNeConvQuant_outWriteStep ((stepTask_dispatch hStep).2.1 (taskKind_eq_of_beq hCls)) hConv
   | _ => cases hVal
 
 end Vane.Proofs.Elf.OutputPadding

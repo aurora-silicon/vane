@@ -82,6 +82,42 @@ theorem out0_addr_of_guard {out0 : ValidatedSurface} {t : MemTarget}
     ∀ addr sp, t = .outputSurf addr sp → addr = out0.sect.addr := by
   intro addr sp ht; rw [ht] at h; exact beq_iff_eq.mp h
 
+private theorem ex_skip1 {α β : Type} {m : Except String α} {k : α → Except String β} {r : β}
+    (h : (m >>= k) = .ok r) : ∃ a, k a = .ok r := by
+  obtain ⟨a, _, h⟩ := except_bind_ok h; exact ⟨a, h⟩
+
+private theorem ex_skip2 {α1 α2 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {k : α1 → α2 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => k a1 a2) = .ok r) :
+    ∃ a1 a2, k a1 a2 = .ok r := by
+  obtain ⟨a1, _, h⟩ := except_bind_ok h
+  obtain ⟨a2, _, h⟩ := except_bind_ok h
+  exact ⟨a1, a2, h⟩
+
+private theorem ex_skip3 {α1 α2 α3 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
+    {k : α1 → α2 → α3 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => k a1 a2 a3) = .ok r) :
+    ∃ a1 a2 a3, k a1 a2 a3 = .ok r := by
+  obtain ⟨a1, _, h⟩ := except_bind_ok h
+  obtain ⟨a2, _, h⟩ := except_bind_ok h
+  obtain ⟨a3, _, h⟩ := except_bind_ok h
+  exact ⟨a1, a2, a3, h⟩
+
+private theorem ex_skip4 {α1 α2 α3 α4 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2}
+    {m3 : α1 → α2 → Except String α3} {m4 : α1 → α2 → α3 → Except String α4}
+    {k : α1 → α2 → α3 → α4 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 =>
+          m4 a1 a2 a3 >>= fun a4 => k a1 a2 a3 a4) = .ok r) :
+    ∃ a1 a2 a3 a4, k a1 a2 a3 a4 = .ok r := by
+  obtain ⟨a1, _, h⟩ := except_bind_ok h
+  obtain ⟨a2, _, h⟩ := except_bind_ok h
+  obtain ⟨a3, _, h⟩ := except_bind_ok h
+  obtain ⟨a4, _, h⟩ := except_bind_ok h
+  exact ⟨a1, a2, a3, a4, h⟩
+
 private theorem ex_skip5 {α1 α2 α3 α4 α5 β : Type}
     {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
     {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
@@ -95,6 +131,44 @@ private theorem ex_skip5 {α1 α2 α3 α4 α5 β : Type}
   obtain ⟨a4, _, h⟩ := except_bind_ok h
   obtain ⟨a5, _, h⟩ := except_bind_ok h
   exact ⟨a1, a2, a3, a4, a5, h⟩
+
+private theorem ex_skip6 {α1 α2 α3 α4 α5 α6 β : Type}
+    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
+    {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
+    {m6 : α1 → α2 → α3 → α4 → α5 → Except String α6}
+    {k : α1 → α2 → α3 → α4 → α5 → α6 → Except String β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 =>
+          m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 =>
+          m6 a1 a2 a3 a4 a5 >>= fun a6 => k a1 a2 a3 a4 a5 a6) = .ok r) :
+    ∃ a1 a2 a3 a4 a5 a6, k a1 a2 a3 a4 a5 a6 = .ok r := by
+  obtain ⟨a1, _, h⟩ := except_bind_ok h
+  obtain ⟨a2, a3, a4, a5, a6, h⟩ := ex_skip5 h
+  exact ⟨a1, a2, a3, a4, a5, a6, h⟩
+
+private theorem ex_guard_skip {β : Type} {c : Bool} {msg : String} {k : Unit → Except String β} {r : β}
+    (h : (guardOk c msg >>= k) = .ok r) : k () = .ok r :=
+  (ex_guard_ok h).2
+
+private theorem ex_ite_skip {β : Type} {c : Bool} {e : String} {k : Unit → Except String β} {r : β}
+    (h : (if c = true then (throw e >>= k) else k ()) = .ok r) : k () = .ok r :=
+  (except_ite_throw_ok h).2
+
+private theorem ex_ite_skip2 {β : Type} {c1 c2 : Bool} {e1 e2 : String} {k : Except String β} {r : β}
+    (h : (do
+      if c1 then throw e1
+      if c2 then throw e2
+      k) = .ok r) : k = .ok r :=
+  (except_ite_throw_2 h).2.2
+
+private theorem ex_ite_skip4 {β : Type} {c1 c2 c3 c4 : Bool} {e1 e2 e3 e4 : String}
+    {k : Except String β} {r : β}
+    (h : (do
+      if c1 then throw e1
+      if c2 then throw e2
+      if c3 then throw e3
+      if c4 then throw e4
+      k) = .ok r) : k = .ok r :=
+  (except_ite_throw_2 (except_ite_throw_2 h).2.2).2.2
 
 private theorem ex_ite2_throw {α : Type} {c1 c2 : Bool} {t1 t2 : Except String α} {e : String} {r : α}
     (h : (if c1 = true then t1 else if c2 = true then t2 else Except.error e) = .ok r) :
@@ -228,11 +302,11 @@ theorem decodeNeConvCfg_hx_vy_pos {ws : Array DecodedWrite}
     (hOk : decodeNeConvCfg ws hin win hout wout = .ok (kh, kw, sy, sx, pt, pl, hx, vy)) :
     0 < hx ∧ 0 < vy := by
   unfold decodeNeConvCfg at hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk
-  (try dsimp only [] at hOk); have ⟨_, hOk⟩ := except_ite_throw_ok hOk; (try dsimp only [] at hOk); have ⟨_, hOk⟩ := except_ite_throw_ok hOk
-  obtain ⟨hHV, hOk⟩ := except_ite_throw_ok hOk
-  (try dsimp only [] at hOk); have ⟨_, hOk⟩ := except_ite_throw_ok hOk; (try dsimp only [] at hOk); have ⟨_, hOk⟩ := except_ite_throw_ok hOk; (try dsimp only [] at hOk); have ⟨_, hOk⟩ := except_ite_throw_ok hOk; (try dsimp only [] at hOk); have ⟨_, hOk⟩ := except_ite_throw_ok hOk
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
+  replace hOk := ex_skip4 hOk; rcases hOk with ⟨_, _, _, _, hOk⟩
+  replace hOk := ex_ite_skip2 hOk
+  replace hOk := except_ite_throw_ok hOk; rcases hOk with ⟨hHV, hOk⟩
+  replace hOk := ex_ite_skip4 hOk
   cases hOk
   simp only [Bool.or_eq_false_iff, Bool.and_eq_false_iff, bne_eq_false_iff_eq] at hHV
   omega
@@ -240,29 +314,24 @@ theorem decodeNeConvCfg_hx_vy_pos {ws : Array DecodedWrite}
 theorem decodeNeChannelReduceDims_pos {ws : Array DecodedWrite} {ci h w : Nat}
     (hOk : decodeNeChannelReduceDims ws = .ok (ci, h, w)) : 0 < h ∧ 0 < w := by
   unfold decodeNeChannelReduceDims at hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨hZero, hOk⟩ := except_ite_throw_ok hOk
-  have hOk := (except_ite_throw_ok hOk).2
-  have hOk := (except_ite_throw_ok hOk).2
-  dsimp -zeta only at hOk
-  extract_lets -underBinder +onlyGivenNames jp at hOk
-  have hOk : jp () = .ok (ci, h, w) := by
-    generalize ws.find? (fun x => x.byteAddr == regBatchN) = oB at hOk
-    cases oB with | none => exact hOk | some _ => exact (except_ite_throw_ok hOk).2
-  dsimp -zeta only [jp] at hOk; cases hOk
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
+  replace hOk := except_ite_throw_ok hOk; rcases hOk with ⟨hZero, hOk⟩
+  replace hOk := ex_ite_skip2 hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hZero
-  exact ⟨Nat.pos_of_ne_zero hZero.1.1.2, Nat.pos_of_ne_zero hZero.1.1.1⟩
+  generalize ws.find? (fun x => x.byteAddr == regBatchN) = oB at hOk
+  cases oB with
+  | none => cases hOk; exact ⟨Nat.pos_of_ne_zero hZero.1.1.2, Nat.pos_of_ne_zero hZero.1.1.1⟩
+  | some _ => replace hOk := ex_ite_skip hOk; cases hOk; exact ⟨Nat.pos_of_ne_zero hZero.1.1.2, Nat.pos_of_ne_zero hZero.1.1.1⟩
 
 theorem decodePeReduceDims_pos {ws : Array DecodedWrite} {sN sC sH sD w : Nat}
     (hOk : decodePeReduceDims ws = .ok (sN, sC, sH, sD, w)) : 0 < sN ∧ 0 < sC := by
   unfold decodePeReduceDims at hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk
-  obtain ⟨hZero, hOk⟩ := except_ite_throw_ok hOk
-  have hOk := (except_ite_throw_ok hOk).2
+  replace hOk := ex_skip6 hOk; rcases hOk with ⟨_, _, _, _, _, _, hOk⟩
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
+  replace hOk := except_ite_throw_ok hOk; rcases hOk with ⟨hZero, hOk⟩
+  replace hOk := ex_ite_skip hOk
   cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hZero
   exact ⟨Nat.pos_of_ne_zero hZero.2, Nat.pos_of_ne_zero hZero.1.1.1.2⟩
@@ -270,32 +339,35 @@ theorem decodePeReduceDims_pos {ws : Array DecodedWrite} {sN sC sH sD w : Nat}
 theorem decodeNeViewDims_pos {ws : Array DecodedWrite} {bn c h w : Nat}
     (hOk : decodeNeViewDims ws = .ok (bn, c, h, w)) : 0 < bn ∧ 0 < c ∧ 0 < h ∧ 0 < w := by
   unfold decodeNeViewDims at hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
+  replace hOk := ex_skip5 hOk; rcases hOk with ⟨_, _, _, _, _, hOk⟩
   extract_lets -underBinder +onlyGivenNames _cOut jpDin at hOk
-  obtain ⟨dIn, hOk⟩ : ∃ v, jpDin v = .ok (bn, c, h, w) := by
+  replace hOk : ∃ v, jpDin v = .ok (bn, c, h, w) := by
     generalize ws.find? (fun x => x.byteAddr == regDin) = o1 at hOk
     cases o1 with
     | none => exact ⟨1, hOk⟩
-    | some wd => (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; exact ⟨_, hOk⟩
+    | some wd => dsimp -zeta only at hOk; replace hOk := ex_skip1 hOk; rcases hOk with ⟨_, hOk⟩; exact ⟨_, hOk⟩
+  rcases hOk with ⟨dIn, hOk⟩
   dsimp -zeta only [jpDin] at hOk
   extract_lets -underBinder +onlyGivenNames jpDout at hOk
-  obtain ⟨dOut, hOk⟩ : ∃ v, jpDout v = .ok (bn, c, h, w) := by
+  replace hOk : ∃ v, jpDout v = .ok (bn, c, h, w) := by
     generalize ws.find? (fun x => x.byteAddr == regDout) = o2 at hOk
     cases o2 with
     | none => exact ⟨1, hOk⟩
-    | some wd => (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; exact ⟨_, hOk⟩
+    | some wd => dsimp -zeta only at hOk; replace hOk := ex_skip1 hOk; rcases hOk with ⟨_, hOk⟩; exact ⟨_, hOk⟩
+  rcases hOk with ⟨dOut, hOk⟩
   dsimp -zeta only [jpDout] at hOk
   extract_lets -underBinder +onlyGivenNames jpBn at hOk
-  obtain ⟨batchN, hOk⟩ : ∃ v, jpBn v = .ok (bn, c, h, w) := by
+  replace hOk : ∃ v, jpBn v = .ok (bn, c, h, w) := by
     generalize ws.find? (fun x => x.byteAddr == regBatchN) = o3 at hOk
     cases o3 with
     | none => exact ⟨1, hOk⟩
-    | some wn => (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; exact ⟨_, hOk⟩
+    | some wn => dsimp -zeta only at hOk; replace hOk := ex_skip1 hOk; rcases hOk with ⟨_, hOk⟩; exact ⟨_, hOk⟩
+  rcases hOk with ⟨batchN, hOk⟩
   dsimp -zeta only [jpBn] at hOk
-  have hOk := (except_ite_throw_ok hOk).2
-  obtain ⟨hZero, hOk⟩ := except_ite_throw_ok hOk
-  have hOk := (except_ite_throw_ok hOk).2
+  replace hOk := ex_ite_skip hOk
+  replace hOk := except_ite_throw_ok hOk; rcases hOk with ⟨hZero, hOk⟩
+  replace hOk := ex_ite_skip hOk
   cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hZero
   exact ⟨Nat.pos_of_ne_zero hZero.2, Nat.pos_of_ne_zero hZero.1.2,
@@ -304,22 +376,21 @@ theorem decodeNeViewDims_pos {ws : Array DecodedWrite} {bn c h w : Nat}
 theorem decodeNeMatmulDims_pos {ws : Array DecodedWrite} {b m k n : Nat}
     (hOk : decodeNeMatmulDims ws = .ok (b, m, k, n)) : 0 < b ∧ 0 < m ∧ 0 < k ∧ 0 < n := by
   unfold decodeNeMatmulDims at hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨_, _, _, _, _, hOk⟩ := ex_skip5 hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
-  obtain ⟨_, _, hOk⟩ := except_bind_ok hOk
+  replace hOk := ex_skip6 hOk; rcases hOk with ⟨_, _, _, _, _, _, hOk⟩
+  replace hOk := ex_skip6 hOk; rcases hOk with ⟨_, _, _, _, _, _, hOk⟩
   extract_lets -underBinder +onlyGivenNames _th jpB at hOk
-  obtain ⟨bv, hOk⟩ : ∃ v, jpB v = .ok (b, m, k, n) := by
+  replace hOk : ∃ v, jpB v = .ok (b, m, k, n) := by
     generalize ws.find? (fun x => x.byteAddr == regBatchN) = oB at hOk
     cases oB with
     | none => exact ⟨1, hOk⟩
-    | some wB => (try dsimp only [] at hOk); have ⟨_, _, hOk⟩ := except_bind_ok hOk; exact ⟨_, hOk⟩
+    | some wB => dsimp -zeta only at hOk; replace hOk := ex_skip1 hOk; rcases hOk with ⟨_, hOk⟩; exact ⟨_, hOk⟩
+  rcases hOk with ⟨bv, hOk⟩
   dsimp -zeta only [jpB] at hOk
-  have hOk := (except_ite_throw_ok hOk).2
-  obtain ⟨hN, hOk⟩ := except_ite_throw_ok hOk
-  obtain ⟨hBmk, hOk⟩ := except_ite_throw_ok hOk
-  have hOk := (except_ite_prop_throw_ok hOk).2
-  have hOk := (except_ite_throw_ok hOk).2
+  replace hOk := ex_ite_skip hOk
+  replace hOk := except_ite_throw_ok hOk; rcases hOk with ⟨hN, hOk⟩
+  replace hOk := except_ite_throw_ok hOk; rcases hOk with ⟨hBmk, hOk⟩
+  replace hOk := (except_ite_prop_throw_ok hOk).2
+  replace hOk := ex_ite_skip hOk
   cases hOk
   simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hN hBmk
   exact ⟨Nat.pos_of_ne_zero hBmk.2, Nat.pos_of_ne_zero hBmk.1.2,
@@ -337,19 +408,28 @@ theorem stepOneSrc_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagOneSrc info out0 ws known isNeAct dims expSrc tid = .ok (dst, stages)) :
     OutWriteStep out0 dst dims st st' := by
   unfold validateDagOneSrc at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨c, h, w⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hSrc, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨c, h, w⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  cases hVal
+  unfold stepOneSrc at hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := ex_bind_subst hD1 hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_src2_ok hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_bind_subst hDstV hStep
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩
+  cases hStep
   simp only [Bool.and_eq_true, beq_iff_eq] at hDims
   rcases hDims with ⟨⟨rfl, rfl⟩, rfl⟩
-  unfold stepOneSrc at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDstV hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
   rcases decodeDims_pos hD1 with ⟨hc, hh, hw⟩
   exact outWriteStep_with_l2 (writeBuf_outWriteStep
     ⟨hc, hh, hw, (decodeResMemPort_props hDstV).1⟩
@@ -363,105 +443,47 @@ theorem stepTwoSrc_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagTwoSrc info out0 ws op rev xDims zDims outDims xReg zReg tid = .ok (dst, stages)) :
     OutWriteStep out0 dst outDims st st' := by
   unfold validateDagTwoSrc at hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hOp, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal
-  (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨c, h, w⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
-  simp only [Bool.and_eq_true, beq_iff_eq] at hDims
-  rcases hDims with ⟨⟨rfl, rfl⟩, rfl⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨c, h, w⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip6 hVal; rcases hVal with ⟨_, _, _, _, _, _, hVal⟩
+  cases hVal
   unfold stepTwoSrc at hStep
   extract_lets -underBinder +onlyGivenNames jpOp at hStep
-  obtain ⟨opW, hStep⟩ : ∃ o, jpOp o = .ok st' := by
+  replace hStep : ∃ o, jpOp o = .ok st' := by
     generalize ws.find? (fun x => x.byteAddr == regPeOp) = oP at hStep
     cases oP with
     | none => cases hStep
     | some w =>
-      dsimp only at hStep
+      dsimp -zeta only at hStep
       cases hB : BinaryOp.ofWord? w.value with
-      | none => rw [hB] at hStep; simp only [unsupported, bind, Except.bind] at hStep; cases hStep
+      | none => rw [hB] at hStep; cases hStep
       | some o => rw [hB] at hStep; exact ⟨o, hStep⟩
+  rcases hStep with ⟨opW, hStep⟩
   dsimp -zeta only [jpOp] at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDstV hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := ex_bind_subst hD1 hStep
+  replace hStep := ex_skip6 hStep; rcases hStep with ⟨_, _, _, _, _, _, hStep⟩
+  replace hStep := ex_bind_subst hDstV hStep
+  replace hStep := ex_skip6 hStep; rcases hStep with ⟨_, _, _, _, _, _, hStep⟩
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩
+  cases hStep
+  simp only [Bool.and_eq_true, beq_iff_eq] at hDims
+  rcases hDims with ⟨⟨rfl, rfl⟩, rfl⟩
   rcases decodeDims_pos hD1 with ⟨hc, hh, hw⟩
   exact outWriteStep_with_l2 (writeBuf_outWriteStep
     ⟨hc, hh, hw, (decodeResMemPort_props hDstV).1⟩
     (out0_addr_of_guard hOut0) (fun sp ht => decodeResMemPort_chw_of_outputSurf hDstV out0.sect.addr sp ht) hW)
-
-private theorem neConv_tail_writeBuf {hwx : ByteArray} {info : HwxInfo}
-    {totalTasks taskId : Nat} {ws : Array DecodedWrite} {st st' : ProgState}
-    {cin hin win cout hout wout kh kw sy sx pt pl hx vy : Nat} {isDw : Bool}
-    {f ocg fat wu th : Nat}
-    (h : (do
-      let kern ← decodeNeConvKernel hwx info ws taskId (taskId + 1 == totalTasks)
-        cin cout kh kw sy sx isDw f ocg fat wu hx vy
-      let src ← decodeSrcMemPort info ws regSrc1Cfg "src1Cfg"
-        regSrc1Base regSrc1ChanStride regSrc1RowStride
-        regSrc1Fmt regSrc1BaseLo regSrc1BaseHi regSrc1DmaRowStride regSrc1DmaPlaneStride
-        cin hin win "source port"
-      let dst ← decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port"
-      checkSrcDstDisjoint src cin hin win dst cout (hout * vy) (wout * hx) "NE conv task"
-      let srcStage? ← decodeNeConvSrcStage ws src kh kw hin sy sx pt hout th "source port"
-      let effOcg := if isDw then 0 else ocg
-      let dstStage? ← decodeNeConvResStage ws dst f effOcg fat th "result port" hx vy
-      checkIntraTaskL2 (neConvL2Accesses src cin hin win dst cout (hout * vy) (wout * hx) srcStage? dstStage?)
-      let srcBuf ← st.readBuf src.target
-      let readOpt (ch y x : Nat) : Option UInt16 := srcBuf.getD (src.port.offset ch y x / 2) none
-      if !allCoords cin hin win (fun ch y x => (readOpt ch y x).isSome) then
-        .error "input element read by the task holds no value"
-      let cinW := if isDw then 1 else cin
-      let taps := kh * kw
-      let readIn (ch y x : Nat) : UInt16 := (readOpt ch y x).getD 0x0000
-      let biasAt (lane : Nat) : UInt16 := kern.bias.getD lane 0x0000
-      let st' ← match kern.quant? with
-        | none =>
-          let weightAt (lane ci tp : Nat) : UInt16 := kern.weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
-          st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
-            let qy := oy / vy
-            let py := oy % vy
-            let qx := ox / hx
-            let px := ox % hx
-            let lane := (oc * vy + py) * hx + px
-            some (neConvPostOp kern.relu kern.lut? kern.neScale
-              (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn
-                (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane) oc qy qx kern.edgePad))
-        | some (.pal _ _ _) =>
-          let weightAt (oc ci tp : Nat) : UInt16 := kern.weights.getD ((oc * cinW + ci) * taps + tp) 0x0000
-          st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
-            some (neConvPostOp kern.relu kern.lut? kern.neScale
-              (evalNeConvPixel hin win cinW kh kw sy sx pt pl isDw readIn weightAt biasAt oc oy ox))
-        | some (.int wKind hasZP biasInKernel codes scales scalePexp zeroPoints biasShift) =>
-          let codeAt (oc ci tp : Nat) : UInt8 := Vane.Spec.Machine.intCodeAt codes ((oc * cinW + ci) * taps + tp)
-          let zpAt (oc : Nat) : UInt8 := zeroPoints.getD oc 0
-          let scaleAt (oc : Nat) : UInt16 := scales.getD oc 0x3c00
-          st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) fun oc oy ox =>
-            some (neConvPostOp kern.relu kern.lut? fp16OneBits.toUInt16
-              (evalNeConvQuantIntPixel hin win cinW kh kw pt pl wKind hasZP biasInKernel
-                scalePexp biasShift false readIn codeAt zpAt scaleAt biasAt oc oy ox))
-      pure { st' with l2 := poisonRanges st'.l2 (srcStage?.toList ++ dstStage?.toList) }) = .ok st') :
-    ∃ dst stW val l2',
-      decodeResMemPort info ws cout (hout * vy) (wout * hx) "result port" = .ok dst ∧
-      st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) val = .ok stW ∧
-      st' = { stW with l2 := l2' } := by
-  (try dsimp only [] at h); have ⟨kern, _hK, h⟩ := except_bind_ok h; (try dsimp only [] at h)
-  have ⟨_, _, h⟩ := except_bind_ok h; (try dsimp only [] at h)
-  have ⟨dst, hDst, h⟩ := except_bind_ok h; (try dsimp only [] at h)
-  have ⟨_, _, h⟩ := except_bind_ok h; (try dsimp only [] at h); have ⟨_, _, h⟩ := except_bind_ok h; (try dsimp only [] at h)
-  have ⟨_, _, h⟩ := except_bind_ok h; (try dsimp only [] at h); have ⟨_, _, h⟩ := except_bind_ok h; (try dsimp only [] at h)
-  have ⟨_, _, h⟩ := except_bind_ok h; (try dsimp only [] at h)
-  have ⟨_, h⟩ := except_ite_throw_ok h
-  cases hq : kern.quant? with
-  | none => rw [hq] at h; dsimp only at h; (try dsimp only [] at h); have ⟨stW, hW, h⟩ := except_bind_ok h; cases h; exact ⟨dst, stW, _, _, hDst, hW, rfl⟩
-  | some q =>
-    cases q with
-    | pal _ _ _ => rw [hq] at h; dsimp only at h; (try dsimp only [] at h); have ⟨stW, hW, h⟩ := except_bind_ok h; cases h; exact ⟨dst, stW, _, _, hDst, hW, rfl⟩
-    | int _ _ _ _ _ _ _ _ => rw [hq] at h; dsimp only at h; (try dsimp only [] at h); have ⟨stW, hW, h⟩ := except_bind_ok h; cases h; exact ⟨dst, stW, _, _, hDst, hW, rfl⟩
 
 private theorem stepNeConv_extract_writeBuf {hwx : ByteArray} {info : HwxInfo}
     {totalTasks taskId : Nat} {ws : Array DecodedWrite} {st st' : ProgState}
@@ -474,23 +496,47 @@ private theorem stepNeConv_extract_writeBuf {hwx : ByteArray} {info : HwxInfo}
       st.writeBuf dst.target dst.port cout (hout * vy) (wout * hx) val = .ok stW ∧
       st' = { stW with l2 := l2' } := by
   unfold stepNeConv at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have ⟨d1, hD1, hStep⟩ := except_bind_ok hStep; rcases d1 with ⟨cin, hin, win, cout, hout, wout⟩
-  (try dsimp only [] at hStep); have ⟨cfg, hCfg, hStep⟩ := except_bind_ok hStep; rcases cfg with ⟨kh, kw, sy, sx, pt, pl, hx, vy⟩
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  cases hDw : ws.find? (fun x => x.byteAddr == regDwGroups) with
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨⟨cin, hin, win, cout, hout, wout⟩, hD1, hStep⟩
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨⟨kh, kw, sy, sx, pt, pl, hx, vy⟩, hCfg, hStep⟩
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_src2_ok hStep
+  replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  extract_lets -underBinder +onlyGivenNames _wu jpDw at hStep
+  replace hStep : ∃ isDw, jpDw isDw = .ok st' := by
+    generalize ws.find? (fun x => x.byteAddr == regDwGroups) = oDw at hStep
+    cases oDw with
+    | none =>
+      exact ⟨false, hStep⟩
+    | some wd =>
+      replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+      replace hStep := ex_ite_skip4 hStep
+      exact ⟨true, hStep⟩
+  rcases hStep with ⟨isDw, hStep⟩
+  dsimp -zeta only [jpDw] at hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨kern, _, hStep⟩
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨dst, hDst, hStep⟩
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  dsimp -zeta only at hStep
+  cases hq : kern.quant? with
   | none =>
-    rw [hDw] at hStep; dsimp only at hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-    (try dsimp only [] at hStep)
-    obtain ⟨dst, stW, val, l2', hDst, hW, hst'⟩ := neConv_tail_writeBuf hStep
-    exact ⟨cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, hx, vy, dst, stW, val, l2', hD1, hCfg, hDst, hW, hst'⟩
-  | some wd =>
-    rw [hDw] at hStep; dsimp only at hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-    (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-    (try dsimp only [] at hStep)
-    obtain ⟨dst, stW, val, l2', hDst, hW, hst'⟩ := neConv_tail_writeBuf hStep
-    exact ⟨cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, hx, vy, dst, stW, val, l2', hD1, hCfg, hDst, hW, hst'⟩
+    rw [hq] at hStep; dsimp -zeta only at hStep
+    replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
+    exact ⟨cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, hx, vy, dst, stW, _, _, hD1, hCfg, hDst, hW, rfl⟩
+  | some q =>
+    cases q with
+    | pal _ _ _ =>
+      rw [hq] at hStep; dsimp -zeta only at hStep
+      replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
+      exact ⟨cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, hx, vy, dst, stW, _, _, hD1, hCfg, hDst, hW, rfl⟩
+    | int _ _ _ _ _ _ _ _ =>
+      rw [hq] at hStep; dsimp -zeta only at hStep
+      replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
+      exact ⟨cin, hin, win, cout, hout, wout, kh, kw, sy, sx, pt, pl, hx, vy, dst, stW, _, _, hD1, hCfg, hDst, hW, rfl⟩
 
 theorem stepNeConv_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : ValidatedSurface}
     {totalTasks taskId : Nat} {ws : Array DecodedWrite}
@@ -503,20 +549,28 @@ theorem stepNeConv_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : Valid
       kh kw sy sx pt pl isDw weights bias? act srcReg hx vy edgePad = .ok (dst, stages)) :
     OutWriteStep out0 dst outDims st st' := by
   unfold validateDagNeConv at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨hPhase, hVal⟩ := ex_guard_ok hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hPhase, hVal⟩
   rcases stepNeConv_extract_writeBuf hRegOk hStep with
     ⟨cin, hin, win, cout, hout, wout, dkh, dkw, dsy, dsx, dpt, dpl, dhx, dvy, dstS, stW, val, l2',
       hD1, hCfg, hDstS, hW, rfl⟩
-  (try dsimp only [] at hVal); have hVal := ex_bind_subst hD1 hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have hVal := ex_bind_subst hCfg hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hCfgEq, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h5, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h6, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h7, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_bind_subst hD1 hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_bind_subst hCfg hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hCfgEq, hVal⟩
+  replace hVal := ex_skip5 hVal; rcases hVal with ⟨_, _, _, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip6 hVal; rcases hVal with ⟨_, _, _, _, _, _, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  cases hVal
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hPhase hDims hCfgEq
   rcases hPhase with ⟨⟨⟨_, _⟩, hModH⟩, hModW⟩
   rcases hDims with ⟨⟨⟨⟨⟨_, _⟩, _⟩, rfl⟩, hH⟩, hW'⟩
@@ -541,18 +595,25 @@ theorem stepNeConvQuant_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : 
       kh kw pt pl qWeights bias? act srcReg = .ok (dst, stages)) :
     OutWriteStep out0 dst outDims st st' := by
   unfold validateDagNeConvQuant at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
   rcases stepNeConv_extract_writeBuf hRegOk hStep with
     ⟨cin, hin, win, cout, hout, wout, dkh, dkw, dsy, dsx, dpt, dpl, dhx, dvy, dstS, stW, val, l2',
       hD1, hCfg, hDstS, hW, rfl⟩
-  (try dsimp only [] at hVal); have hVal := ex_bind_subst hD1 hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have hVal := ex_bind_subst hCfg hVal; (try dsimp only [] at hVal)
-  (try dsimp only [] at hVal); have ⟨hScale1, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_bind_subst hD1 hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_bind_subst hCfg hVal
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hScale1, hVal⟩
+  replace hVal := ex_skip5 hVal; rcases hVal with ⟨_, _, _, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip6 hVal; rcases hVal with ⟨_, _, _, _, _, _, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  cases hVal
   simp only [Bool.and_eq_true, beq_iff_eq] at hDims hScale1
   rcases hDims with ⟨⟨⟨⟨⟨_, _⟩, _⟩, rfl⟩, rfl⟩, rfl⟩
   rcases hScale1 with ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, _⟩, rfl⟩, rfl⟩
@@ -571,21 +632,40 @@ theorem stepPePool_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagPePool info out0 taskId ws inDims outDims kh kw sy sx pt pl kind srcReg = .ok (dst, stages)) :
     OutWriteStep out0 dst outDims st st' := by
   unfold validateDagPePool at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨ci, hi, wi, co, ho, wo⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h5, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h6, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨ci, hi, wi, co, ho, wo⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  cases hVal
+  unfold stepPePool at hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := ex_bind_subst hD1 hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_src2_ok hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_bind_subst hDstV hStep
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩
+  cases hStep
   simp only [Bool.and_eq_true, beq_iff_eq] at hDims
   rcases hDims with ⟨⟨⟨⟨⟨_, _⟩, _⟩, rfl⟩, rfl⟩, rfl⟩
-  unfold stepPePool at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDstV hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
   rcases decodePePoolDims_pos hD1 with ⟨hco, hho, hwo⟩
   exact outWriteStep_with_l2 (writeBuf_outWriteStep
     ⟨hco, hho, hwo, (decodeResMemPort_props hDstV).1⟩
@@ -599,22 +679,44 @@ theorem stepNePool_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagNePool info out0 taskId ws inDims outDims kh kw sy sx pt pl kind srcReg = .ok (dst, stages)) :
     OutWriteStep out0 dst outDims st st' := by
   unfold validateDagNePool at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨ci, hi, wi, co, ho, wo⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h5, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h6, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_h7, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨ci, hi, wi, co, ho, wo⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal; replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  cases hVal
+  unfold stepNePool at hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := ex_bind_subst hD1 hStep
+  replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_src2_ok hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_bind_subst hDstV hStep
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩
+  cases hStep
   simp only [Bool.and_eq_true, beq_iff_eq] at hDims
   rcases hDims with ⟨⟨⟨⟨⟨_, _⟩, _⟩, rfl⟩, rfl⟩, rfl⟩
-  unfold stepNePool at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDstV hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
   rcases decodePePoolDims_pos hD1 with ⟨hco, hho, hwo⟩
   exact outWriteStep_with_l2 (writeBuf_outWriteStep
     ⟨hco, hho, hwo, (decodeResMemPort_props hDstV).1⟩
@@ -628,22 +730,46 @@ theorem stepNeChannelReduce_outWriteStep {info : HwxInfo} {out0 : ValidatedSurfa
     (hVal : validateDagNeChannelReduce info out0 taskId ws inDims outDims kind srcReg = .ok (dst, stages)) :
     OutWriteStep out0 dst outDims st st' := by
   unfold validateDagNeChannelReduce at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨cin, h, w⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h5, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h6, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstV, hDstV, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨cin, h, w⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstV, hDstV, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  cases hVal
+  unfold stepNeChannelReduce at hStep
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := ex_bind_subst hD1 hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_src2_ok hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_bind_subst hDstV hStep
+  replace hStep := ex_skip5 hStep; rcases hStep with ⟨_, _, _, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩
+  cases hStep
   simp only [Bool.and_eq_true, beq_iff_eq] at hDims
   rcases hDims with ⟨⟨⟨⟨⟨_, rfl⟩, rfl⟩, hc1⟩, hhEq⟩, hwEq⟩
-  unfold stepNeChannelReduce at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDstV hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep
   rcases decodeNeChannelReduceDims_pos hD1 with ⟨hh, hw⟩
   have hStr := (decodeResMemPort_props hDstV).1
   rw [← hc1, ← hhEq, ← hwEq] at hStr hW
@@ -659,31 +785,54 @@ theorem stepPeReduce_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     (hVal : validateDagPeReduce info out0 taskId ws inDims outDims rc rh kind srcReg = .ok (dstReg, stages)) :
     OutWriteStep out0 dstReg outDims st st' := by
   unfold validateDagPeReduce at hVal
-  (try dsimp only [] at hVal); have ⟨hRegOk, hVal⟩ := ex_reqNone_ok hVal; (try dsimp only [] at hVal); have ⟨d1, hD1, hVal⟩ := except_bind_ok hVal; rcases d1 with ⟨sN, sC, sH, sD, w⟩
-  (try dsimp only [] at hVal); have ⟨hDims, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h1, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h2, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h3, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h4, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dst, hDst, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨hOut0, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨dstRegV, hDstReg, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_h5, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
-  simp only [Bool.and_eq_true, beq_iff_eq] at hDims
-  rcases hDims with ⟨⟨⟨⟨⟨⟨⟨hsN, hsC⟩, _⟩, _⟩, _⟩, hOutC⟩, hOutH⟩, hOutW⟩
+  replace hVal := ex_reqNone_ok hVal; rcases hVal with ⟨hRegOk, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨⟨sN, sC, sH, sD, w⟩, hD1, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hDims, hVal⟩
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip2 hVal; rcases hVal with ⟨_, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip4 hVal; rcases hVal with ⟨_, _, _, _, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip1 hVal; rcases hVal with ⟨_, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dst, hDst, hVal⟩
+  replace hVal := ex_guard_ok hVal; rcases hVal with ⟨hOut0, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨dstRegV, hDstReg, hVal⟩
+  replace hVal := ex_guard_skip hVal
+  replace hVal := ex_skip3 hVal; rcases hVal with ⟨_, _, _, hVal⟩
+  cases hVal
   unfold stepPeReduce at hStep
-  rw [hRegOk] at hStep; dsimp only at hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hD1 hStep; (try dsimp only [] at hStep)
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have hStep := ex_src2_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  (try dsimp only [] at hStep); have hStep := ex_bind_subst hDst hStep; (try dsimp only [] at hStep)
-  have hStep := ex_ite_nested_throw hStep
-  (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  obtain ⟨stW, val, l2', hW, rfl⟩ : ∃ stW val l2',
+  extract_lets -underBinder +onlyGivenNames jp0 at hStep; rw [hRegOk] at hStep; dsimp -zeta only [jp0] at hStep; clear jp0
+  replace hStep := ex_bind_subst hD1 hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_src2_ok hStep
+  replace hStep := ex_skip2 hStep; rcases hStep with ⟨_, _, hStep⟩
+  replace hStep := ex_bind_subst hDst hStep
+  replace hStep := ex_ite_nested_throw hStep
+  replace hStep := ex_skip1 hStep; rcases hStep with ⟨_, hStep⟩
+  replace hStep : ∃ stW val l2',
       st.writePeRedBuf dst sN sC val = .ok stW ∧ st' = { stW with l2 := l2' } := by
     cases hdt : dst.target with
     | l2 =>
-      rw [hdt] at hStep; dsimp only at hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-      (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep; exact ⟨stW, _, _, hW, rfl⟩
+      rw [hdt] at hStep; dsimp -zeta only at hStep
+      replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩
+      replace hStep := ex_ite_skip hStep
+      replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
+      exact ⟨stW, _, _, hW, rfl⟩
     | inputSurf _ _ | outputSurf _ _ | scratch _ =>
-      rw [hdt] at hStep; dsimp only at hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, _, hStep⟩ := except_bind_ok hStep; (try dsimp only [] at hStep); have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-      (try dsimp only [] at hStep); have ⟨stW, hW, hStep⟩ := except_bind_ok hStep; cases hStep; exact ⟨stW, _, _, hW, rfl⟩
+      rw [hdt] at hStep; dsimp -zeta only at hStep
+      replace hStep := ex_skip4 hStep; rcases hStep with ⟨_, _, _, _, hStep⟩
+      replace hStep := ex_ite_skip hStep
+      replace hStep := except_bind_ok hStep; rcases hStep with ⟨stW, hW, hStep⟩; cases hStep
+      exact ⟨stW, _, _, hW, rfl⟩
+  rcases hStep with ⟨stW, val, l2', hW, rfl⟩
+  simp only [Bool.and_eq_true, beq_iff_eq] at hDims
+  rcases hDims with ⟨⟨⟨⟨⟨⟨⟨hsN, hsC⟩, _⟩, _⟩, _⟩, hOutC⟩, hOutH⟩, hOutW⟩
   rcases decodePeReduceDims_pos hD1 with ⟨hsNpos, hsCpos⟩
   obtain ⟨⟨hBase64, hStr⟩, _, _⟩ := decodePeRedDstPort_props_full hDst
   have hOutPos : 0 < outDims.c ∧ 0 < outDims.h ∧ 0 < outDims.w := by
@@ -707,7 +856,7 @@ theorem stepPeReduce_outWriteStep {info : HwxInfo} {out0 : ValidatedSurface}
     · intro sp ht; cases ht
   | false =>
     simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hDstReg hStr
-    (try dsimp only [] at hDstReg); have ⟨hStEq, hDstReg⟩ := ex_guard_ok hDstReg; cases hDstReg
+    replace hDstReg := ex_guard_ok hDstReg; rcases hDstReg with ⟨hStEq, hDstReg⟩; cases hDstReg
     simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hStEq
     let dmaReg : MemRegion := { target := dst.target, port := { layout := .chw, base := dst.base, chanStride := surfPlane outDims, rowStride := surfRow outDims } }
     have hValReg : RegionValid dmaReg outDims :=
@@ -793,10 +942,10 @@ theorem stepPeAbs_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : Valida
     (hOne : validateDagOneSrc info out0 task.writes knownRegs false dims srcReg taskId = .ok (dst, stages)) :
     OutWriteStep out0 dst dims st st' := by
   unfold stepTask at hStep
-  have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  rw [hCls] at hStep; dsimp only at hStep
-  have hStep := ex_bind_subst hPc hStep
-  have hStep := ex_bind_subst hMode hStep
+  replace hStep := ex_ite_skip hStep
+  rw [hCls] at hStep; dsimp -zeta only at hStep
+  replace hStep := ex_bind_subst hPc hStep
+  replace hStep := ex_bind_subst hMode hStep
   rw [beq_iff_eq.mp hM1] at hStep
   simp only [show (peCommonOneSrcValue == peCommonTwoSrcValue) = false by decide,
     bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hFind, beq_iff_eq.mp hAbs,
@@ -816,10 +965,10 @@ theorem stepPeSquare_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : Val
     (hOne : validateDagOneSrc info out0 task.writes knownRegs false dims srcReg taskId = .ok (dst, stages)) :
     OutWriteStep out0 dst dims st st' := by
   unfold stepTask at hStep
-  have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  rw [hCls] at hStep; dsimp only at hStep
-  have hStep := ex_bind_subst hPc hStep
-  have hStep := ex_bind_subst hMode hStep
+  replace hStep := ex_ite_skip hStep
+  rw [hCls] at hStep; dsimp -zeta only at hStep
+  replace hStep := ex_bind_subst hPc hStep
+  replace hStep := ex_bind_subst hMode hStep
   rw [beq_iff_eq.mp hM1] at hStep
   simp only [show (peCommonOneSrcValue == peCommonTwoSrcValue) = false by decide,
     bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hFind, beq_iff_eq.mp hSq,
@@ -838,17 +987,15 @@ theorem stepPeChain_outWriteStep {hwx : ByteArray} {info : HwxInfo} {out0 : Vali
     (hOne : validateDagOneSrc info out0 task.writes chainRegs false dims srcReg taskId = .ok (dst, stages)) :
     OutWriteStep out0 dst dims st st' := by
   unfold stepTask at hStep
-  have ⟨_, hStep⟩ := except_ite_throw_ok hStep
-  rw [hCls] at hStep; dsimp only at hStep
-  have hStep := ex_bind_subst hPc hStep
-  have hStep := ex_bind_subst hMode hStep
+  replace hStep := ex_ite_skip hStep
+  rw [hCls] at hStep; dsimp -zeta only at hStep
+  replace hStep := ex_bind_subst hPc hStep
+  replace hStep := ex_bind_subst hMode hStep
   rw [beq_iff_eq.mp hM1] at hStep
   simp only [show (peCommonOneSrcValue == peCommonTwoSrcValue) = false by decide,
     bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hFind] at hStep
-  have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  have ⟨_, _, hStep⟩ := except_bind_ok hStep
-  have ⟨_, hStep⟩ := except_ite_throw_ok hStep
+  replace hStep := ex_skip3 hStep; rcases hStep with ⟨_, _, _, hStep⟩
+  replace hStep := ex_ite_skip hStep
   exact stepOneSrc_outWriteStep hStep hOne
 
 end Vane.Proofs.Elf.OutputPadding

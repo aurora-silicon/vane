@@ -3,7 +3,6 @@ module
 import Vane.Proofs.ProofHelpers
 public import Vane.Proofs.VerifyTile.Env
 import Vane.Proofs.VerifyTile.Partition
-import Vane.Proofs.MachineFootprint.Common.Core
 
 public section
 
@@ -34,6 +33,208 @@ open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs.ProofHelpers
 
+-- ============================================================================
+-- 1. Shared Pixel-Equivalence Helpers (Keep `omega` Contexts Tiny)
+-- ============================================================================
+
+private theorem bget_spatial_eq
+    {fd td fOut tOut : TensorDims} {ft : Tensor UInt16 fd} {tt : Tensor UInt16 td}
+    {hbF : BcastValid fd fOut} {hbT : BcastValid td tOut}
+    {ySt xSt : AxisValidState} {ch y x oy ox : Nat}
+    {hchF : ch < fOut.c} {hchT : ch < tOut.c}
+    {hyF : y < fOut.h} {hxF : x < fOut.w}
+    {hyT : y - oy < tOut.h} {hxT : x - ox < tOut.w}
+    (hC : fd.c = td.c) (hfH : fd.h = ySt.fullDim) (hfW : fd.w = xSt.fullDim)
+    (htH : td.h = ySt.tileDim) (htW : td.w = xSt.tileDim)
+    (hO : oy = ySt.origin ∧ ox = xSt.origin)
+    (hyLo : ySt.validLo ≤ y) (hyHi : y < ySt.validHi)
+    (hxLo : xSt.validLo ≤ x) (hxHi : x < xSt.validHi)
+    (hyF' : y < ySt.fullDim) (hxF' : x < xSt.fullDim)
+    (hyT' : y - oy < ySt.tileDim) (hxT' : x - ox < xSt.tileDim)
+    (hPix : ∀ (ch y x : Nat) (hchF : ch < fd.c) (hchT : ch < td.c)
+      (_hyLo : ySt.validLo ≤ y) (_hyHi : y < ySt.validHi)
+      (_hxLo : xSt.validLo ≤ x) (_hxHi : x < xSt.validHi)
+      (hyF : y < fd.h) (hxF : x < fd.w)
+      (hyT : y - ySt.origin < td.h) (hxT : x - xSt.origin < td.w),
+      tt ⟨ch, hchT⟩ ⟨y - ySt.origin, hyT⟩ ⟨x - xSt.origin, hxT⟩ =
+      ft ⟨ch, hchF⟩ ⟨y, hyF⟩ ⟨x, hxF⟩) :
+    tt.bget hbT ⟨ch, hchT⟩ ⟨y - oy, hyT⟩ ⟨x - ox, hxT⟩ =
+    ft.bget hbF ⟨ch, hchF⟩ ⟨y, hyF⟩ ⟨x, hxF⟩ := by
+  rcases hO with ⟨rfl, rfl⟩
+  simp only [Tensor.bget]
+  have hbyF : bcastIdx fd.h y = y := bcastIdx_id_of_lt (hfH ▸ hyF')
+  have hbxF : bcastIdx fd.w x = x := bcastIdx_id_of_lt (hfW ▸ hxF')
+  have hbyT : bcastIdx td.h (y - ySt.origin) = y - ySt.origin := bcastIdx_id_of_lt (htH ▸ hyT')
+  have hbxT : bcastIdx td.w (x - xSt.origin) = x - xSt.origin := bcastIdx_id_of_lt (htW ▸ hxT')
+  have hbcEq : bcastIdx td.c ch = bcastIdx fd.c ch := by rw [hC]
+  have hch1 : bcastIdx fd.c ch < fd.c := by
+    unfold bcastIdx
+    cases h1 : (fd.c == 1) with
+    | true => exact hbF.1
+    | false => exact (hbF.2.2.2.1.resolve_left (beq_eq_false_iff_ne.mp h1)) ▸ hchF
+  have hP := hPix (bcastIdx fd.c ch) y x hch1 (hC ▸ hch1)
+    hyLo hyHi hxLo hxHi (hfH ▸ hyF') (hfW ▸ hxF') (htH ▸ hyT') (htW ▸ hxT')
+  simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
+
+private theorem bget_bcast1x1_eq
+    {fd td fOut tOut : TensorDims} {ft : Tensor UInt16 fd} {tt : Tensor UInt16 td}
+    {hbF : BcastValid fd fOut} {hbT : BcastValid td tOut}
+    {ch yF xF yT xT : Nat}
+    {hchF : ch < fOut.c} {hchT : ch < tOut.c}
+    {hyF : yF < fOut.h} {hxF : xF < fOut.w}
+    {hyT : yT < tOut.h} {hxT : xT < tOut.w}
+    (hC : fd.c = td.c) (hfH : fd.h = 1) (hfW : fd.w = 1) (htH : td.h = 1) (htW : td.w = 1)
+    (hPix : ∀ (ch : Nat) (hchF : ch < fd.c) (hchT : ch < td.c)
+      (hyF : 0 < fd.h) (hxF : 0 < fd.w) (hyT : 0 < td.h) (hxT : 0 < td.w),
+      tt ⟨ch, hchT⟩ ⟨0, hyT⟩ ⟨0, hxT⟩ = ft ⟨ch, hchF⟩ ⟨0, hyF⟩ ⟨0, hxF⟩) :
+    tt.bget hbT ⟨ch, hchT⟩ ⟨yT, hyT⟩ ⟨xT, hxT⟩ =
+    ft.bget hbF ⟨ch, hchF⟩ ⟨yF, hyF⟩ ⟨xF, hxF⟩ := by
+  simp only [Tensor.bget]
+  have hbyF : bcastIdx fd.h yF = 0 := by simp [bcastIdx, hfH]
+  have hbxF : bcastIdx fd.w xF = 0 := by simp [bcastIdx, hfW]
+  have hbyT : bcastIdx td.h yT = 0 := by simp [bcastIdx, htH]
+  have hbxT : bcastIdx td.w xT = 0 := by simp [bcastIdx, htW]
+  have hbcEq : bcastIdx td.c ch = bcastIdx fd.c ch := by rw [hC]
+  have hch1 : bcastIdx fd.c ch < fd.c := by
+    unfold bcastIdx
+    cases h1 : (fd.c == 1) with
+    | true => exact hbF.1
+    | false => exact (hbF.2.2.2.1.resolve_left (beq_eq_false_iff_ne.mp h1)) ▸ hchF
+  have hP := hPix (bcastIdx fd.c ch) hch1 (hC ▸ hch1) hbF.2.1 hbF.2.2.1 hbT.2.1 hbT.2.2.1
+  simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
+
+private theorem window_tap_dite_eq
+    {fd td : TensorDims} {ft : Tensor UInt16 fd} {tt : Tensor UInt16 td}
+    {yIn xIn : AxisValidState}
+    {chIn fYPos tYPos fXPos tXPos fPt tPt fPl tPl : Nat}
+    (hC : fd.c = td.c) (hfdH : fd.h = yIn.fullDim) (hfdW : fd.w = xIn.fullDim)
+    (htdH : td.h = yIn.tileDim) (htdW : td.w = xIn.tileDim)
+    (hY : 0 ≤ (tYPos : Int) - (tPt : Int) → (tYPos : Int) - (tPt : Int) < (yIn.tileDim : Int) →
+      yIn.origin + ((tYPos : Int) - (tPt : Int)).toNat = ((fYPos : Int) - (fPt : Int)).toNat ∧
+      yIn.validLo ≤ ((fYPos : Int) - (fPt : Int)).toNat ∧
+      ((fYPos : Int) - (fPt : Int)).toNat < yIn.validHi)
+    (hX : 0 ≤ (tXPos : Int) - (tPl : Int) → (tXPos : Int) - (tPl : Int) < (xIn.tileDim : Int) →
+      xIn.origin + ((tXPos : Int) - (tPl : Int)).toNat = ((fXPos : Int) - (fPl : Int)).toNat ∧
+      xIn.validLo ≤ ((fXPos : Int) - (fPl : Int)).toNat ∧
+      ((fXPos : Int) - (fPl : Int)).toNat < xIn.validHi)
+    (hyInHi : yIn.validHi ≤ yIn.fullDim) (hxInHi : xIn.validHi ≤ xIn.fullDim)
+    (hy1 : 0 ≤ (tYPos : Int) - (tPt : Int)) (hy2 : (tYPos : Int) - (tPt : Int) < (td.h : Int))
+    (hx1 : 0 ≤ (tXPos : Int) - (tPl : Int)) (hx2 : (tXPos : Int) - (tPl : Int) < (td.w : Int))
+    (hInPix : ∀ (ch y x : Nat) (hchF : ch < fd.c) (hchT : ch < td.c)
+      (_hyLo : yIn.validLo ≤ y) (_hyHi : y < yIn.validHi)
+      (_hxLo : xIn.validLo ≤ x) (_hxHi : x < xIn.validHi)
+      (hyF : y < fd.h) (hxF : x < fd.w)
+      (hyT : y - yIn.origin < td.h) (hxT : x - xIn.origin < td.w),
+      tt ⟨ch, hchT⟩ ⟨y - yIn.origin, hyT⟩ ⟨x - xIn.origin, hxT⟩ =
+      ft ⟨ch, hchF⟩ ⟨y, hyF⟩ ⟨x, hxF⟩) :
+    (if h : chIn < td.c ∧ ((tYPos : Int) - (tPt : Int)).toNat < td.h ∧ ((tXPos : Int) - (tPl : Int)).toNat < td.w
+     then tt ⟨chIn, h.1⟩ ⟨((tYPos : Int) - (tPt : Int)).toNat, h.2.1⟩ ⟨((tXPos : Int) - (tPl : Int)).toNat, h.2.2⟩
+     else 0) =
+    (if h : chIn < fd.c ∧ ((fYPos : Int) - (fPt : Int)).toNat < fd.h ∧ ((fXPos : Int) - (fPl : Int)).toNat < fd.w
+     then ft ⟨chIn, h.1⟩ ⟨((fYPos : Int) - (fPt : Int)).toNat, h.2.1⟩ ⟨((fXPos : Int) - (fPl : Int)).toNat, h.2.2⟩
+     else 0) := by
+  have ⟨hShiftY, hLoY, hHiY⟩ := hY hy1 (htdH ▸ hy2)
+  have ⟨hShiftX, hLoX, hHiX⟩ := hX hx1 (htdW ▸ hx2)
+  have hy2' : ((tYPos : Int) - (tPt : Int)).toNat < td.h := by omega
+  have hx2' : ((tXPos : Int) - (tPl : Int)).toNat < td.w := by omega
+  by_cases hChF : chIn < fd.c
+  · have hChT : chIn < td.c := hC ▸ hChF
+    have h1c : chIn < td.c ∧ ((tYPos : Int) - (tPt : Int)).toNat < td.h ∧
+        ((tXPos : Int) - (tPl : Int)).toNat < td.w := ⟨hChT, hy2', hx2'⟩
+    have h2c : chIn < fd.c ∧ ((fYPos : Int) - (fPt : Int)).toNat < fd.h ∧
+        ((fXPos : Int) - (fPl : Int)).toNat < fd.w := ⟨hChF, by omega, by omega⟩
+    rw [dite_pos' h1c, dite_pos' h2c]
+    have hSubY : ((fYPos : Int) - (fPt : Int)).toNat - yIn.origin = ((tYPos : Int) - (tPt : Int)).toNat := by omega
+    have hSubX : ((fXPos : Int) - (fPl : Int)).toNat - xIn.origin = ((tXPos : Int) - (tPl : Int)).toNat := by omega
+    have hP := hInPix chIn ((fYPos : Int) - (fPt : Int)).toNat ((fXPos : Int) - (fPl : Int)).toNat
+      hChF hChT hLoY hHiY hLoX hHiX h2c.2.1 h2c.2.2 (hSubY.symm ▸ hy2') (hSubX.symm ▸ hx2')
+    simpa only [hSubY, hSubX] using hP
+  · have h1c : ¬(chIn < td.c ∧ ((tYPos : Int) - (tPt : Int)).toNat < td.h ∧
+        ((tXPos : Int) - (tPl : Int)).toNat < td.w) := fun h => hChF (hC.symm ▸ h.1)
+    have h2c : ¬(chIn < fd.c ∧ ((fYPos : Int) - (fPt : Int)).toNat < fd.h ∧
+        ((fXPos : Int) - (fPl : Int)).toNat < fd.w) := fun h => hChF h.1
+    rw [dite_neg' h1c, dite_neg' h2c]
+
+private theorem window_tap_quant_eq
+    {fd td : TensorDims} {ft : Tensor UInt16 fd} {tt : Tensor UInt16 td}
+    {yIn xIn : AxisValidState}
+    {ci fYPos tYPos fXPos tXPos fPt tPt fPl tPl : Nat}
+    {hyT : ((tYPos : Int) - (tPt : Int)).toNat < td.h}
+    {hxT : ((tXPos : Int) - (tPl : Int)).toNat < td.w}
+    {hyF : ((fYPos : Int) - (fPt : Int)).toNat < fd.h}
+    {hxF : ((fXPos : Int) - (fPl : Int)).toNat < fd.w}
+    (htdH : td.h = yIn.tileDim) (htdW : td.w = xIn.tileDim)
+    (hY : 0 ≤ (tYPos : Int) - (tPt : Int) → (tYPos : Int) - (tPt : Int) < (yIn.tileDim : Int) →
+      yIn.origin + ((tYPos : Int) - (tPt : Int)).toNat = ((fYPos : Int) - (fPt : Int)).toNat ∧
+      yIn.validLo ≤ ((fYPos : Int) - (fPt : Int)).toNat ∧
+      ((fYPos : Int) - (fPt : Int)).toNat < yIn.validHi)
+    (hX : 0 ≤ (tXPos : Int) - (tPl : Int) → (tXPos : Int) - (tPl : Int) < (xIn.tileDim : Int) →
+      xIn.origin + ((tXPos : Int) - (tPl : Int)).toNat = ((fXPos : Int) - (fPl : Int)).toNat ∧
+      xIn.validLo ≤ ((fXPos : Int) - (fPl : Int)).toNat ∧
+      ((fXPos : Int) - (fPl : Int)).toNat < xIn.validHi)
+    (hciT : ci < td.c) (hciF : ci < fd.c)
+    (h1y : 0 ≤ (tYPos : Int) - (tPt : Int) ∧ (tYPos : Int) - (tPt : Int) < (td.h : Int))
+    (h2x : 0 ≤ (tXPos : Int) - (tPl : Int) ∧ (tXPos : Int) - (tPl : Int) < (td.w : Int))
+    (hInPix : ∀ (ch y x : Nat) (hchF : ch < fd.c) (hchT : ch < td.c)
+      (_hyLo : yIn.validLo ≤ y) (_hyHi : y < yIn.validHi)
+      (_hxLo : xIn.validLo ≤ x) (_hxHi : x < xIn.validHi)
+      (hyF : y < fd.h) (hxF : x < fd.w)
+      (hyT : y - yIn.origin < td.h) (hxT : x - xIn.origin < td.w),
+      tt ⟨ch, hchT⟩ ⟨y - yIn.origin, hyT⟩ ⟨x - xIn.origin, hxT⟩ =
+      ft ⟨ch, hchF⟩ ⟨y, hyF⟩ ⟨x, hxF⟩) :
+    tt ⟨ci, hciT⟩ ⟨((tYPos : Int) - (tPt : Int)).toNat, hyT⟩ ⟨((tXPos : Int) - (tPl : Int)).toNat, hxT⟩ =
+    ft ⟨ci, hciF⟩ ⟨((fYPos : Int) - (fPt : Int)).toNat, hyF⟩ ⟨((fXPos : Int) - (fPl : Int)).toNat, hxF⟩ := by
+  have ⟨hShiftY, hLoY, hHiY⟩ := hY h1y.1 (htdH ▸ h1y.2)
+  have ⟨hShiftX, hLoX, hHiX⟩ := hX h2x.1 (htdW ▸ h2x.2)
+  have hSubY : ((fYPos : Int) - (fPt : Int)).toNat - yIn.origin = ((tYPos : Int) - (tPt : Int)).toNat := by omega
+  have hSubX : ((fXPos : Int) - (fPl : Int)).toNat - xIn.origin = ((tXPos : Int) - (tPl : Int)).toNat := by omega
+  have hP := hInPix ci ((fYPos : Int) - (fPt : Int)).toNat ((fXPos : Int) - (fPl : Int)).toNat
+    hciF hciT hLoY hHiY hLoX hHiX hyF hxF (hSubY.symm ▸ hyT) (hSubX.symm ▸ hxT)
+  simpa only [hSubY, hSubX] using hP
+
+private theorem tileEnvMatches_cons_spatial
+    {stEnv : List (ValueId × TileValState)} {fEnv tEnv : DagEnv}
+    {outId : ValueId} {fd td : TensorDims} {ft : Tensor UInt16 fd} {tt : Tensor UInt16 td}
+    {ySt xSt : AxisValidState}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hyI : AxisStateInv ySt) (hxI : AxisStateInv xSt)
+    (hC : fd.c = td.c) (hfH : fd.h = ySt.fullDim) (hfW : fd.w = xSt.fullDim)
+    (htH : td.h = ySt.tileDim) (htW : td.w = xSt.tileDim)
+    (hPix : ∀ (ch y x : Nat) (hchF : ch < fd.c) (hchT : ch < td.c)
+      (_hyLo : ySt.validLo ≤ y) (_hyHi : y < ySt.validHi)
+      (_hxLo : xSt.validLo ≤ x) (_hxHi : x < xSt.validHi)
+      (hyF : y < fd.h) (hxF : x < fd.w)
+      (hyT : y - ySt.origin < td.h) (hxT : x - xSt.origin < td.w),
+      tt ⟨ch, hchT⟩ ⟨y - ySt.origin, hyT⟩ ⟨x - xSt.origin, hxT⟩ =
+      ft ⟨ch, hchF⟩ ⟨y, hyF⟩ ⟨x, hxF⟩) :
+    TileEnvMatches ((outId, .spatial ySt xSt) :: stEnv)
+      ((outId, ⟨fd, ft⟩) :: fEnv) ((outId, ⟨td, tt⟩) :: tEnv) := by
+  refine tileEnvMatches_cons hInv ⟨hyI, hxI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
+  simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
+  rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
+  cases eq_of_heq hft2; cases eq_of_heq htt2
+  exact ⟨hC, hfH, hfW, htH, htW, hPix⟩
+
+private theorem tileEnvMatches_cons_bcast1x1
+    {stEnv : List (ValueId × TileValState)} {fEnv tEnv : DagEnv}
+    {outId : ValueId} {fd td : TensorDims} {ft : Tensor UInt16 fd} {tt : Tensor UInt16 td}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hC : fd.c = td.c) (hfH : fd.h = 1) (hfW : fd.w = 1) (htH : td.h = 1) (htW : td.w = 1)
+    (hPix : ∀ (ch : Nat) (hchF : ch < fd.c) (hchT : ch < td.c)
+      (hyF : 0 < fd.h) (hxF : 0 < fd.w) (hyT : 0 < td.h) (hxT : 0 < td.w),
+      tt ⟨ch, hchT⟩ ⟨0, hyT⟩ ⟨0, hxT⟩ = ft ⟨ch, hchF⟩ ⟨0, hyF⟩ ⟨0, hxF⟩) :
+    TileEnvMatches ((outId, .broadcast1x1) :: stEnv)
+      ((outId, ⟨fd, ft⟩) :: fEnv) ((outId, ⟨td, tt⟩) :: tEnv) := by
+  refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
+  simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
+  rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
+  cases eq_of_heq hft2; cases eq_of_heq htt2
+  exact ⟨hC, hfH, hfW, htH, htW, hPix⟩
+
+-- ============================================================================
+-- 2. Per-Op Pair Soundness Lemmas (Consume `hVal` Before `subst`!)
+-- ============================================================================
+
 private theorem validateTileNodePair_unary_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
     {fIn fOut tIn tOut : ValueId} {fD tD : TensorDims} {fOp tOp : DagNodeOp}
@@ -42,18 +243,21 @@ private theorem validateTileNodePair_unary_sound
     (hF : evalDagNode fEnv (.unary fIn fOut fD fOp) = some fEnv')
     (hT : evalDagNode tEnv (.unary tIn tOut tD tOp) = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fOp = tOp ∧ fD.c = tD.c := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, rfl, hCEq⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      unfold evalDagNode at hF hT
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | constAnchor => cases hVal
+    | spatial ySt xSt =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨rfl, rfl⟩, rfl⟩, hCEq⟩
+      have hInM := hInv fIn (.spatial ySt xSt) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
       cases hFLu : lookupDagVal fEnv fIn with
       | none => simp [hFLu] at hF
       | some fPair =>
@@ -62,32 +266,35 @@ private theorem validateTileNodePair_unary_sound
         | some tPair =>
           rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
           simp only [hFLu, hTLu] at hF hT
-          obtain ⟨rfl, hFSome⟩ := option_dite_some hF
-          obtain ⟨rfl, hTSome⟩ := option_dite_some hT
-          cases hFSome; cases hTSome
-          cases inSt with
-          | constAnchor => cases h1.2
-          | spatial ySt xSt =>
-            have h2 := except_ite_throw_ok h1.2
-            have hPure := except_pure_ok h2.2; subst hPure
-            rcases hInM with ⟨hyI, hxI, hMP⟩
-            rcases hMP fd ft td tt hFLu hTLu with ⟨hC, hfH, hfW, htH, htW, hPix⟩
-            refine tileEnvMatches_cons hInv ⟨hyI, hxI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hC, hfH, hfW, htH, htW, fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-            exact congrArg (evalDagUnaryOp fOp) (hPix ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT)
-          | broadcast1x1 =>
-            have h2 := except_ite_throw_ok h1.2
-            have hPure := except_pure_ok h2.2; subst hPure
-            rcases hInM fd ft td tt hFLu hTLu with ⟨hC, hfH, hfW, htH, htW, hPix⟩
-            refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hC, hfH, hfW, htH, htW, fun ch hchF hchT hyF hxF hyT hxT => ?_⟩
-            exact congrArg (evalDagUnaryOp fOp) (hPix ch hchF hchT hyF hxF hyT hxT)
+          obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM with ⟨hyI, hxI, hMP⟩
+          rcases hMP fd ft td tt hFLu hTLu with ⟨hC, hfH, hfW, htH, htW, hPix⟩
+          exact tileEnvMatches_cons_spatial hInv hyI hxI hC hfH hfW htH htW
+            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT =>
+              congrArg (evalDagUnaryOp fOp) (hPix ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT)
+    | broadcast1x1 =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨rfl, rfl⟩, rfl⟩, hCEq⟩
+      have hInM := hInv fIn .broadcast1x1 hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          simp only [hFLu, hTLu] at hF hT
+          obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM fd ft td tt hFLu hTLu with ⟨hC, hfH, hfW, htH, htW, hPix⟩
+          exact tileEnvMatches_cons_bcast1x1 hInv hC hfH hfW htH htW
+            fun ch hchF hchT hyF hxF hyT hxT =>
+              congrArg (evalDagUnaryOp fOp) (hPix ch hchF hchT hyF hxF hyT hxT)
+
 private theorem validateTileNodePair_binary_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
     {fX fZ fOut tX tZ tOut : ValueId} {fxD fzD foD txD tzD toD : TensorDims}
@@ -98,224 +305,202 @@ private theorem validateTileNodePair_binary_sound
     (hF : evalDagNode fEnv (.binary fX fZ fOut fxD fzD foD fOp fRev) = some fEnv')
     (hT : evalDagNode tEnv (.binary tX tZ tOut txD tzD toD tOp tRev) = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fX = tX ∧ fZ = tZ ∧ fOut = tOut ∧ fOp = tOp ∧ fRev = tRev ∧
-        fxD.c = txD.c ∧ fzD.c = tzD.c ∧ foD.c = toD.c := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1.1.1.1.1, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2,
-             this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, rfl, rfl, rfl, hxC, hzC, hoC⟩
-    cases hLuX : lookupTileState stEnv fX with
-    | none => rw [hLuX] at h1; cases h1.2
-    | some xSt =>
-      rw [hLuX] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      cases hLuZ : lookupTileState stEnv fZ with
-      | none => rw [hLuZ] at h1; cases h1.2
-      | some zSt =>
-        rw [hLuZ] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-        have hXM := hInv fX xSt hLuX
-        have hZM := hInv fZ zSt hLuZ
-        unfold evalDagNode at hF hT
-        cases hFXLu : lookupDagVal fEnv fX with
-        | none => simp [hFXLu] at hF
-        | some fxP =>
-          cases hFZLu : lookupDagVal fEnv fZ with
-          | none => simp [hFXLu, hFZLu] at hF
-          | some fzP =>
-            cases hTXLu : lookupDagVal tEnv fX with
-            | none => simp [hTXLu] at hT
-            | some txP =>
-              cases hTZLu : lookupDagVal tEnv fZ with
-              | none => simp [hTXLu, hTZLu] at hT
-              | some tzP =>
-                rcases fxP with ⟨fxd, fxt⟩; rcases fzP with ⟨fzd, fzt⟩
-                rcases txP with ⟨txd, txt⟩; rcases tzP with ⟨tzd, tzt⟩
-                simp only [hFXLu, hFZLu, hTXLu, hTZLu] at hF hT
-                obtain ⟨⟨rfl, rfl, _⟩, hF1⟩ := option_dite_some hF
-                obtain ⟨hFb, hF2⟩ := option_dite_some hF1; cases hF2
-                obtain ⟨⟨rfl, rfl, _⟩, hT1⟩ := option_dite_some hT
-                obtain ⟨hTb, hT2⟩ := option_dite_some hT1; cases hT2
-                have hBinCongr : ∀ a1 a2 b1 b2, a1 = a2 → b1 = b2 →
-                    (if fRev = true then peF16Binary (peBinOpToMachine fOp) b1 a1
-                     else peF16Binary (peBinOpToMachine fOp) a1 b1) =
-                    (if fRev = true then peF16Binary (peBinOpToMachine fOp) b2 a2
-                     else peF16Binary (peBinOpToMachine fOp) a2 b2) := by
-                  rintro _ _ _ _ rfl rfl; rfl
-                cases xSt with
-                | constAnchor => cases zSt <;> cases h1.2
-                | spatial y0 x0 =>
-                  cases zSt with
-                  | constAnchor => cases h1.2
-                  | spatial y1 x1 =>
-                    have h2 := except_ite_throw_ok h1.2
-                    have h3 := except_ite_throw_ok h2.2
-                    have hPure := except_pure_ok h3.2; subst hPure
-                    have hCompatY : axisCompat y0 y1 = true := by
-                      have := h2.1
-                      cases hy : axisCompat y0 y1 <;> cases hx : axisCompat x0 x1 <;>
-                        (simp only [hy, hx, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true] at this;
-                         first | rfl | cases this)
-                    have hCompatX : axisCompat x0 x1 = true := by
-                      have := h2.1
-                      cases hy : axisCompat y0 y1 <;> cases hx : axisCompat x0 x1 <;>
-                        (simp only [hy, hx, Bool.not_true, Bool.not_false, Bool.or_false, Bool.or_true] at this;
-                         first | rfl | cases this)
-                    have hDims : foD.h = y0.fullDim ∧ foD.w = x0.fullDim ∧ toD.h = y0.tileDim ∧ toD.w = x0.tileDim := by
-                      have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-                      exact ⟨this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.2, this.2⟩
-                    rcases intersectAxis_inv hXM.1 hZM.1 hCompatY with ⟨hiyI, hiyF, hiyT, hiyO, hiyMem⟩
-                    rcases intersectAxis_inv hXM.2.1 hZM.2.1 hCompatX with ⟨hixI, hixF, hixT, hixO, hixMem⟩
-                    rcases hXM.2.2 fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
-                    rcases hZM.2.2 fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
-                    have hEqY1 : y1.fullDim = y0.fullDim ∧ y1.tileDim = y0.tileDim ∧ y1.origin = y0.origin := by
-                      unfold axisCompat at hCompatY; simp only [Bool.and_eq_true, beq_iff_eq] at hCompatY
-                      exact ⟨hCompatY.1.1.symm, hCompatY.1.2.symm, hCompatY.2.symm⟩
-                    have hEqX1 : x1.fullDim = x0.fullDim ∧ x1.tileDim = x0.tileDim ∧ x1.origin = x0.origin := by
-                      unfold axisCompat at hCompatX; simp only [Bool.and_eq_true, beq_iff_eq] at hCompatX
-                      exact ⟨hCompatX.1.1.symm, hCompatX.1.2.symm, hCompatX.2.symm⟩
-                    refine tileEnvMatches_cons hInv ⟨hiyI, hixI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-                    simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-                    rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-                    cases eq_of_heq hft2; cases eq_of_heq htt2
-                    refine ⟨hoC, hDims.1.trans hiyF.symm, hDims.2.1.trans hixF.symm,
-                            hDims.2.2.1.trans hiyT.symm, hDims.2.2.2.trans hixT.symm,
-                            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-                    have hyM := hiyMem y hyLo hyHi
-                    have hxM := hixMem x hxLo hxHi
-                    apply hBinCongr
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fxd.h y = y := bcastIdx_id_of_lt (by omega)
-                      have hbxF : bcastIdx fxd.w x = x := bcastIdx_id_of_lt (by omega)
-                      have hbyT : bcastIdx txd.h (y - (intersectAxis y0 y1).origin) = y - y0.origin := by
-                        rw [hiyO]; exact bcastIdx_id_of_lt (by omega)
-                      have hbxT : bcastIdx txd.w (x - (intersectAxis x0 x1).origin) = x - x0.origin := by
-                        rw [hixO]; exact bcastIdx_id_of_lt (by omega)
-                      have hbcEq : bcastIdx txd.c ch = bcastIdx fxd.c ch := by rw [hxC]
-                      have hP := hXPix (bcastIdx fxd.c ch) y x (bcastIdx_lt (by omega) hFb.1.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.1.2.2.2.1 hchT)
-                        hyM.1 hyM.2.1 hxM.1 hxM.2.1 (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fzd.h y = y := bcastIdx_id_of_lt (by omega)
-                      have hbxF : bcastIdx fzd.w x = x := bcastIdx_id_of_lt (by omega)
-                      have hbyT : bcastIdx tzd.h (y - (intersectAxis y0 y1).origin) = y - y1.origin := by
-                        rw [hiyO, hEqY1.2.2]; exact bcastIdx_id_of_lt (by omega)
-                      have hbxT : bcastIdx tzd.w (x - (intersectAxis x0 x1).origin) = x - x1.origin := by
-                        rw [hixO, hEqX1.2.2]; exact bcastIdx_id_of_lt (by omega)
-                      have hbcEq : bcastIdx tzd.c ch = bcastIdx fzd.c ch := by rw [hzC]
-                      have hP := hZPix (bcastIdx fzd.c ch) y x (bcastIdx_lt (by omega) hFb.2.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.2.2.2.2.1 hchT)
-                        hyM.2.2.1 hyM.2.2.2 hxM.2.2.1 hxM.2.2.2 (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                  | broadcast1x1 =>
-                    have h2 := except_ite_throw_ok h1.2
-                    have hPure := except_pure_ok h2.2; subst hPure
-                    have hDims : foD.h = y0.fullDim ∧ foD.w = x0.fullDim ∧ toD.h = y0.tileDim ∧ toD.w = x0.tileDim := by
-                      have := h2.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-                      exact ⟨this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.2, this.2⟩
-                    rcases hXM.2.2 fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
-                    rcases hZM fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
-                    refine tileEnvMatches_cons hInv ⟨hXM.1, hXM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-                    simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-                    rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-                    cases eq_of_heq hft2; cases eq_of_heq htt2
-                    refine ⟨hoC, hDims.1, hDims.2.1, hDims.2.2.1, hDims.2.2.2,
-                            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-                    apply hBinCongr
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fxd.h y = y := bcastIdx_id_of_lt (by omega)
-                      have hbxF : bcastIdx fxd.w x = x := bcastIdx_id_of_lt (by omega)
-                      have hbyT : bcastIdx txd.h (y - y0.origin) = y - y0.origin := bcastIdx_id_of_lt (by omega)
-                      have hbxT : bcastIdx txd.w (x - x0.origin) = x - x0.origin := bcastIdx_id_of_lt (by omega)
-                      have hbcEq : bcastIdx txd.c ch = bcastIdx fxd.c ch := by rw [hxC]
-                      have hP := hXPix (bcastIdx fxd.c ch) y x (bcastIdx_lt (by omega) hFb.1.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.1.2.2.2.1 hchT)
-                        hyLo hyHi hxLo hxHi (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fzd.h y = 0 := by simp [bcastIdx, hfzH]
-                      have hbxF : bcastIdx fzd.w x = 0 := by simp [bcastIdx, hfzW]
-                      have hbyT : bcastIdx tzd.h (y - y0.origin) = 0 := by simp [bcastIdx, htzH]
-                      have hbxT : bcastIdx tzd.w (x - x0.origin) = 0 := by simp [bcastIdx, htzW]
-                      have hbcEq : bcastIdx tzd.c ch = bcastIdx fzd.c ch := by rw [hzC]
-                      have hP := hZPix (bcastIdx fzd.c ch) (bcastIdx_lt (by omega) hFb.2.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.2.2.2.2.1 hchT)
-                        (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                | broadcast1x1 =>
-                  cases zSt with
-                  | constAnchor => cases h1.2
-                  | spatial y1 x1 =>
-                    have h2 := except_ite_throw_ok h1.2
-                    have hPure := except_pure_ok h2.2; subst hPure
-                    have hDims : foD.h = y1.fullDim ∧ foD.w = x1.fullDim ∧ toD.h = y1.tileDim ∧ toD.w = x1.tileDim := by
-                      have := h2.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-                      exact ⟨this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.2, this.2⟩
-                    rcases hXM fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
-                    rcases hZM.2.2 fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
-                    refine tileEnvMatches_cons hInv ⟨hZM.1, hZM.2.1, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-                    simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-                    rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-                    cases eq_of_heq hft2; cases eq_of_heq htt2
-                    refine ⟨hoC, hDims.1, hDims.2.1, hDims.2.2.1, hDims.2.2.2,
-                            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-                    apply hBinCongr
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fxd.h y = 0 := by simp [bcastIdx, hfxH]
-                      have hbxF : bcastIdx fxd.w x = 0 := by simp [bcastIdx, hfxW]
-                      have hbyT : bcastIdx txd.h (y - y1.origin) = 0 := by simp [bcastIdx, htxH]
-                      have hbxT : bcastIdx txd.w (x - x1.origin) = 0 := by simp [bcastIdx, htxW]
-                      have hbcEq : bcastIdx txd.c ch = bcastIdx fxd.c ch := by rw [hxC]
-                      have hP := hXPix (bcastIdx fxd.c ch) (bcastIdx_lt (by omega) hFb.1.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.1.2.2.2.1 hchT)
-                        (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fzd.h y = y := bcastIdx_id_of_lt (by omega)
-                      have hbxF : bcastIdx fzd.w x = x := bcastIdx_id_of_lt (by omega)
-                      have hbyT : bcastIdx tzd.h (y - y1.origin) = y - y1.origin := bcastIdx_id_of_lt (by omega)
-                      have hbxT : bcastIdx tzd.w (x - x1.origin) = x - x1.origin := bcastIdx_id_of_lt (by omega)
-                      have hbcEq : bcastIdx tzd.c ch = bcastIdx fzd.c ch := by rw [hzC]
-                      have hP := hZPix (bcastIdx fzd.c ch) y x (bcastIdx_lt (by omega) hFb.2.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.2.2.2.2.1 hchT)
-                        hyLo hyHi hxLo hxHi (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                  | broadcast1x1 =>
-                    have h2 := except_ite_throw_ok h1.2
-                    have hPure := except_pure_ok h2.2; subst hPure
-                    have hDims : foD.h = 1 ∧ foD.w = 1 ∧ toD.h = 1 ∧ toD.w = 1 := by
-                      have := h2.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-                      exact ⟨this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.2, this.2⟩
-                    rcases hXM fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
-                    rcases hZM fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
-                    refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-                    simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-                    rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-                    cases eq_of_heq hft2; cases eq_of_heq htt2
-                    refine ⟨hoC, hDims.1, hDims.2.1, hDims.2.2.1, hDims.2.2.2,
-                            fun ch hchF hchT hyF hxF hyT hxT => ?_⟩
-                    apply hBinCongr
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fxd.h 0 = 0 := by simp [bcastIdx, hfxH]
-                      have hbxF : bcastIdx fxd.w 0 = 0 := by simp [bcastIdx, hfxW]
-                      have hbyT : bcastIdx txd.h 0 = 0 := by simp [bcastIdx, htxH]
-                      have hbxT : bcastIdx txd.w 0 = 0 := by simp [bcastIdx, htxW]
-                      have hbcEq : bcastIdx txd.c ch = bcastIdx fxd.c ch := by rw [hxC]
-                      have hP := hXPix (bcastIdx fxd.c ch) (bcastIdx_lt (by omega) hFb.1.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.1.2.2.2.1 hchT)
-                        (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
-                    · simp only [Tensor.bget]
-                      have hbyF : bcastIdx fzd.h 0 = 0 := by simp [bcastIdx, hfzH]
-                      have hbxF : bcastIdx fzd.w 0 = 0 := by simp [bcastIdx, hfzW]
-                      have hbyT : bcastIdx tzd.h 0 = 0 := by simp [bcastIdx, htzH]
-                      have hbxT : bcastIdx tzd.w 0 = 0 := by simp [bcastIdx, htzW]
-                      have hbcEq : bcastIdx tzd.c ch = bcastIdx fzd.c ch := by rw [hzC]
-                      have hP := hZPix (bcastIdx fzd.c ch) (bcastIdx_lt (by omega) hFb.2.2.2.2.1 hchF)
-                        (by rw [← hbcEq]; exact bcastIdx_lt (by omega) hTb.2.2.2.2.1 hchT)
-                        (by omega) (by omega) (by omega) (by omega)
-                      simpa only [hbyF, hbxF, hbyT, hbxT, hbcEq] using hP
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLuX : lookupTileState stEnv fX with
+  | none => rw [hLuX] at hVal; cases hVal
+  | some xSt =>
+    rw [hLuX] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases hLuZ : lookupTileState stEnv fZ with
+    | none => rw [hLuZ] at hVal; cases hVal
+    | some zSt =>
+      rw [hLuZ] at hVal; replace hVal := except_bind_pure_ok hVal
+      have hBinCongr : ∀ a1 a2 b1 b2, a1 = a2 → b1 = b2 →
+          (if fRev = true then peF16Binary (peBinOpToMachine fOp) b1 a1
+           else peF16Binary (peBinOpToMachine fOp) a1 b1) =
+          (if fRev = true then peF16Binary (peBinOpToMachine fOp) b2 a2
+           else peF16Binary (peBinOpToMachine fOp) a2 b2) := by
+        rintro _ _ _ _ rfl rfl; rfl
+      cases xSt with
+      | constAnchor => cases zSt <;> cases hVal
+      | spatial y0 x0 =>
+        cases zSt with
+        | constAnchor => cases hVal
+        | spatial y1 x1 =>
+          replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+          replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h3, hVal⟩
+          replace hVal := except_pure_ok hVal; subst hVal
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+          rcases h1 with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hxC⟩, hzC⟩, hoC⟩
+          simp only [Bool.or_eq_false_iff, Bool.not_eq_false'] at h2
+          rcases h2 with ⟨hCompatY, hCompatX⟩
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h3
+          have hDims : foD.h = y0.fullDim ∧ foD.w = x0.fullDim ∧ toD.h = y0.tileDim ∧ toD.w = x0.tileDim :=
+            ⟨h3.1.1.1.1.1.1.1.2, h3.1.1.1.1.1.1.2, h3.1.2, h3.2⟩
+          clear h3
+          have hXM := hInv fX (.spatial y0 x0) hLuX
+          have hZM := hInv fZ (.spatial y1 x1) hLuZ
+          dsimp -zeta only [evalDagNode] at hF hT
+          cases hFXLu : lookupDagVal fEnv fX with
+          | none => simp [hFXLu] at hF
+          | some fxP =>
+            cases hFZLu : lookupDagVal fEnv fZ with
+            | none => simp [hFXLu, hFZLu] at hF
+            | some fzP =>
+              cases hTXLu : lookupDagVal tEnv fX with
+              | none => simp [hTXLu] at hT
+              | some txP =>
+                cases hTZLu : lookupDagVal tEnv fZ with
+                | none => simp [hTXLu, hTZLu] at hT
+                | some tzP =>
+                  rcases fxP with ⟨fxd, fxt⟩; rcases fzP with ⟨fzd, fzt⟩
+                  rcases txP with ⟨txd, txt⟩; rcases tzP with ⟨tzd, tzt⟩
+                  simp only [hFXLu, hFZLu, hTXLu, hTZLu] at hF hT
+                  obtain ⟨⟨rfl, rfl, _⟩, hF1⟩ := option_dite_some hF
+                  obtain ⟨hFb, hF2⟩ := option_dite_some hF1; cases hF2
+                  obtain ⟨⟨rfl, rfl, _⟩, hT1⟩ := option_dite_some hT
+                  obtain ⟨hTb, hT2⟩ := option_dite_some hT1; cases hT2
+                  rcases intersectAxis_inv hXM.1 hZM.1 hCompatY with ⟨hiyI, hiyF, hiyT, hiyO, hiyMem⟩
+                  rcases intersectAxis_inv hXM.2.1 hZM.2.1 hCompatX with ⟨hixI, hixF, hixT, hixO, hixMem⟩
+                  rcases hXM.2.2 fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
+                  rcases hZM.2.2 fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
+                  unfold axisCompat at hCompatY hCompatX
+                  simp only [Bool.and_eq_true, beq_iff_eq] at hCompatY hCompatX
+                  refine tileEnvMatches_cons_spatial hInv hiyI hixI hoC
+                    (hDims.1.trans hiyF.symm) (hDims.2.1.trans hixF.symm)
+                    (hDims.2.2.1.trans hiyT.symm) (hDims.2.2.2.trans hixT.symm)
+                    fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+                  have hyM := hiyMem y hyLo hyHi
+                  have hxM := hixMem x hxLo hxHi
+                  apply hBinCongr
+                  · exact bget_spatial_eq hxC hfxH hfxW htxH htxW ⟨hiyO, hixO⟩
+                      hyM.1 hyM.2.1 hxM.1 hxM.2.1 (by omega) (by omega) (by omega) (by omega) hXPix
+                  · exact bget_spatial_eq hzC hfzH hfzW htzH htzW
+                      ⟨hiyO.trans hCompatY.2, hixO.trans hCompatX.2⟩
+                      hyM.2.2.1 hyM.2.2.2 hxM.2.2.1 hxM.2.2.2 (by omega) (by omega) (by omega) (by omega) hZPix
+        | broadcast1x1 =>
+          replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+          replace hVal := except_pure_ok hVal; subst hVal
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+          rcases h1 with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hxC⟩, hzC⟩, hoC⟩
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h2
+          have hDims : foD.h = y0.fullDim ∧ foD.w = x0.fullDim ∧ toD.h = y0.tileDim ∧ toD.w = x0.tileDim :=
+            ⟨h2.1.1.1.1.1.1.1.2, h2.1.1.1.1.1.1.2, h2.1.2, h2.2⟩
+          clear h2
+          have hXM := hInv fX (.spatial y0 x0) hLuX
+          have hZM := hInv fZ .broadcast1x1 hLuZ
+          dsimp -zeta only [evalDagNode] at hF hT
+          cases hFXLu : lookupDagVal fEnv fX with
+          | none => simp [hFXLu] at hF
+          | some fxP =>
+            cases hFZLu : lookupDagVal fEnv fZ with
+            | none => simp [hFXLu, hFZLu] at hF
+            | some fzP =>
+              cases hTXLu : lookupDagVal tEnv fX with
+              | none => simp [hTXLu] at hT
+              | some txP =>
+                cases hTZLu : lookupDagVal tEnv fZ with
+                | none => simp [hTXLu, hTZLu] at hT
+                | some tzP =>
+                  rcases fxP with ⟨fxd, fxt⟩; rcases fzP with ⟨fzd, fzt⟩
+                  rcases txP with ⟨txd, txt⟩; rcases tzP with ⟨tzd, tzt⟩
+                  simp only [hFXLu, hFZLu, hTXLu, hTZLu] at hF hT
+                  obtain ⟨⟨rfl, rfl, _⟩, hF1⟩ := option_dite_some hF
+                  obtain ⟨hFb, hF2⟩ := option_dite_some hF1; cases hF2
+                  obtain ⟨⟨rfl, rfl, _⟩, hT1⟩ := option_dite_some hT
+                  obtain ⟨hTb, hT2⟩ := option_dite_some hT1; cases hT2
+                  rcases hXM.2.2 fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
+                  rcases hZM fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
+                  refine tileEnvMatches_cons_spatial hInv hXM.1 hXM.2.1 hoC
+                    hDims.1 hDims.2.1 hDims.2.2.1 hDims.2.2.2
+                    fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+                  apply hBinCongr
+                  · exact bget_spatial_eq hxC hfxH hfxW htxH htxW ⟨rfl, rfl⟩
+                      hyLo hyHi hxLo hxHi (by omega) (by omega) (by omega) (by omega) hXPix
+                  · exact bget_bcast1x1_eq hzC hfzH hfzW htzH htzW hZPix
+      | broadcast1x1 =>
+        cases zSt with
+        | constAnchor => cases hVal
+        | spatial y1 x1 =>
+          replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+          replace hVal := except_pure_ok hVal; subst hVal
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+          rcases h1 with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hxC⟩, hzC⟩, hoC⟩
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h2
+          have hDims : foD.h = y1.fullDim ∧ foD.w = x1.fullDim ∧ toD.h = y1.tileDim ∧ toD.w = x1.tileDim :=
+            ⟨h2.1.1.1.1.1.1.1.2, h2.1.1.1.1.1.1.2, h2.1.2, h2.2⟩
+          clear h2
+          have hXM := hInv fX .broadcast1x1 hLuX
+          have hZM := hInv fZ (.spatial y1 x1) hLuZ
+          dsimp -zeta only [evalDagNode] at hF hT
+          cases hFXLu : lookupDagVal fEnv fX with
+          | none => simp [hFXLu] at hF
+          | some fxP =>
+            cases hFZLu : lookupDagVal fEnv fZ with
+            | none => simp [hFXLu, hFZLu] at hF
+            | some fzP =>
+              cases hTXLu : lookupDagVal tEnv fX with
+              | none => simp [hTXLu] at hT
+              | some txP =>
+                cases hTZLu : lookupDagVal tEnv fZ with
+                | none => simp [hTXLu, hTZLu] at hT
+                | some tzP =>
+                  rcases fxP with ⟨fxd, fxt⟩; rcases fzP with ⟨fzd, fzt⟩
+                  rcases txP with ⟨txd, txt⟩; rcases tzP with ⟨tzd, tzt⟩
+                  simp only [hFXLu, hFZLu, hTXLu, hTZLu] at hF hT
+                  obtain ⟨⟨rfl, rfl, _⟩, hF1⟩ := option_dite_some hF
+                  obtain ⟨hFb, hF2⟩ := option_dite_some hF1; cases hF2
+                  obtain ⟨⟨rfl, rfl, _⟩, hT1⟩ := option_dite_some hT
+                  obtain ⟨hTb, hT2⟩ := option_dite_some hT1; cases hT2
+                  rcases hXM fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
+                  rcases hZM.2.2 fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
+                  refine tileEnvMatches_cons_spatial hInv hZM.1 hZM.2.1 hoC
+                    hDims.1 hDims.2.1 hDims.2.2.1 hDims.2.2.2
+                    fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+                  apply hBinCongr
+                  · exact bget_bcast1x1_eq hxC hfxH hfxW htxH htxW hXPix
+                  · exact bget_spatial_eq hzC hfzH hfzW htzH htzW ⟨rfl, rfl⟩
+                      hyLo hyHi hxLo hxHi (by omega) (by omega) (by omega) (by omega) hZPix
+        | broadcast1x1 =>
+          replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+          replace hVal := except_pure_ok hVal; subst hVal
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+          rcases h1 with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hxC⟩, hzC⟩, hoC⟩
+          simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h2
+          have hDims : foD.h = 1 ∧ foD.w = 1 ∧ toD.h = 1 ∧ toD.w = 1 :=
+            ⟨h2.1.1.1.1.1.1.1.2, h2.1.1.1.1.1.1.2, h2.1.2, h2.2⟩
+          clear h2
+          have hXM := hInv fX .broadcast1x1 hLuX
+          have hZM := hInv fZ .broadcast1x1 hLuZ
+          dsimp -zeta only [evalDagNode] at hF hT
+          cases hFXLu : lookupDagVal fEnv fX with
+          | none => simp [hFXLu] at hF
+          | some fxP =>
+            cases hFZLu : lookupDagVal fEnv fZ with
+            | none => simp [hFXLu, hFZLu] at hF
+            | some fzP =>
+              cases hTXLu : lookupDagVal tEnv fX with
+              | none => simp [hTXLu] at hT
+              | some txP =>
+                cases hTZLu : lookupDagVal tEnv fZ with
+                | none => simp [hTXLu, hTZLu] at hT
+                | some tzP =>
+                  rcases fxP with ⟨fxd, fxt⟩; rcases fzP with ⟨fzd, fzt⟩
+                  rcases txP with ⟨txd, txt⟩; rcases tzP with ⟨tzd, tzt⟩
+                  simp only [hFXLu, hFZLu, hTXLu, hTZLu] at hF hT
+                  obtain ⟨⟨rfl, rfl, _⟩, hF1⟩ := option_dite_some hF
+                  obtain ⟨hFb, hF2⟩ := option_dite_some hF1; cases hF2
+                  obtain ⟨⟨rfl, rfl, _⟩, hT1⟩ := option_dite_some hT
+                  obtain ⟨hTb, hT2⟩ := option_dite_some hT1; cases hT2
+                  rcases hXM fxd fxt txd txt hFXLu hTXLu with ⟨_, hfxH, hfxW, htxH, htxW, hXPix⟩
+                  rcases hZM fzd fzt tzd tzt hFZLu hTZLu with ⟨_, hfzH, hfzW, htzH, htzW, hZPix⟩
+                  refine tileEnvMatches_cons_bcast1x1 hInv hoC
+                    hDims.1 hDims.2.1 hDims.2.2.1 hDims.2.2.2
+                    fun ch hchF hchT hyF hxF hyT hxT => ?_
+                  apply hBinCongr
+                  · exact bget_bcast1x1_eq hxC hfxH hfxW htxH htxW hXPix
+                  · exact bget_bcast1x1_eq hzC hfzH hfzW htzH htzW hZPix
+
 private theorem validateTileNodePair_neConv_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
     {fIn fOut tIn tOut : ValueId} {fInD fOutD tInD tOutD : TensorDims}
@@ -329,26 +514,25 @@ private theorem validateTileNodePair_neConv_sound
     (hF : evalDagNode fEnv (.neConv fIn fOut fInD fOutD fKh fKw fSy fSx fPt fPl fDw fW fB fAct fHx fVy fEp) = some fEnv')
     (hT : evalDagNode tEnv (.neConv tIn tOut tInD tOutD tKh tKw tSy tSx tPt tPl tDw tW tB tAct tHx tVy tEp) = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fInD.c = tInD.c ∧ fOutD.c = tOutD.c ∧
-        fKh = tKh ∧ fKw = tKw ∧ fSy = tSy ∧ fSx = tSx ∧
-        fDw = tDw ∧ fW = tW ∧ fB = tB ∧ fAct = tAct ∧
-        fHx = tHx ∧ fVy = tVy ∧ fEp = false ∧ tEp = false := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
-             this.1.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.1.2,
-             this.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.2,
-             this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2,
-             this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2, this.1.1.1.1.2,
-             this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, hCinEq, hCoutEq, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      unfold evalDagNode at hF hT
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | spatial yIn xIn =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h3, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨yOut, hStepY, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨xOut, hStepX, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hCinEq⟩, hCoutEq⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h3
+      rcases h3 with ⟨⟨⟨hMod1, hMod2⟩, hMod3⟩, hMod4⟩
+      have hInM := hInv fIn (.spatial yIn xIn) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
       cases hFLu : lookupDagVal fEnv fIn with
       | none => simp [hFLu] at hF
       | some fPair =>
@@ -364,170 +548,133 @@ private theorem validateTileNodePair_neConv_sound
             simp only [hFLu, hTLu, hFBias, hTBias] at hF hT
             obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
             obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
-            cases inSt with
-            | spatial yIn xIn =>
-              have h2 := except_ite_throw_ok h1.2
-              have h3 := except_ite_throw_ok h2.2
-              obtain ⟨yOut, hStepY, hAfterY⟩ := except_bind_ok h3.2
-              obtain ⟨xOut, hStepX, hPure⟩ := except_bind_ok hAfterY
-              have hEqEnv := except_pure_ok hPure; subst hEqEnv
-              have hMod : fOutD.h % fVy = 0 ∧ fOutD.w % fHx = 0 ∧ tOutD.h % fVy = 0 ∧ tOutD.w % fHx = 0 := by
-                have := h3.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-                exact ⟨this.1.1.1, this.1.1.2, this.1.2, this.2⟩
-              rcases hInM with ⟨hyInI, hxInI, hInMP⟩
-              rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
-              rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, qyOff, hyOrig, _, hVyPos, _, _, hyBr⟩
-              rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, qxOff, hxOrig, _, hHxPos, _, _, hxBr⟩
-              have hFOH : fOutD.h = yOut.fullDim := by rw [hyOutF, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod.1)]
-              have hFOW : fOutD.w = xOut.fullDim := by rw [hxOutF, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod.2.1)]
-              have hTOH : tOutD.h = yOut.tileDim := by rw [hyOutT, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod.2.2.1)]
-              have hTOW : tOutD.w = xOut.tileDim := by rw [hxOutT, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod.2.2.2)]
-              refine tileEnvMatches_cons hInv ⟨hyOutI, hxOutI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-              simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-              rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-              cases eq_of_heq hft2; cases eq_of_heq htt2
-              refine ⟨hCoutEq, hFOH, hFOW, hTOH, hTOW, fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-              dsimp only
-              rcases hyBr y hyLo hyHi with ⟨hPyEq, _, _, _, hYTap⟩
-              rcases hxBr x hxLo hxHi with ⟨hPxEq, _, _, _, hXTap⟩
-              rw [← hPyEq, ← hPxEq]
-              apply congrArg fAct.eval
-              have hCinW : (if fDw = true then 1 else td.c) = (if fDw = true then 1 else fd.c) := by rw [hCinEq]
-              rw [hCinW]
-              exact evalNeConvPixel_window_eq
-                (fun ky hky => by simpa only [htdH, hfdH] using (hYTap ky hky).1)
-                (fun kx hkx => by simpa only [htdW, hfdW] using (hXTap kx hkx).1)
-                (fun ci hci ky hky kx hkx hy1 hy2 hx1 hx2 => by
-                  have hyt := hYTap ky hky
-                  have hxt := hXTap kx hkx
-                  have ⟨hShiftY, hLoY, hHiY⟩ := hyt.2 hy1 (by simpa only [htdH] using hy2)
-                  have ⟨hShiftX, hLoX, hHiX⟩ := hxt.2 hx1 (by simpa only [htdW] using hx2)
-                  by_cases hInChF : (if fDw = true then ch else ci) < fd.c
-                  · have hInChT : (if fDw = true then ch else ci) < td.c := by omega
-                    have h1c : (if fDw = true then ch else ci) < td.c ∧
-                        ((((y - yOut.origin) / fVy * fSy + ky : Nat) : Int) - (tPt : Int)).toNat < td.h ∧
-                        ((((x - xOut.origin) / fHx * fSx + kx : Nat) : Int) - (tPl : Int)).toNat < td.w :=
-                      ⟨hInChT, by omega, by omega⟩
-                    have h2c : (if fDw = true then ch else ci) < fd.c ∧
-                        (((y / fVy * fSy + ky : Nat) : Int) - (fPt : Int)).toNat < fd.h ∧
-                        (((x / fHx * fSx + kx : Nat) : Int) - (fPl : Int)).toNat < fd.w :=
-                      ⟨hInChF, by omega, by omega⟩
-                    rw [dite_pos' h1c, dite_pos' h2c]
-                    have hSubY : (((y / fVy * fSy + ky : Nat) : Int) - (fPt : Int)).toNat - yIn.origin =
-                        ((((y - yOut.origin) / fVy * fSy + ky : Nat) : Int) - (tPt : Int)).toNat := by omega
-                    have hSubX : (((x / fHx * fSx + kx : Nat) : Int) - (fPl : Int)).toNat - xIn.origin =
-                        ((((x - xOut.origin) / fHx * fSx + kx : Nat) : Int) - (tPl : Int)).toNat := by omega
-                    have hP := hInPix (if fDw = true then ch else ci)
-                      (((y / fVy * fSy + ky : Nat) : Int) - (fPt : Int)).toNat
-                      (((x / fHx * fSx + kx : Nat) : Int) - (fPl : Int)).toNat
-                      hInChF hInChT hLoY hHiY hLoX hHiX (by omega) (by omega) (by omega) (by omega)
-                    simpa only [hSubY, hSubX] using hP
-                  · have h1c : ¬((if fDw = true then ch else ci) < td.c ∧
-                        ((((y - yOut.origin) / fVy * fSy + ky : Nat) : Int) - (tPt : Int)).toNat < td.h ∧
-                        ((((x - xOut.origin) / fHx * fSx + kx : Nat) : Int) - (tPl : Int)).toNat < td.w) :=
-                      fun h => hInChF (by omega)
-                    have h2c : ¬((if fDw = true then ch else ci) < fd.c ∧
-                        (((y / fVy * fSy + ky : Nat) : Int) - (fPt : Int)).toNat < fd.h ∧
-                        (((x / fHx * fSx + kx : Nat) : Int) - (fPl : Int)).toNat < fd.w) :=
-                      fun h => hInChF h.1
-                    rw [dite_neg' h1c, dite_neg' h2c])
-            | constAnchor =>
-              have h2 := except_ite_throw_ok h1.2
-              have hPure := except_pure_ok h2.2; subst hPure
-              have hCond : fKh = 1 ∧ fKw = 1 ∧ fSy = 1 ∧ fSx = 1 ∧
-                  fPt = 0 ∧ fPl = 0 ∧ tPt = 0 ∧ tPl = 0 ∧ fHx = 1 ∧ fVy = 1 ∧ fDw = false ∧
-                  fd.h = 1 ∧ fd.w = 1 ∧ td.h = 1 ∧ td.w = 1 ∧
-                  fOutD.h = 1 ∧ fOutD.w = 1 ∧ tOutD.h = 1 ∧ tOutD.w = 1 ∧
-                  fW.all (fun w => (w &&& 0x7fff) == 0) = true := by
-                have := h2.1
-                simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, Bool.not_eq_false'] at this
-                exact ⟨this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.2, this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.1.1.2,
-                       this.1.1.2, this.1.2, this.2⟩
-              rcases hCond with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hfdH, hfdW, htdH, htdW, hfoH, hfoW, htoH, htoW, hAll0⟩
-              refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-              simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-              rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-              cases eq_of_heq hft2; cases eq_of_heq htt2
-              refine ⟨hCoutEq, hfoH, hfoW, htoH, htoW, fun ch hchF hchT hyF hxF hyT hxT => ?_⟩
-              dsimp only
-              apply congrArg fAct.eval
-              have hCinW : (if false = true then 1 else td.c) = (if false = true then 1 else fd.c) := by rw [hCinEq]
-              rw [hCinW]
-              apply evalNeConvPixel_zeroWeights_eq
-              intro ci tp
-              by_cases hlt : ((ch * 1 + 0 % 1) * 1 + 0 % 1) * (if false = true then 1 else fd.c) + ci * 1 + tp < fW.size
-              · have hMem : fW.getD ((((ch * 1 + 0 % 1) * 1 + 0 % 1) * (if false = true then 1 else fd.c) + ci) * (1 * 1) + tp) 0x0000 ∈ fW.toList := by
-                  have hIdx : (((ch * 1 + 0 % 1) * 1 + 0 % 1) * (if false = true then 1 else fd.c) + ci) * (1 * 1) + tp < fW.size := by omega
-                  unfold Array.getD
-                  rw [dite_pos' hIdx]
-                  exact Array.getElem_mem_toList hIdx
-                have hAllList : ∀ x ∈ fW.toList, (x &&& 0x7fff) == 0 := by
-                  rw [Array.all_eq_true] at hAll0
-                  intro x hx
-                  rcases List.mem_iff_getElem.mp hx with ⟨i, hi, rfl⟩
-                  simpa only [Array.getElem_toList] using hAll0 i (by simpa using hi)
-                exact hAllList _ hMem
-              · have hGe : fW.size ≤ (((ch * 1 + 0 % 1) * 1 + 0 % 1) * (if false = true then 1 else fd.c) + ci) * (1 * 1) + tp := by omega
-                unfold Array.getD
-                rw [dite_neg' (Nat.not_lt.mpr hGe)]
-                rfl
-            | broadcast1x1 =>
-              have h2 := except_ite_throw_ok h1.2
-              have hPure := except_pure_ok h2.2; subst hPure
-              have hCond : fKh = 1 ∧ fKw = 1 ∧ fSy = 1 ∧ fSx = 1 ∧
-                  fPt = 0 ∧ fPl = 0 ∧ tPt = 0 ∧ tPl = 0 ∧ fHx = 1 ∧ fVy = 1 ∧
-                  fd.h = 1 ∧ fd.w = 1 ∧ td.h = 1 ∧ td.w = 1 ∧
-                  fOutD.h = 1 ∧ fOutD.w = 1 ∧ tOutD.h = 1 ∧ tOutD.w = 1 := by
-                have := h2.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-                exact ⟨this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.1.1.2,
-                       this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2, this.1.1.1.1.2,
-                       this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-              rcases hCond with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hfdH, hfdW, htdH, htdW, hfoH, hfoW, htoH, htoW⟩
-              rcases hInM fd ft td tt hFLu hTLu with ⟨_, _, _, _, _, hInPix⟩
-              refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-              simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-              rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-              cases eq_of_heq hft2; cases eq_of_heq htt2
-              refine ⟨hCoutEq, hfoH, hfoW, htoH, htoW, fun ch hchF hchT hyF hxF hyT hxT => ?_⟩
-              dsimp only
-              apply congrArg fAct.eval
-              have hCinW : (if fDw = true then 1 else td.c) = (if fDw = true then 1 else fd.c) := by rw [hCinEq]
-              rw [hCinW]
-              exact evalNeConvPixel_window_eq
-                (fun ky hky => by rw [htdH, hfdH])
-                (fun kx hkx => by rw [htdW, hfdW])
-                (fun ci hci ky hky kx hkx hy1 hy2 hx1 hx2 => by
-                  have hky0 : ky = 0 := by omega
-                  have hkx0 : kx = 0 := by omega
-                  subst hky0; subst hkx0
-                  have hz0 : (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat = 0 := rfl
-                  by_cases hInChF : (if fDw = true then ch else ci) < fd.c
-                  · have hInChT : (if fDw = true then ch else ci) < td.c := by omega
-                    have h1c : (if fDw = true then ch else ci) < td.c ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.h ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.w := ⟨hInChT, by omega, by omega⟩
-                    have h2c : (if fDw = true then ch else ci) < fd.c ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.h ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.w := ⟨hInChF, by omega, by omega⟩
-                    rw [dite_pos' h1c, dite_pos' h2c]
-                    simpa only [hz0] using hInPix (if fDw = true then ch else ci) hInChF hInChT (by omega) (by omega) (by omega) (by omega)
-                  · have h1c : ¬((if fDw = true then ch else ci) < td.c ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.h ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.w) := fun h => hInChF (by omega)
-                    have h2c : ¬((if fDw = true then ch else ci) < fd.c ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.h ∧
-                        (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.w) := fun h => hInChF h.1
-                    rw [dite_neg' h1c, dite_neg' h2c])
+            rcases hInM with ⟨hyInI, hxInI, hInMP⟩
+            rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
+            rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
+            rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
+            have hFOH : fOutD.h = yOut.fullDim := by rw [hyOutF, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod1)]
+            have hFOW : fOutD.w = xOut.fullDim := by rw [hxOutF, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod2)]
+            have hTOH : tOutD.h = yOut.tileDim := by rw [hyOutT, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod3)]
+            have hTOW : tOutD.w = xOut.tileDim := by rw [hxOutT, Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hMod4)]
+            refine tileEnvMatches_cons_spatial hInv hyOutI hxOutI hCoutEq hFOH hFOW hTOH hTOW
+              fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+            dsimp only
+            rcases hyBr y hyLo hyHi with ⟨hPyEq, _, _, _, hYTap⟩
+            rcases hxBr x hxLo hxHi with ⟨hPxEq, _, _, _, hXTap⟩
+            rw [← hPyEq, ← hPxEq]
+            apply congrArg fAct.eval
+            have hCinW : (if fDw = true then 1 else td.c) = (if fDw = true then 1 else fd.c) := by rw [hCinEq]
+            rw [hCinW]
+            exact evalNeConvPixel_window_eq
+              (fun ky hky => by simpa only [htdH, hfdH] using (hYTap ky hky).1)
+              (fun kx hkx => by simpa only [htdW, hfdW] using (hXTap kx hkx).1)
+              (fun ci hci ky hky kx hkx hy1 hy2 hx1 hx2 =>
+                window_tap_dite_eq hCinEq hfdH hfdW htdH htdW
+                  (hYTap ky hky).2 (hXTap kx hkx).2 hyInI.2.2.1 hxInI.2.2.1 hy1 hy2 hx1 hx2 hInPix)
+    | constAnchor =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hCinEq⟩, hCoutEq⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, Bool.not_eq_false'] at h2
+      rcases h2 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩,
+        hfdH⟩, hfdW⟩, htdH⟩, htdW⟩, hfoH⟩, hfoW⟩, htoH⟩, htoW⟩, hAll0⟩
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          cases hFBias : effectiveConvBias? (fOutD.c * (1 * 1)) fB fAct with
+          | none => simp only [hFLu, hFBias] at hF; cases hF
+          | some effB =>
+            have hTBias : effectiveConvBias? (tOutD.c * (1 * 1)) fB fAct = some effB := by
+              rw [← hCoutEq]; exact hFBias
+            simp only [hFLu, hTLu, hFBias, hTBias] at hF hT
+            obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+            obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+            refine tileEnvMatches_cons_bcast1x1 hInv hCoutEq hfoH hfoW htoH htoW
+              fun ch hchF hchT hyF hxF hyT hxT => ?_
+            dsimp only
+            apply congrArg fAct.eval
+            have hCinW : (if false = true then 1 else td.c) = (if false = true then 1 else fd.c) := by rw [hCinEq]
+            rw [hCinW]
+            apply evalNeConvPixel_zeroWeights_eq
+            intro ci tp
+            have hAllList : ∀ x ∈ fW.toList, (x &&& 0x7fff) == 0 := by
+              rw [Array.all_eq_true] at hAll0
+              intro x hx
+              rcases List.mem_iff_getElem.mp hx with ⟨i, hi, rfl⟩
+              simpa only [Array.getElem_toList] using hAll0 i (by simpa using hi)
+            let idx := (((ch * 1 + 0 % 1) * 1 + 0 % 1) * (if false = true then 1 else fd.c) + ci) * (1 * 1) + tp
+            by_cases hlt : idx < fW.size
+            · unfold Array.getD; rw [dite_pos' hlt]; exact hAllList _ (Array.getElem_mem_toList hlt)
+            · unfold Array.getD; rw [dite_neg' hlt]; rfl
+    | broadcast1x1 =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hCinEq⟩, hCoutEq⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h2
+      rcases h2 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩,
+        hfdH⟩, hfdW⟩, htdH⟩, htdW⟩, hfoH⟩, hfoW⟩, htoH⟩, htoW⟩
+      have hInM := hInv fIn .broadcast1x1 hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          cases hFBias : effectiveConvBias? (fOutD.c * (1 * 1)) fB fAct with
+          | none => simp only [hFLu, hFBias] at hF; cases hF
+          | some effB =>
+            have hTBias : effectiveConvBias? (tOutD.c * (1 * 1)) fB fAct = some effB := by
+              rw [← hCoutEq]; exact hFBias
+            simp only [hFLu, hTLu, hFBias, hTBias] at hF hT
+            obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+            obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+            rcases hInM fd ft td tt hFLu hTLu with ⟨_, _, _, _, _, hInPix⟩
+            refine tileEnvMatches_cons_bcast1x1 hInv hCoutEq hfoH hfoW htoH htoW
+              fun ch hchF hchT hyF hxF hyT hxT => ?_
+            dsimp only
+            apply congrArg fAct.eval
+            have hCinW : (if fDw = true then 1 else td.c) = (if fDw = true then 1 else fd.c) := by rw [hCinEq]
+            rw [hCinW]
+            exact evalNeConvPixel_window_eq
+              (fun _ _ => by rw [htdH, hfdH])
+              (fun _ _ => by rw [htdW, hfdW])
+              (fun ci _ ky hky kx hkx _ _ _ _ => by
+                have hky0 : ky = 0 := by omega
+                have hkx0 : kx = 0 := by omega
+                subst hky0; subst hkx0
+                have hz0 : (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat = 0 := rfl
+                by_cases hInChF : (if fDw = true then ch else ci) < fd.c
+                · have hInChT : (if fDw = true then ch else ci) < td.c := hCinEq ▸ hInChF
+                  have h1c : (if fDw = true then ch else ci) < td.c ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.h ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.w :=
+                    ⟨hInChT, by omega, by omega⟩
+                  have h2c : (if fDw = true then ch else ci) < fd.c ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.h ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.w :=
+                    ⟨hInChF, by omega, by omega⟩
+                  rw [dite_pos' h1c, dite_pos' h2c]
+                  simpa only [hz0] using hInPix (if fDw = true then ch else ci) hInChF hInChT
+                    (by omega) (by omega) (by omega) (by omega)
+                · have h1c : ¬((if fDw = true then ch else ci) < td.c ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.h ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < td.w) :=
+                    fun h => hInChF (hCinEq.symm ▸ h.1)
+                  have h2c : ¬((if fDw = true then ch else ci) < fd.c ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.h ∧
+                      (((0 / 1 * 1 + 0 : Nat) : Int) - ((0 : Nat) : Int)).toNat < fd.w) :=
+                    fun h => hInChF h.1
+                  rw [dite_neg' h1c, dite_neg' h2c])
+
 private theorem validateTileNodePair_neConvQuant_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
     {fIn fOut tIn tOut : ValueId} {fInD fOutD tInD tOutD : TensorDims}
@@ -541,77 +688,61 @@ private theorem validateTileNodePair_neConvQuant_sound
     (hF : evalDagNode fEnv (.neConvQuant fIn fOut fInD fOutD fKh fKw fPt fPl fQW fB fAct) = some fEnv')
     (hT : evalDagNode tEnv (.neConvQuant tIn tOut tInD tOutD tKh tKw tPt tPl tQW tB tAct) = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fInD.c = tInD.c ∧ fOutD.c = tOutD.c ∧
-        fKh = tKh ∧ fKw = tKw ∧ fQW = tQW ∧ fB = tB ∧ fAct = tAct := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2,
-             this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, hCinEq, hCoutEq, rfl, rfl, rfl, rfl, rfl⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      cases inSt with
-      | constAnchor => cases h1.2
-      | broadcast1x1 => cases h1.2
-      | spatial yIn xIn =>
-        have h2 := except_ite_throw_ok h1.2
-        obtain ⟨yOut, hStepY, hAfterY⟩ := except_bind_ok h2.2
-        obtain ⟨xOut, hStepX, hPure⟩ := except_bind_ok hAfterY
-        have hEqEnv := except_pure_ok hPure; subst hEqEnv
-        unfold evalDagNode at hF hT
-        cases hFLu : lookupDagVal fEnv fIn with
-        | none => simp [hFLu] at hF
-        | some fPair =>
-          cases hTLu : lookupDagVal tEnv fIn with
-          | none => simp [hTLu] at hT
-          | some tPair =>
-            rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
-            simp only [hFLu, hTLu] at hF hT
-            obtain ⟨rfl, hF1⟩ := option_dite_some hF
-            obtain ⟨rfl, hT1⟩ := option_dite_some hT
-            cases hEvF : evalNeConvQuantTensor fd fOutD fKh fKw fPt fPl fQW fB fAct ft with
-            | none => rw [hEvF] at hF1; cases hF1
-            | some outF =>
-              cases hEvT : evalNeConvQuantTensor td tOutD fKh fKw tPt tPl fQW fB fAct tt with
-              | none => rw [hEvT] at hT1; cases hT1
-              | some outT =>
-                rw [hEvF] at hF1; cases hF1
-                rw [hEvT] at hT1; cases hT1
-                rcases hInM with ⟨hyInI, hxInI, hInMP⟩
-                rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
-                rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
-                rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
-                refine tileEnvMatches_cons hInv ⟨hyOutI, hxOutI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-                simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-                rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-                cases eq_of_heq hft2; cases eq_of_heq htt2
-                refine ⟨hCoutEq, by simpa using hyOutF.symm, by simpa using hxOutF.symm,
-                        by simpa using hyOutT.symm, by simpa using hxOutT.symm,
-                        fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-                rcases hyBr y hyLo hyHi with ⟨_, _, _, _, hYTap⟩
-                rcases hxBr x hxLo hxHi with ⟨_, _, _, _, hXTap⟩
-                exact evalNeConvQuantTensor_window_eq hCinEq hEvT hEvF hchT hchF hyT hxT hyF hxF
-                  (fun ky hky => by simpa only [Nat.div_one, Nat.mul_one, htdH, hfdH] using (hYTap ky hky).1)
-                  (fun kx hkx => by simpa only [Nat.div_one, Nat.mul_one, htdW, hfdW] using (hXTap kx hkx).1)
-                  (fun ci hciT hciF ky hky kx hkx h1y h2x _ _ => by
-                    have hyt := hYTap ky hky
-                    have hxt := hXTap kx hkx
-                    have ⟨hShiftY, hLoY, hHiY⟩ := hyt.2 (by simpa only [Nat.div_one, Nat.mul_one] using h1y.1) (by simpa only [Nat.div_one, Nat.mul_one, htdH] using h1y.2)
-                    have ⟨hShiftX, hLoX, hHiX⟩ := hxt.2 (by simpa only [Nat.div_one, Nat.mul_one] using h2x.1) (by simpa only [Nat.div_one, Nat.mul_one, htdW] using h2x.2)
-                    simp only [Nat.div_one, Nat.mul_one] at hShiftY hLoY hHiY hShiftX hLoX hHiX
-                    have hSubY : (((y + ky : Nat) : Int) - (fPt : Int)).toNat - yIn.origin =
-                        (((y - yOut.origin + ky : Nat) : Int) - (tPt : Int)).toNat := by omega
-                    have hSubX : (((x + kx : Nat) : Int) - (fPl : Int)).toNat - xIn.origin =
-                        (((x - xOut.origin + kx : Nat) : Int) - (tPl : Int)).toNat := by omega
-                    have hP := hInPix ci
-                      (((y + ky : Nat) : Int) - (fPt : Int)).toNat
-                      (((x + kx : Nat) : Int) - (fPl : Int)).toNat
-                      hciF hciT hLoY hHiY hLoX hHiX (by omega) (by omega) (by omega) (by omega)
-                    simpa only [hSubY, hSubX] using hP)
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | constAnchor => cases hVal
+    | broadcast1x1 => cases hVal
+    | spatial yIn xIn =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨yOut, hStepY, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨xOut, hStepX, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hCinEq⟩, hCoutEq⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      have hInM := hInv fIn (.spatial yIn xIn) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          simp only [hFLu, hTLu] at hF hT
+          obtain ⟨rfl, hF1⟩ := option_dite_some hF
+          obtain ⟨rfl, hT1⟩ := option_dite_some hT
+          cases hEvF : evalNeConvQuantTensor fd fOutD fKh fKw fPt fPl fQW fB fAct ft with
+          | none => rw [hEvF] at hF1; cases hF1
+          | some outF =>
+            cases hEvT : evalNeConvQuantTensor td tOutD fKh fKw tPt tPl fQW fB fAct tt with
+            | none => rw [hEvT] at hT1; cases hT1
+            | some outT =>
+              rw [hEvF] at hF1; cases hF1
+              rw [hEvT] at hT1; cases hT1
+              rcases hInM with ⟨hyInI, hxInI, hInMP⟩
+              rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
+              rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
+              rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
+              refine tileEnvMatches_cons_spatial hInv hyOutI hxOutI hCoutEq
+                (by simpa using hyOutF.symm) (by simpa using hxOutF.symm)
+                (by simpa using hyOutT.symm) (by simpa using hxOutT.symm)
+                fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+              rcases hyBr y hyLo hyHi with ⟨_, _, _, _, hYTap⟩
+              rcases hxBr x hxLo hxHi with ⟨_, _, _, _, hXTap⟩
+              exact evalNeConvQuantTensor_window_eq hCinEq hEvT hEvF hchT hchF hyT hxT hyF hxF
+                (fun ky hky => by simpa only [Nat.div_one, Nat.mul_one, htdH, hfdH] using (hYTap ky hky).1)
+                (fun kx hkx => by simpa only [Nat.div_one, Nat.mul_one, htdW, hfdW] using (hXTap kx hkx).1)
+                (fun ci hciT hciF ky hky kx hkx h1y h2x _ _ =>
+                  window_tap_quant_eq htdH htdW
+                    (by simpa only [Nat.div_one, Nat.mul_one] using (hYTap ky hky).2)
+                    (by simpa only [Nat.div_one, Nat.mul_one] using (hXTap kx hkx).2)
+                    hciT hciF h1y h2x hInPix)
+
 private theorem validateTileNodePair_pePool_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
     {fIn fOut tIn tOut : ValueId} {fInD fOutD tInD tOutD : TensorDims}
@@ -624,82 +755,52 @@ private theorem validateTileNodePair_pePool_sound
     (hF : evalDagNode fEnv (.pePool fIn fOut fInD fOutD fKh fKw fSy fSx fPt fPl fKind) = some fEnv')
     (hT : evalDagNode tEnv (.pePool tIn tOut tInD tOutD tKh tKw tSy tSx tPt tPl tKind) = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fInD.c = tInD.c ∧ fOutD.c = tOutD.c ∧
-        fKh = tKh ∧ fKw = tKw ∧ fSy = tSy ∧ fSx = tSx ∧ fKind = tKind := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2,
-             this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, hCinEq, hCoutEq, rfl, rfl, rfl, rfl, rfl⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      cases inSt with
-      | constAnchor => cases h1.2
-      | broadcast1x1 => cases h1.2
-      | spatial yIn xIn =>
-        have h2 := except_ite_throw_ok h1.2
-        obtain ⟨yOut, hStepY, hAfterY⟩ := except_bind_ok h2.2
-        obtain ⟨xOut, hStepX, hPure⟩ := except_bind_ok hAfterY
-        have hEqEnv := except_pure_ok hPure; subst hEqEnv
-        unfold evalDagNode at hF hT
-        cases hFLu : lookupDagVal fEnv fIn with
-        | none => simp [hFLu] at hF
-        | some fPair =>
-          cases hTLu : lookupDagVal tEnv fIn with
-          | none => simp [hTLu] at hT
-          | some tPair =>
-            rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
-            simp only [hFLu, hTLu] at hF hT
-            obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
-            obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
-            rcases hInM with ⟨hyInI, hxInI, hInMP⟩
-            rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
-            rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
-            rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
-            refine tileEnvMatches_cons hInv ⟨hyOutI, hxOutI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hCoutEq, by simpa using hyOutF.symm, by simpa using hxOutF.symm,
-                    by simpa using hyOutT.symm, by simpa using hxOutT.symm,
-                    fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-            rcases hyBr y hyLo hyHi with ⟨_, _, _, _, hYTap⟩
-            rcases hxBr x hxLo hxHi with ⟨_, _, _, _, hXTap⟩
-            exact evalPePoolPixel_window_eq
-              (fun ky hky => by simpa only [Nat.div_one, htdH, hfdH] using (hYTap ky hky).1)
-              (fun kx hkx => by simpa only [Nat.div_one, htdW, hfdW] using (hXTap kx hkx).1)
-              (fun ky hky kx hkx hy1 hy2 hx1 hx2 => by
-                dsimp only at hy1 hy2 hx1 hx2 ⊢
-                have hyInLe := hyInI.2.2.1; have hyInHi := hyInI.2.2.2
-                have hxInLe := hxInI.2.2.1; have hxInHi := hxInI.2.2.2
-                have hyt := hYTap ky hky; have hxt := hXTap kx hkx
-                have ⟨hShiftY, hLoY, hHiY⟩ := hyt.2 (by simpa only [Nat.div_one] using hy1) (by simpa only [Nat.div_one, htdH] using hy2)
-                have ⟨hShiftX, hLoX, hHiX⟩ := hxt.2 (by simpa only [Nat.div_one] using hx1) (by simpa only [Nat.div_one, htdW] using hx2)
-                simp only [Nat.div_one] at hShiftY hLoY hHiY hShiftX hLoX hHiX
-                by_cases hchIn : ch < fd.c
-                · have h1c : ch < td.c ∧ ((((y - yOut.origin) * fSy + ky : Nat) : Int) - (tPt : Int)).toNat < td.h ∧
-                      ((((x - xOut.origin) * fSx + kx : Nat) : Int) - (tPl : Int)).toNat < td.w := ⟨by omega, by omega, by omega⟩
-                  have h2c : ch < fd.c ∧ (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat < fd.h ∧
-                      (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat < fd.w := ⟨hchIn, by omega, by omega⟩
-                  rw [dite_pos' h1c, dite_pos' h2c]
-                  have hSubY : (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat - yIn.origin =
-                      ((((y - yOut.origin) * fSy + ky : Nat) : Int) - (tPt : Int)).toNat := by omega
-                  have hSubX : (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat - xIn.origin =
-                      ((((x - xOut.origin) * fSx + kx : Nat) : Int) - (tPl : Int)).toNat := by omega
-                  have hP := hInPix ch
-                    (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat
-                    (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat
-                    hchIn (by omega) hLoY hHiY hLoX hHiX (by omega) (by omega) (by omega) (by omega)
-                  simpa only [hSubY, hSubX] using hP
-                · have h1c : ¬(ch < td.c ∧ ((((y - yOut.origin) * fSy + ky : Nat) : Int) - (tPt : Int)).toNat < td.h ∧
-                      ((((x - xOut.origin) * fSx + kx : Nat) : Int) - (tPl : Int)).toNat < td.w) := fun h => hchIn (by omega)
-                  have h2c : ¬(ch < fd.c ∧ (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat < fd.h ∧
-                      (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat < fd.w) := fun h => hchIn h.1
-                  rw [dite_neg' h1c, dite_neg' h2c])
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | constAnchor => cases hVal
+    | broadcast1x1 => cases hVal
+    | spatial yIn xIn =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨yOut, hStepY, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨xOut, hStepX, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hCinEq⟩, hCoutEq⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      have hInM := hInv fIn (.spatial yIn xIn) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          simp only [hFLu, hTLu] at hF hT
+          obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM with ⟨hyInI, hxInI, hInMP⟩
+          rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
+          rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
+          rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
+          refine tileEnvMatches_cons_spatial hInv hyOutI hxOutI hCoutEq
+            (by simpa using hyOutF.symm) (by simpa using hxOutF.symm)
+            (by simpa using hyOutT.symm) (by simpa using hxOutT.symm)
+            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+          rcases hyBr y hyLo hyHi with ⟨_, _, _, _, hYTap⟩
+          rcases hxBr x hxLo hxHi with ⟨_, _, _, _, hXTap⟩
+          exact evalPePoolPixel_window_eq
+            (fun ky hky => by simpa only [Nat.div_one, htdH, hfdH] using (hYTap ky hky).1)
+            (fun kx hkx => by simpa only [Nat.div_one, htdW, hfdW] using (hXTap kx hkx).1)
+            (fun ky hky kx hkx hy1 hy2 hx1 hx2 =>
+              window_tap_dite_eq hCinEq hfdH hfdW htdH htdW
+                (by simpa only [Nat.div_one] using (hYTap ky hky).2)
+                (by simpa only [Nat.div_one] using (hXTap kx hkx).2)
+                hyInI.2.2.1 hxInI.2.2.1 hy1 hy2 hx1 hx2 hInPix)
 
 private theorem validateTileNodePair_nePool_sound
     {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
@@ -713,199 +814,24 @@ private theorem validateTileNodePair_nePool_sound
     (hF : evalDagNode fEnv (.nePool fIn fOut fInD fOutD fKh fKw fSy fSx fPt fPl fKind) = some fEnv')
     (hT : evalDagNode tEnv (.nePool tIn tOut tInD tOutD tKh tKw tSy tSx tPt tPl tKind) = some tEnv') :
     TileEnvMatches stEnv' fEnv' tEnv' := by
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fInD.c = tInD.c ∧ fOutD.c = tOutD.c ∧
-        fKh = tKh ∧ fKw = tKw ∧ fSy = tSy ∧ fSx = tSx ∧ fKind = tKind := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1.1.1.1.1.1, this.1.1.1.1.1.1.1.2, this.1.1.1.1.1.1.2, this.1.1.1.1.1.2,
-             this.1.1.1.1.2, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, hCinEq, hCoutEq, rfl, rfl, rfl, rfl, rfl⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      cases inSt with
-      | constAnchor => cases h1.2
-      | broadcast1x1 => cases h1.2
-      | spatial yIn xIn =>
-        have h2 := except_ite_throw_ok h1.2
-        obtain ⟨yOut, hStepY, hAfterY⟩ := except_bind_ok h2.2
-        obtain ⟨xOut, hStepX, hPure⟩ := except_bind_ok hAfterY
-        have hEqEnv := except_pure_ok hPure; subst hEqEnv
-        unfold evalDagNode at hF hT
-        cases hFLu : lookupDagVal fEnv fIn with
-        | none => simp [hFLu] at hF
-        | some fPair =>
-          cases hTLu : lookupDagVal tEnv fIn with
-          | none => simp [hTLu] at hT
-          | some tPair =>
-            rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
-            simp only [hFLu, hTLu] at hF hT
-            obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
-            obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
-            rcases hInM with ⟨hyInI, hxInI, hInMP⟩
-            rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
-            rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
-            rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
-            refine tileEnvMatches_cons hInv ⟨hyOutI, hxOutI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hCoutEq, by simpa using hyOutF.symm, by simpa using hxOutF.symm,
-                    by simpa using hyOutT.symm, by simpa using hxOutT.symm,
-                    fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-            rcases hyBr y hyLo hyHi with ⟨_, _, _, _, hYTap⟩
-            rcases hxBr x hxLo hxHi with ⟨_, _, _, _, hXTap⟩
-            exact evalNePoolPixel_window_eq
-              (fun ky hky => by simpa only [Nat.div_one, htdH, hfdH] using (hYTap ky hky).1)
-              (fun kx hkx => by simpa only [Nat.div_one, htdW, hfdW] using (hXTap kx hkx).1)
-              (fun ky hky kx hkx hy1 hy2 hx1 hx2 => by
-                dsimp only at hy1 hy2 hx1 hx2 ⊢
-                have hyInLe := hyInI.2.2.1; have hyInHi := hyInI.2.2.2
-                have hxInLe := hxInI.2.2.1; have hxInHi := hxInI.2.2.2
-                have hyt := hYTap ky hky; have hxt := hXTap kx hkx
-                have ⟨hShiftY, hLoY, hHiY⟩ := hyt.2 (by simpa only [Nat.div_one] using hy1) (by simpa only [Nat.div_one, htdH] using hy2)
-                have ⟨hShiftX, hLoX, hHiX⟩ := hxt.2 (by simpa only [Nat.div_one] using hx1) (by simpa only [Nat.div_one, htdW] using hx2)
-                simp only [Nat.div_one] at hShiftY hLoY hHiY hShiftX hLoX hHiX
-                by_cases hchIn : ch < fd.c
-                · have h1c : ch < td.c ∧ ((((y - yOut.origin) * fSy + ky : Nat) : Int) - (tPt : Int)).toNat < td.h ∧
-                      ((((x - xOut.origin) * fSx + kx : Nat) : Int) - (tPl : Int)).toNat < td.w := ⟨by omega, by omega, by omega⟩
-                  have h2c : ch < fd.c ∧ (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat < fd.h ∧
-                      (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat < fd.w := ⟨hchIn, by omega, by omega⟩
-                  rw [dite_pos' h1c, dite_pos' h2c]
-                  have hSubY : (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat - yIn.origin =
-                      ((((y - yOut.origin) * fSy + ky : Nat) : Int) - (tPt : Int)).toNat := by omega
-                  have hSubX : (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat - xIn.origin =
-                      ((((x - xOut.origin) * fSx + kx : Nat) : Int) - (tPl : Int)).toNat := by omega
-                  have hP := hInPix ch
-                    (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat
-                    (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat
-                    hchIn (by omega) hLoY hHiY hLoX hHiX (by omega) (by omega) (by omega) (by omega)
-                  simpa only [hSubY, hSubX] using hP
-                · have h1c : ¬(ch < td.c ∧ ((((y - yOut.origin) * fSy + ky : Nat) : Int) - (tPt : Int)).toNat < td.h ∧
-                      ((((x - xOut.origin) * fSx + kx : Nat) : Int) - (tPl : Int)).toNat < td.w) := fun h => hchIn (by omega)
-                  have h2c : ¬(ch < fd.c ∧ (((y * fSy + ky : Nat) : Int) - (fPt : Int)).toNat < fd.h ∧
-                      (((x * fSx + kx : Nat) : Int) - (fPl : Int)).toNat < fd.w) := fun h => hchIn h.1
-                  rw [dite_neg' h1c, dite_neg' h2c])
-
-private theorem validateTileNodePair_cOps_sound
-    {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
-    {fNd tNd : DagAneNode}
-    (hInv : TileEnvMatches stEnv fEnv tEnv)
-    (hVal : validateTileNodePair stEnv fNd tNd = .ok stEnv')
-    (hF : evalDagNode fEnv fNd = some fEnv')
-    (hT : evalDagNode tEnv tNd = some tEnv') :
-    TileEnvMatches stEnv' fEnv' tEnv' := by
-  have hVal0 := hVal
-  unfold validateTileNodePair at hVal0
-  split at hVal0
-  · exact validateTileNodePair_unary_sound hInv hVal hF hT
-  · exact validateTileNodePair_binary_sound hInv hVal hF hT
-  · exact validateTileNodePair_neConv_sound hInv hVal hF hT
-  · exact validateTileNodePair_neConvQuant_sound hInv hVal hF hT
-  · exact validateTileNodePair_pePool_sound hInv hVal hF hT
-  · exact validateTileNodePair_nePool_sound hInv hVal hF hT
-  -- 7. cSlice
-  · next fIn fOut fInD fOutD fC0 tIn tOut tInD tOutD tC0 =>
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fC0 = tC0 ∧ fInD.c = tInD.c ∧ fOutD.c = tOutD.c := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-      exact ⟨this.1.1.1.1, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, rfl, hCinEq, hCoutEq⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      unfold evalDagNode at hF hT
-      cases hFLu : lookupDagVal fEnv fIn with
-      | none => simp [hFLu] at hF
-      | some fPair =>
-        cases hTLu : lookupDagVal tEnv fIn with
-        | none => simp [hTLu] at hT
-        | some tPair =>
-          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
-          simp only [hFLu, hTLu] at hF hT
-          obtain ⟨⟨rfl, hfh, hfw, hfc⟩, hFSome⟩ := option_dite_some hF; cases hFSome
-          obtain ⟨⟨rfl, hth, htw, htc⟩, hTSome⟩ := option_dite_some hT; cases hTSome
-          cases inSt with
-          | constAnchor => cases h1.2
-          | spatial ySt xSt =>
-            have h2 := except_ite_throw_ok h1.2
-            have hPure := except_pure_ok h2.2; subst hPure
-            rcases hInM with ⟨hyI, hxI, hMP⟩
-            rcases hMP fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
-            refine tileEnvMatches_cons hInv ⟨hyI, hxI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hCoutEq, hfh.trans hfH, hfw.trans hfW, hth.trans htH, htw.trans htW,
-                    fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-            exact hPix (fC0 + ch) y x (by omega) (by omega) hyLo hyHi hxLo hxHi (hfh ▸ hyF) (hfw ▸ hxF) (hth ▸ hyT) (htw ▸ hxT)
-          | broadcast1x1 =>
-            have h2 := except_ite_throw_ok h1.2
-            have hPure := except_pure_ok h2.2; subst hPure
-            rcases hInM fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
-            refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hCoutEq, hfh.trans hfH, hfw.trans hfW, hth.trans htH, htw.trans htW,
-                    fun ch hchF hchT hyF hxF hyT hxT => ?_⟩
-            exact hPix (fC0 + ch) (by omega) (by omega) (hfh ▸ hyF) (hfw ▸ hxF) (hth ▸ hyT) (htw ▸ hxT)
-  -- 8. cConcat
-  · next fIns fOut fInDs fOutD tIns tOut tInDs tOutD =>
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIns = tIns ∧ fOut = tOut ∧ fOutD.c = tOutD.c := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-      exact ⟨this.1.1, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, hCoutEq⟩
-    obtain ⟨outSt, hCat, hAfter⟩ := except_bind_ok h1.2
-    unfold evalDagNode at hF hT
-    dsimp only at hF hT
-    cases hFLu : lookupDagConcatInputs fEnv fOutD.h fOutD.w fIns fInDs with
-    | none => rw [hFLu] at hF; cases hF
-    | some fTs =>
-      cases hTLu : lookupDagConcatInputs tEnv tOutD.h tOutD.w fIns tInDs with
-      | none => rw [hTLu] at hT; cases hT
-      | some tTs =>
-        rw [hFLu] at hF; cases hF
-        rw [hTLu] at hT; cases hT
-        rcases validateConcatInputs_sound hInv hCat hFLu hTLu with
-          ⟨ySt, xSt, rfl, hyI, hxI, hyF, hxF, hyT, hxT, hPix⟩ | ⟨rfl, h1', h2', h3', h4', hPix⟩
-        · have h2 := except_ite_throw_ok hAfter
-          have hPure := except_pure_ok h2.2; subst hPure
-          refine tileEnvMatches_cons hInv ⟨hyI, hxI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-          simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-          rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-          cases eq_of_heq hft2; cases eq_of_heq htt2
-          exact ⟨hCoutEq, hyF.symm, hxF.symm, hyT.symm, hxT.symm,
-                 fun ch y x _ _ hyLo hyHi hxLo hxHi hyF' hxF' hyT' hxT' => hPix ch y x hyLo hyHi hxLo hxHi hyF' hxF' hyT' hxT'⟩
-        · have h2 := except_ite_throw_ok hAfter
-          have hPure := except_pure_ok h2.2; subst hPure
-          refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-          simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-          rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-          cases eq_of_heq hft2; cases eq_of_heq htt2
-          exact ⟨hCoutEq, h1', h2', h3', h4', fun ch _ _ hyF' hxF' hyT' hxT' => hPix ch hyF' hxF' hyT' hxT'⟩
-  -- 9. neChannelReduce
-  · next fIn fOut fInD fOutD fKind tIn tOut tInD tOutD tKind =>
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut ∧ fKind = tKind ∧ fInD.c = tInD.c ∧ fOutD.c = tOutD.c := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at this
-      exact ⟨this.1.1.1.1, this.1.1.1.2, this.1.1.2, this.1.2, this.2⟩
-    rcases hEqs with ⟨rfl, rfl, rfl, hCinEq, hCoutEq⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some inSt =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hInM := hInv fIn inSt hLu
-      unfold evalDagNode at hF hT
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | constAnchor => cases hVal
+    | broadcast1x1 => cases hVal
+    | spatial yIn xIn =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨yOut, hStepY, hVal⟩
+      replace hVal := except_bind_ok hVal; rcases hVal with ⟨xOut, hStepX, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, hCinEq⟩, hCoutEq⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
+      have hInM := hInv fIn (.spatial yIn xIn) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
       cases hFLu : lookupDagVal fEnv fIn with
       | none => simp [hFLu] at hF
       | some fPair =>
@@ -916,61 +842,48 @@ private theorem validateTileNodePair_cOps_sound
           simp only [hFLu, hTLu] at hF hT
           obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
           obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
-          cases inSt with
-          | constAnchor => cases h1.2
-          | spatial ySt xSt =>
-            have h2 := except_ite_throw_ok h1.2
-            have hPure := except_pure_ok h2.2; subst hPure
-            have hDims : fOutD.h = ySt.fullDim ∧ fOutD.w = xSt.fullDim ∧ tOutD.h = ySt.tileDim ∧ tOutD.w = xSt.tileDim := by
-              have := h2.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-              exact ⟨this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.2, this.2⟩
-            rcases hInM with ⟨hyI, hxI, hMP⟩
-            rcases hMP fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
-            refine tileEnvMatches_cons hInv ⟨hyI, hxI, fun fd2 ft2 td2 tt2 hF2 hT2 => ?_⟩
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hCoutEq, hDims.1, hDims.2.1, hDims.2.2.1, hDims.2.2.2,
-                    fun ch y x _ _ hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_⟩
-            dsimp only
-            exact evalNeChannelReducePixel_congr hCinEq.symm fun ci hci => by
-              have h1c : ci < td.c ∧ y - ySt.origin < td.h ∧ x - xSt.origin < td.w := ⟨by omega, by omega, by omega⟩
-              have h2c : ci < fd.c ∧ y < fd.h ∧ x < fd.w := ⟨hci, by omega, by omega⟩
-              rw [dite_pos' h1c, dite_pos' h2c]
-              exact hPix ci y x hci (by omega) hyLo hyHi hxLo hxHi (by omega) (by omega) (by omega) (by omega)
-          | broadcast1x1 =>
-            have h2 := except_ite_throw_ok h1.2
-            have hPure := except_pure_ok h2.2; subst hPure
-            have hDims : fOutD.h = 1 ∧ fOutD.w = 1 ∧ tOutD.h = 1 ∧ tOutD.w = 1 := by
-              have := h2.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-              exact ⟨this.1.1.1.1.1.2, this.1.1.1.1.2, this.1.2, this.2⟩
-            rcases hInM fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
-            refine tileEnvMatches_cons hInv fun fd2 ft2 td2 tt2 hF2 hT2 => ?_
-            simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hF2 hT2
-            rcases hF2 with ⟨rfl, hft2⟩; rcases hT2 with ⟨rfl, htt2⟩
-            cases eq_of_heq hft2; cases eq_of_heq htt2
-            refine ⟨hCoutEq, hDims.1, hDims.2.1, hDims.2.2.1, hDims.2.2.2,
-                    fun ch _ _ hyF hxF hyT hxT => ?_⟩
-            dsimp only
-            exact evalNeChannelReducePixel_congr hCinEq.symm fun ci hci => by
-              have h1c : ci < td.c ∧ 0 < td.h ∧ 0 < td.w := ⟨by omega, by omega, by omega⟩
-              have h2c : ci < fd.c ∧ 0 < fd.h ∧ 0 < fd.w := ⟨hci, by omega, by omega⟩
-              rw [dite_pos' h1c, dite_pos' h2c]
-              exact hPix ci hci (by omega) (by omega) (by omega) (by omega) (by omega)
-  -- 10. constAnchor
-  · next fIn fOut fInD tIn tOut tInD =>
-    unfold validateTileNodePair at hVal
-    have h1 := except_ite_throw_ok hVal
-    have hEqs : fIn = tIn ∧ fOut = tOut := by
-      have := h1.1; simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at this
-      exact ⟨this.1.1, this.1.2⟩
-    rcases hEqs with ⟨rfl, rfl⟩
-    cases hLu : lookupTileState stEnv fIn with
-    | none => rw [hLu] at h1; cases h1.2
-    | some _ =>
-      rw [hLu] at h1; have h1 := And.intro h1.1 (except_bind_pure_ok h1.2)
-      have hPure := except_pure_ok h1.2; subst hPure
-      unfold evalDagNode at hF hT
+          rcases hInM with ⟨hyInI, hxInI, hInMP⟩
+          rcases hInMP fd ft td tt hFLu hTLu with ⟨_, hfdH, hfdW, htdH, htdW, hInPix⟩
+          rcases window_axis_bridge hyInI hStepY with ⟨hyOutI, hyOutF, hyOutT, _, _, _, _, _, _, hyBr⟩
+          rcases window_axis_bridge hxInI hStepX with ⟨hxOutI, hxOutF, hxOutT, _, _, _, _, _, _, hxBr⟩
+          refine tileEnvMatches_cons_spatial hInv hyOutI hxOutI hCoutEq
+            (by simpa using hyOutF.symm) (by simpa using hxOutF.symm)
+            (by simpa using hyOutT.symm) (by simpa using hxOutT.symm)
+            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+          rcases hyBr y hyLo hyHi with ⟨_, _, _, _, hYTap⟩
+          rcases hxBr x hxLo hxHi with ⟨_, _, _, _, hXTap⟩
+          exact evalNePoolPixel_window_eq
+            (fun ky hky => by simpa only [Nat.div_one, htdH, hfdH] using (hYTap ky hky).1)
+            (fun kx hkx => by simpa only [Nat.div_one, htdW, hfdW] using (hXTap kx hkx).1)
+            (fun ky hky kx hkx hy1 hy2 hx1 hx2 =>
+              window_tap_dite_eq hCinEq hfdH hfdW htdH htdW
+                (by simpa only [Nat.div_one] using (hYTap ky hky).2)
+                (by simpa only [Nat.div_one] using (hXTap kx hkx).2)
+                hyInI.2.2.1 hxInI.2.2.1 hy1 hy2 hx1 hx2 hInPix)
+
+private theorem validateTileNodePair_cSlice_sound
+    {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
+    {fIn fOut tIn tOut : ValueId} {fInD fOutD tInD tOutD : TensorDims} {fC0 tC0 : Nat}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hVal : validateTileNodePair stEnv (.cSlice fIn fOut fInD fOutD fC0) (.cSlice tIn tOut tInD tOutD tC0) = .ok stEnv')
+    (hF : evalDagNode fEnv (.cSlice fIn fOut fInD fOutD fC0) = some fEnv')
+    (hT : evalDagNode tEnv (.cSlice tIn tOut tInD tOutD tC0) = some tEnv') :
+    TileEnvMatches stEnv' fEnv' tEnv' := by
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | constAnchor => cases hVal
+    | spatial ySt xSt =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1
+      rcases h1 with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, _⟩, hCoutEq⟩
+      have hInM := hInv fIn (.spatial ySt xSt) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
       cases hFLu : lookupDagVal fEnv fIn with
       | none => simp [hFLu] at hF
       | some fPair =>
@@ -979,10 +892,202 @@ private theorem validateTileNodePair_cOps_sound
         | some tPair =>
           rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
           simp only [hFLu, hTLu] at hF hT
-          obtain ⟨⟨rfl, _, _, _⟩, hFSome⟩ := option_dite_some hF; cases hFSome
-          obtain ⟨⟨rfl, _, _, _⟩, hTSome⟩ := option_dite_some hT; cases hTSome
-          exact tileEnvMatches_cons hInv trivial
-  · cases hVal0
+          obtain ⟨⟨rfl, hfh, hfw, hfc⟩, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨⟨rfl, hth, htw, htc⟩, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM with ⟨hyI, hxI, hMP⟩
+          rcases hMP fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
+          exact tileEnvMatches_cons_spatial hInv hyI hxI hCoutEq
+            (hfh.trans hfH) (hfw.trans hfW) (hth.trans htH) (htw.trans htW)
+            fun ch y x hchF hchT hyLo hyHi hxLo hxHi hyF hxF hyT hxT =>
+              hPix (fC0 + ch) y x (by omega) (by omega) hyLo hyHi hxLo hxHi (hfh ▸ hyF) (hfw ▸ hxF) (hth ▸ hyT) (htw ▸ hxT)
+    | broadcast1x1 =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1
+      rcases h1 with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, _⟩, hCoutEq⟩
+      have hInM := hInv fIn .broadcast1x1 hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          simp only [hFLu, hTLu] at hF hT
+          obtain ⟨⟨rfl, hfh, hfw, hfc⟩, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨⟨rfl, hth, htw, htc⟩, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
+          exact tileEnvMatches_cons_bcast1x1 hInv hCoutEq
+            (hfh.trans hfH) (hfw.trans hfW) (hth.trans htH) (htw.trans htW)
+            fun ch hchF hchT hyF hxF hyT hxT =>
+              hPix (fC0 + ch) (by omega) (by omega) (hfh ▸ hyF) (hfw ▸ hxF) (hth ▸ hyT) (htw ▸ hxT)
+
+private theorem validateTileNodePair_cConcat_sound
+    {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
+    {fIns tIns : List ValueId} {fOut tOut : ValueId}
+    {fInDs tInDs : List TensorDims} {fOutD tOutD : TensorDims}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hVal : validateTileNodePair stEnv (.cConcat fIns fOut fInDs fOutD) (.cConcat tIns tOut tInDs tOutD) = .ok stEnv')
+    (hF : evalDagNode fEnv (.cConcat fIns fOut fInDs fOutD) = some fEnv')
+    (hT : evalDagNode tEnv (.cConcat tIns tOut tInDs tOutD) = some tEnv') :
+    TileEnvMatches stEnv' fEnv' tEnv' := by
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  replace hVal := except_bind_ok hVal; rcases hVal with ⟨outSt, hCat, hVal⟩
+  simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1
+  rcases h1 with ⟨⟨rfl, rfl⟩, hCoutEq⟩
+  dsimp -zeta only [evalDagNode] at hF hT
+  dsimp only at hF hT
+  cases hFLu : lookupDagConcatInputs fEnv fOutD.h fOutD.w fIns fInDs with
+  | none => rw [hFLu] at hF; cases hF
+  | some fTs =>
+    cases hTLu : lookupDagConcatInputs tEnv tOutD.h tOutD.w fIns tInDs with
+    | none => rw [hTLu] at hT; cases hT
+    | some tTs =>
+      rw [hFLu] at hF; cases hF
+      rw [hTLu] at hT; cases hT
+      rcases validateConcatInputs_sound hInv hCat hFLu hTLu with
+        ⟨ySt, xSt, rfl, hyI, hxI, hyF, hxF, hyT, hxT, hPix⟩ | ⟨rfl, h1', h2', h3', h4', hPix⟩
+      · replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+        replace hVal := except_pure_ok hVal; subst hVal
+        exact tileEnvMatches_cons_spatial hInv hyI hxI hCoutEq hyF.symm hxF.symm hyT.symm hxT.symm
+          fun ch y x _ _ hyLo hyHi hxLo hxHi hyF' hxF' hyT' hxT' => hPix ch y x hyLo hyHi hxLo hxHi hyF' hxF' hyT' hxT'
+      · replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨_, hVal⟩
+        replace hVal := except_pure_ok hVal; subst hVal
+        exact tileEnvMatches_cons_bcast1x1 hInv hCoutEq h1' h2' h3' h4'
+          fun ch _ _ hyF' hxF' hyT' hxT' => hPix ch hyF' hxF' hyT' hxT'
+
+private theorem validateTileNodePair_neChannelReduce_sound
+    {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
+    {fIn fOut tIn tOut : ValueId} {fInD fOutD tInD tOutD : TensorDims} {fKind tKind : NeChannelReduceKind}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hVal : validateTileNodePair stEnv (.neChannelReduce fIn fOut fInD fOutD fKind)
+      (.neChannelReduce tIn tOut tInD tOutD tKind) = .ok stEnv')
+    (hF : evalDagNode fEnv (.neChannelReduce fIn fOut fInD fOutD fKind) = some fEnv')
+    (hT : evalDagNode tEnv (.neChannelReduce tIn tOut tInD tOutD tKind) = some tEnv') :
+    TileEnvMatches stEnv' fEnv' tEnv' := by
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some inSt =>
+    rw [hLu] at hVal; replace hVal := except_bind_pure_ok hVal
+    cases inSt with
+    | constAnchor => cases hVal
+    | spatial ySt xSt =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hCinEq⟩, hCoutEq⟩
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h2
+      have hDims : fOutD.h = ySt.fullDim ∧ fOutD.w = xSt.fullDim ∧ tOutD.h = ySt.tileDim ∧ tOutD.w = xSt.tileDim :=
+        ⟨h2.1.1.1.1.1.2, h2.1.1.1.1.2, h2.1.2, h2.2⟩
+      clear h2
+      have hInM := hInv fIn (.spatial ySt xSt) hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          simp only [hFLu, hTLu] at hF hT
+          obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM with ⟨hyI, hxI, hMP⟩
+          rcases hMP fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
+          refine tileEnvMatches_cons_spatial hInv hyI hxI hCoutEq hDims.1 hDims.2.1 hDims.2.2.1 hDims.2.2.2
+            fun ch y x _ _ hyLo hyHi hxLo hxHi hyF hxF hyT hxT => ?_
+          dsimp only
+          exact evalNeChannelReducePixel_congr hCinEq.symm fun ci hci => by
+            have h1c : ci < td.c ∧ y - ySt.origin < td.h ∧ x - xSt.origin < td.w := ⟨by omega, by omega, by omega⟩
+            have h2c : ci < fd.c ∧ y < fd.h ∧ x < fd.w := ⟨hci, by omega, by omega⟩
+            rw [dite_pos' h1c, dite_pos' h2c]
+            exact hPix ci y x hci h1c.1 hyLo hyHi hxLo hxHi h2c.2.1 h2c.2.2 h1c.2.1 h1c.2.2
+    | broadcast1x1 =>
+      replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h2, hVal⟩
+      replace hVal := except_pure_ok hVal; subst hVal
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq, decide_eq_false_iff_not, ne_eq, Decidable.not_not] at h1
+      rcases h1 with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hCinEq⟩, hCoutEq⟩
+      simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h2
+      have hDims : fOutD.h = 1 ∧ fOutD.w = 1 ∧ tOutD.h = 1 ∧ tOutD.w = 1 :=
+        ⟨h2.1.1.1.1.1.2, h2.1.1.1.1.2, h2.1.2, h2.2⟩
+      clear h2
+      have hInM := hInv fIn .broadcast1x1 hLu
+      dsimp -zeta only [evalDagNode] at hF hT
+      cases hFLu : lookupDagVal fEnv fIn with
+      | none => simp [hFLu] at hF
+      | some fPair =>
+        cases hTLu : lookupDagVal tEnv fIn with
+        | none => simp [hTLu] at hT
+        | some tPair =>
+          rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+          simp only [hFLu, hTLu] at hF hT
+          obtain ⟨rfl, hFSome⟩ := option_dite_some hF; cases hFSome
+          obtain ⟨rfl, hTSome⟩ := option_dite_some hT; cases hTSome
+          rcases hInM fd ft td tt hFLu hTLu with ⟨_, hfH, hfW, htH, htW, hPix⟩
+          refine tileEnvMatches_cons_bcast1x1 hInv hCoutEq hDims.1 hDims.2.1 hDims.2.2.1 hDims.2.2.2
+            fun ch _ _ hyF hxF hyT hxT => ?_
+          dsimp only
+          exact evalNeChannelReducePixel_congr hCinEq.symm fun ci hci => by
+            have h1c : ci < td.c ∧ 0 < td.h ∧ 0 < td.w := ⟨by omega, by omega, by omega⟩
+            have h2c : ci < fd.c ∧ 0 < fd.h ∧ 0 < fd.w := ⟨hci, by omega, by omega⟩
+            rw [dite_pos' h1c, dite_pos' h2c]
+            exact hPix ci hci h1c.1 h2c.2.1 h2c.2.2 h1c.2.1 h1c.2.2
+
+private theorem validateTileNodePair_constAnchor_sound
+    {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
+    {fIn fOut tIn tOut : ValueId} {fInD tInD : TensorDims}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hVal : validateTileNodePair stEnv (.constAnchor fIn fOut fInD) (.constAnchor tIn tOut tInD) = .ok stEnv')
+    (hF : evalDagNode fEnv (.constAnchor fIn fOut fInD) = some fEnv')
+    (hT : evalDagNode tEnv (.constAnchor tIn tOut tInD) = some tEnv') :
+    TileEnvMatches stEnv' fEnv' tEnv' := by
+  dsimp -zeta only [validateTileNodePair] at hVal
+  replace hVal := except_ite_throw_ok hVal; rcases hVal with ⟨h1, hVal⟩
+  cases hLu : lookupTileState stEnv fIn with
+  | none => rw [hLu] at hVal; cases hVal
+  | some _ =>
+    rw [hLu] at hVal; replace hVal := except_pure_ok hVal; subst hVal
+    simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h1
+    rcases h1 with ⟨⟨rfl, rfl⟩, _⟩
+    dsimp -zeta only [evalDagNode] at hF hT
+    cases hFLu : lookupDagVal fEnv fIn with
+    | none => simp [hFLu] at hF
+    | some fPair =>
+      cases hTLu : lookupDagVal tEnv fIn with
+      | none => simp [hTLu] at hT
+      | some tPair =>
+        rcases fPair with ⟨fd, ft⟩; rcases tPair with ⟨td, tt⟩
+        simp only [hFLu, hTLu] at hF hT
+        obtain ⟨⟨rfl, _, _, _⟩, hFSome⟩ := option_dite_some hF; cases hFSome
+        obtain ⟨⟨rfl, _, _, _⟩, hTSome⟩ := option_dite_some hT; cases hTSome
+        exact tileEnvMatches_cons hInv trivial
+
+private theorem validateTileNodePair_cOps_sound
+    {stEnv stEnv' : List (ValueId × TileValState)} {fEnv fEnv' tEnv tEnv' : DagEnv}
+    {fNd tNd : DagAneNode}
+    (hInv : TileEnvMatches stEnv fEnv tEnv)
+    (hVal : validateTileNodePair stEnv fNd tNd = .ok stEnv')
+    (hF : evalDagNode fEnv fNd = some fEnv')
+    (hT : evalDagNode tEnv tNd = some tEnv') :
+    TileEnvMatches stEnv' fEnv' tEnv' := by
+  cases fNd with
+  | unary _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_unary_sound hInv hVal hF hT | cases hVal
+  | binary _ _ _ _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_binary_sound hInv hVal hF hT | cases hVal
+  | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_neConv_sound hInv hVal hF hT | cases hVal
+  | neConvQuant _ _ _ _ _ _ _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_neConvQuant_sound hInv hVal hF hT | cases hVal
+  | pePool _ _ _ _ _ _ _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_pePool_sound hInv hVal hF hT | cases hVal
+  | nePool _ _ _ _ _ _ _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_nePool_sound hInv hVal hF hT | cases hVal
+  | cSlice _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_cSlice_sound hInv hVal hF hT | cases hVal
+  | cConcat _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_cConcat_sound hInv hVal hF hT | cases hVal
+  | neChannelReduce _ _ _ _ _ => cases tNd <;> first | exact validateTileNodePair_neChannelReduce_sound hInv hVal hF hT | cases hVal
+  | constAnchor _ _ _ => cases tNd <;> first | exact validateTileNodePair_constAnchor_sound hInv hVal hF hT | cases hVal
+  | peReduce _ _ _ _ _ _ _ | reshape _ _ _ _ _ | transpose _ _ _ _ _ | matmulTr _ _ _ _ _
+  | neMatmul _ _ _ _ _ _ _ _ _ _ | matmulJoin _ _ _ _ _ _ | slice4D _ _ _ _ _ _ _ _ _ | hwConcat _ _ _ _ _ =>
+    cases hVal
 
 /-- Soundness of lockstep DAG spatial validity propagation (`validateTileNodes`). -/
 theorem validateTileNodes_sound :
@@ -1009,6 +1114,5 @@ theorem validateTileNodes_sound :
         exact validateTileNodes_sound (validateTileNodePair_cOps_sound hInv hStep hFMid hTMid) hRest hF hT
   | _, _, _, _, _, _, [], _ :: _, _, hVal, _, _ => by cases hVal
   | _, _, _, _, _, _, _ :: _, [], _, hVal, _, _ => by cases hVal
-
 
 end Vane.Proofs

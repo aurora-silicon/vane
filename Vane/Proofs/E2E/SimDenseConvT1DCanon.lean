@@ -24,6 +24,28 @@ open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
 
+private theorem match_shape3D {α : Type} {xs ws : List Nat} {cin win cinW coutPerG kW : Nat}
+    {f : Nat → Nat → Nat → Nat → Nat → α} {g : List Nat → List Nat → α}
+    (hx : xs = [1, cin, win]) (hw : ws = [cinW, coutPerG, kW]) :
+    (match (generalizing := false) xs, ws with
+     | [1, cin, win], [cinW, coutPerG, kW] => f cin win cinW coutPerG kW
+     | x_1, x_2 => g x_1 x_2) = f cin win cinW coutPerG kW := by
+  subst hx; subst hw; rfl
+
+private theorem jp_ite_false {ε α : Type} {c : Bool} {e : ε} {k : Except ε α}
+    (hc : c = false) :
+    (have __do_jp := fun (_ : Unit) => k; if c = true then (throw e >>= __do_jp) else __do_jp ()) = k := by
+  subst hc; rfl
+
+private theorem jp_ite_prop_false {ε α : Type} {p : Prop} [Decidable p] {e : ε} {k : Except ε α}
+    (hp : ¬p) :
+    (have __do_jp := fun (_ : Unit) => k; if p then (throw e >>= __do_jp) else __do_jp ()) = k := by
+  simp only [hp, ↓reduceIte]
+
+private theorem bind_ok_eq {ε α β : Type} {m : Except ε α} {a : α} {k : α → Except ε β}
+    (hm : m = .ok a) : (m >>= k) = k a := by
+  rw [hm]; rfl
+
 theorem evalOnnxConvTranspose1D_of_a4_b1
     {attrs : OnnxConvTransposeAttrs} {x wTv yFull yFinal : TensorVal UInt16} {bTv? : Option (TensorVal UInt16)}
     {cin win cinW coutPerG kW sx opX outW pL_orig pR_orig kFx0 pLF0 pRF0 qConvX : Nat}
@@ -76,81 +98,60 @@ theorem evalOnnxConvTranspose1D_of_a4_b1
   have hStrOk : (decide ((sx : Int) ≤ 0) || decide ((sx : Int) > 128)) = false := by
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
   have hOpF : ((opX : Int) < 0) = False := eq_false (by omega)
-  have hOutLimF : (outW > 65535) = False := eq_false hOutLim
   have hK8' : ((if (attrs.group?.getD 1 == cin && coutPerG * attrs.group?.getD 1 == cin && decide (cin > 1) && kFx0 == 1) = true then (3, 1, 1) else (kFx0, pLF0, pRF0)).1 ≤ 8) = True := eq_true hK8
   dsimp only at hEvPC
-  rcases hPadK with ⟨hP, rfl⟩ | ⟨ps, pl, pr, hP, hPL, hPB, hPX'⟩ <;>
-  rcases hOsK with ⟨hO, rfl⟩ | ⟨os, ow, hO, hOL, hOB, hOX'⟩
-  · cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-  · have hOsBF : (ow ≤ 0) = False := eq_false hOB
-    cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-  · cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-  · have hOsBF : (ow ≤ 0) = False := eq_false hOB
-    cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8', hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl]
+  unfold evalOnnxConvTranspose1D
+  refine Eq.trans (match_shape3D hXSh hW3) ?_
+  refine Eq.trans (jp_ite_false hPosB) ?_
+  refine Eq.trans (jp_ite_false hLimB) ?_
+  refine Eq.trans (jp_ite_false hCinW) ?_
+  conv => lhs; intro j; tactic => rename_i j; exact show _ = j () by rfl
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic => rename_i j; exact show _ = j () by rfl
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (jp_ite_false hCoutBB) ?_
+  refine Eq.trans (jp_ite_false hGrpB) ?_
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j () by
+      cases hB : bTv? with
+      | none => rfl
+      | some b => simp only [hBiasK b hB, Bool.false_eq_true, ↓reduceIte]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j sx by
+      simp only [hStrOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, Int.toNat_natCast]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j opX by
+      simp only [hOpF, ↓reduceIte, bind, Except.bind, pure, Except.pure, Int.toNat_natCast]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j padX? by
+      rcases hPadK with ⟨hP, rfl⟩ | ⟨ps, pl, pr, hP, hPL, hPB, hPX'⟩
+      · simp only [hP, bind, Except.bind, pure, Except.pure]
+      · simp only [hP, hPL, hPB, hPX', Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j osX? by
+      rcases hOsK with ⟨hO, rfl⟩ | ⟨os, ow, hO, hOL, hOB, hOX'⟩
+      · simp only [hO, bind, Except.bind, pure, Except.pure]
+      · have hOsBF : (ow ≤ 0) = False := eq_false hOB
+        simp only [hO, hOL, hOsBF, hOX', ↓reduceIte, bind, Except.bind, pure, Except.pure]
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (bind_ok_eq hGeomX) ?_
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (jp_ite_prop_false hOutLim) ?_
+  refine Eq.trans (bind_ok_eq hPolyX) ?_
+  conv => lhs; dsimp -zetaHave only
+  simp only [hS12, ↓reduceIte, hK8', hEvPC]
+  rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
+  · simp only [hEq, ↓reduceIte, pure, Except.pure]
+  · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, pure, Except.pure]
 
 theorem evalOnnxConvTranspose1D_of_a4_b2
     {attrs : OnnxConvTransposeAttrs} {x wTv x4 xT yTFull yTSl y4 yFinal : TensorVal UInt16}
@@ -209,81 +210,60 @@ theorem evalOnnxConvTranspose1D_of_a4_b2
   have hStrOk : (decide ((sx : Int) ≤ 0) || decide ((sx : Int) > 128)) = false := by
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
   have hOpF : ((opX : Int) < 0) = False := eq_false (by omega)
-  have hOutLimF : (outW > 65535) = False := eq_false hOutLim
   have hK8F : ((if (attrs.group?.getD 1 == cin && coutPerG * attrs.group?.getD 1 == cin && decide (cin > 1) && kFx0 == 1) = true then (3, 1, 1) else (kFx0, pLF0, pRF0)).1 ≤ 8) = False := eq_false hK8
   dsimp only at hEvPC
-  rcases hPadK with ⟨hP, rfl⟩ | ⟨ps, pl, pr, hP, hPL, hPB, hPX'⟩ <;>
-  rcases hOsK with ⟨hO, rfl⟩ | ⟨os, ow, hO, hOL, hOB, hOX'⟩
-  · cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-  · have hOsBF : (ow ≤ 0) = False := eq_false hOB
-    cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-  · cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-  · have hOsBF : (ow ≤ 0) = False := eq_false hOB
-    cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hEvPC
-      simp only [hP, hPL, hPB, hPX', hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12, hK8F, hX4, hXT, hEvPC]
-      rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-      · simp only [hEq, ↓reduceIte, hY4, hY3]
-      · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, hY4, hY3]
+  unfold evalOnnxConvTranspose1D
+  refine Eq.trans (match_shape3D hXSh hW3) ?_
+  refine Eq.trans (jp_ite_false hPosB) ?_
+  refine Eq.trans (jp_ite_false hLimB) ?_
+  refine Eq.trans (jp_ite_false hCinW) ?_
+  conv => lhs; intro j; tactic => rename_i j; exact show _ = j () by rfl
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic => rename_i j; exact show _ = j () by rfl
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (jp_ite_false hCoutBB) ?_
+  refine Eq.trans (jp_ite_false hGrpB) ?_
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j () by
+      cases hB : bTv? with
+      | none => rfl
+      | some b => simp only [hBiasK b hB, Bool.false_eq_true, ↓reduceIte]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j sx by
+      simp only [hStrOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, Int.toNat_natCast]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j opX by
+      simp only [hOpF, ↓reduceIte, bind, Except.bind, pure, Except.pure, Int.toNat_natCast]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j padX? by
+      rcases hPadK with ⟨hP, rfl⟩ | ⟨ps, pl, pr, hP, hPL, hPB, hPX'⟩
+      · simp only [hP, bind, Except.bind, pure, Except.pure]
+      · simp only [hP, hPL, hPB, hPX', Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j osX? by
+      rcases hOsK with ⟨hO, rfl⟩ | ⟨os, ow, hO, hOL, hOB, hOX'⟩
+      · simp only [hO, bind, Except.bind, pure, Except.pure]
+      · have hOsBF : (ow ≤ 0) = False := eq_false hOB
+        simp only [hO, hOL, hOsBF, hOX', ↓reduceIte, bind, Except.bind, pure, Except.pure]
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (bind_ok_eq hGeomX) ?_
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (jp_ite_prop_false hOutLim) ?_
+  refine Eq.trans (bind_ok_eq hPolyX) ?_
+  conv => lhs; dsimp -zetaHave only
+  simp only [hS12, ↓reduceIte, hK8F, hX4, hXT, hEvPC]
+  rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
+  · simp only [hEq, ↓reduceIte, bind, Except.bind, pure, Except.pure, hY4, hY3]
+  · simp only [hEqF, Bool.false_eq_true, ↓reduceIte, hEvSl, bind, Except.bind, pure, Except.pure, hY4, hY3]
 
 theorem evalOnnxConvTranspose1D_of_a4_b3
     {attrs : OnnxConvTransposeAttrs} {x wTv x4 yConv4 y4Ph y4Tr y3Full yFinal : TensorVal UInt16}
@@ -342,112 +322,63 @@ theorem evalOnnxConvTranspose1D_of_a4_b3
   have hStrOk : (decide ((sx : Int) ≤ 0) || decide ((sx : Int) > 128)) = false := by
     simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
   have hOpF : ((opX : Int) < 0) = False := eq_false (by omega)
-  have hOutLimF : (outW > 65535) = False := eq_false hOutLim
   have hExpLimF : (coutPerG * attrs.group?.getD 1 * sx > 65535) = False := eq_false hExpLim
   dsimp only at hConv
-  rcases hPadK with ⟨hP, rfl⟩ | ⟨ps, pl, pr, hP, hPL, hPB, hPX'⟩ <;>
-  rcases hOsK with ⟨hO, rfl⟩ | ⟨os, ow, hO, hOL, hOB, hOX'⟩
-  · cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-  · have hOsBF : (ow ≤ 0) = False := eq_false hOB
-    cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-  · cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hPL, hPB, hPX', hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hPL, hPB, hPX', hO, bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-  · have hOsBF : (ow ≤ 0) = False := eq_false hOB
-    cases hB : bTv? with
-    | none =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hPL, hPB, hPX', hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-    | some b =>
-      unfold evalOnnxConvTranspose1D; rw [hXSh, hW3]; rw [hB] at hConv
-      simp only [hP, hPL, hPB, hPX', hO, hOL, hOsBF, hOX', bind, Except.bind, pure, Except.pure,
-        hPosB, hLimB, hCinW, hCoutBB, hGrpB, hBiasK b hB, hStrOk, hOpF, Int.toNat_natCast,
-        Bool.false_eq_true, ↓reduceIte, hGeomX, hOutLimF, hPolyX, hS12F, hGrp1, hExpLimF, hX4]
-      rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hEvC, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
-      · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEq]
-        · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
+  unfold evalOnnxConvTranspose1D
+  refine Eq.trans (match_shape3D hXSh hW3) ?_
+  refine Eq.trans (jp_ite_false hPosB) ?_
+  refine Eq.trans (jp_ite_false hLimB) ?_
+  refine Eq.trans (jp_ite_false hCinW) ?_
+  conv => lhs; intro j; tactic => rename_i j; exact show _ = j () by rfl
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic => rename_i j; exact show _ = j () by rfl
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (jp_ite_false hCoutBB) ?_
+  refine Eq.trans (jp_ite_false hGrpB) ?_
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j () by
+      cases hB : bTv? with
+      | none => rfl
+      | some b => simp only [hBiasK b hB, Bool.false_eq_true, ↓reduceIte]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j sx by
+      simp only [hStrOk, Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure, Int.toNat_natCast]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j opX by
+      simp only [hOpF, ↓reduceIte, bind, Except.bind, pure, Except.pure, Int.toNat_natCast]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j padX? by
+      rcases hPadK with ⟨hP, rfl⟩ | ⟨ps, pl, pr, hP, hPL, hPB, hPX'⟩
+      · simp only [hP, bind, Except.bind, pure, Except.pure]
+      · simp only [hP, hPL, hPB, hPX', Bool.false_eq_true, ↓reduceIte, bind, Except.bind, pure, Except.pure]
+  conv => lhs; dsimp -zetaHave only
+  conv => lhs; intro j; tactic =>
+    rename_i j
+    exact show _ = j osX? by
+      rcases hOsK with ⟨hO, rfl⟩ | ⟨os, ow, hO, hOL, hOB, hOX'⟩
+      · simp only [hO, bind, Except.bind, pure, Except.pure]
+      · have hOsBF : (ow ≤ 0) = False := eq_false hOB
+        simp only [hO, hOL, hOsBF, hOX', ↓reduceIte, bind, Except.bind, pure, Except.pure]
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (bind_ok_eq hGeomX) ?_
+  conv => lhs; dsimp -zetaHave only
+  refine Eq.trans (jp_ite_prop_false hOutLim) ?_
+  refine Eq.trans (bind_ok_eq hPolyX) ?_
+  conv => lhs; dsimp -zetaHave only
+  simp only [hS12F, Bool.false_eq_true, ↓reduceIte, hGrp1, hExpLimF, hX4]
+  rcases hConv with ⟨hK8, hEvC⟩ | ⟨hK8, xT, yT, hXT, hEvC, hYT⟩
+  · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
+    · simp only [hK8, ↓reduceIte, hEvC, bind, Except.bind, pure, Except.pure, hPh, hTr, hFull, hEq]
+    · simp only [hK8, ↓reduceIte, hEvC, bind, Except.bind, pure, Except.pure, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
+  · rcases hSl with ⟨hEq, rfl⟩ | ⟨hEqF, hEvSl⟩
+    · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, bind, Except.bind, pure, Except.pure, hPh, hTr, hFull, hEq]
+    · simp only [hK8, ↓reduceIte, hXT, hEvC, hYT, bind, Except.bind, pure, Except.pure, hPh, hTr, hFull, hEqF, Bool.false_eq_true, hEvSl]
 
 end Vane.Proofs.E2E
