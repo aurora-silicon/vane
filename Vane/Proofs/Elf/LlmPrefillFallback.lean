@@ -75,7 +75,61 @@ theorem readBytes_prefillOk_eq {m : Arm64.Memory} {respBuf : BitVec 64}
       readBytes4_eq_encodeU32LE m (respBuf + 20#64) newPos h20]
   simp [List.append_assoc]
 
-set_option maxHeartbeats 800000 in
+private theorem prefill_send_ok_resp_mem {spec buf srv} (P : CompiledLlmPlan spec buf srv)
+    (hRespGe : 24 ≤ P.L.bssBounds.respBufBytes)
+    (m0 : Arm64.Memory) (reqId : UInt64) (kvSlot newPos : UInt32) :
+    let respBase := llmBssAddr P.L P.L.bundle.bss.respBufOff
+    let mEnd :=
+      ((((m0.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).write64
+        (respBase + 8#64) reqId.toBitVec).write32 (respBase + 16#64) kvSlot.toBitVec).write32
+        (respBase + 20#64) newPos.toBitVec
+    (∀ a, (∀ k < 24, a ≠ llmBssAddr P.L (P.L.bundle.bss.respBufOff + k)) → mEnd.read8 a = m0.read8 a) ∧
+    mEnd.readBytes respBase 24 = encodeVaneResponse (.prefillOk reqId kvSlot newPos) := by
+  have hOrd := llmBss_chain_order P.L
+  have hSegLt := llmBss_seg1MemSz_lt64 P.L
+  intro respBase mEnd
+  have hRAdd : ∀ n : Nat, respBase + BitVec.ofNat 64 n = llmBssAddr P.L (P.L.bundle.bss.respBufOff + n) :=
+    fun n => llmBssAddr_add P.L P.L.bundle.bss.respBufOff n
+  refine ⟨fun a ha => ?_, ?_⟩
+  · dsimp only [mEnd]
+    rw [read8_write32_ne _ _ (fun j hj => by rw [show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add, Nat.add_assoc]; exact ha (20 + j) (by omega)),
+        read8_write32_ne _ _ (fun j hj => by rw [show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add, Nat.add_assoc]; exact ha (16 + j) (by omega)),
+        read8_write64_ne _ _ (fun j hj => by rw [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add, Nat.add_assoc]; exact ha (8 + j) (by omega)),
+        read8_write32_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, Nat.add_assoc]; exact ha (4 + j) (by omega)),
+        read8_write32_ne _ _ (fun j hj => by rw [hRAdd j]; exact ha j (by omega))]
+  · refine readBytes_prefillOk_eq ?_ ?_ ?_ ?_ ?_
+    · have h1 : ∀ k < 4, mEnd.read8 (respBase + BitVec.ofNat 64 k) =
+          (m0.write32 respBase TAG_PREFILL_OK.toBitVec).read8 (respBase + BitVec.ofNat 64 k) := fun k hk => by
+        dsimp only [mEnd]
+        rw [read8_write32_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
+            read8_write32_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
+            read8_write64_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
+            read8_write32_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
+      rw [read32_eq_of_read8 h1, read32_write32_self]
+    · have h1 : ∀ k < 4, mEnd.read8 (respBase + 4#64 + BitVec.ofNat 64 k) =
+          ((m0.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).read8
+            (respBase + 4#64 + BitVec.ofNat 64 k) := fun k hk => by
+        dsimp only [mEnd]
+        rw [read8_write32_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
+            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
+            read8_write64_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
+      rw [read32_eq_of_read8 h1, read32_write32_self]
+    · have h1 : ∀ k < 8, mEnd.read8 (respBase + 8#64 + BitVec.ofNat 64 k) =
+          (((m0.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).write64
+            (respBase + 8#64) reqId.toBitVec).read8 (respBase + 8#64 + BitVec.ofNat 64 k) := fun k hk => by
+        dsimp only [mEnd]
+        rw [read8_write32_ne _ _ (fun j hj => by rw [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
+            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add, show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
+      rw [read64_eq_of_read8 h1, read64_write64_self]
+    · have h1 : ∀ k < 4, mEnd.read8 (respBase + 16#64 + BitVec.ofNat 64 k) =
+          ((((m0.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).write64
+            (respBase + 8#64) reqId.toBitVec).write32 (respBase + 16#64) kvSlot.toBitVec).read8
+            (respBase + 16#64 + BitVec.ofNat 64 k) := fun k hk => by
+        dsimp only [mEnd]
+        rw [read8_write32_ne _ _ (fun j hj => by rw [show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
+      rw [read32_eq_of_read8 h1, read32_write32_self]
+    · dsimp only [mEnd]; rw [read32_write32_self]
+
 theorem prefill_send_ok_264 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
     {σ : LlmServerState} {s sF : VaneState} {tr trF : List VaneEffect}
@@ -253,50 +307,13 @@ theorem prefill_send_ok_264 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
       (((((sF.cpu.mem.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).write64
         (respBase + 8#64) reqId.toBitVec).write32 (respBase + 16#64) kvSlot.toBitVec).write32
         (respBase + 20#64) newPos.toBitVec) := by rw [hsEnd, ← h4_mem]; rfl
-  have hRAdd : ∀ n : Nat, respBase + BitVec.ofNat 64 n = llmBssAddr P.L (P.L.bundle.bss.respBufOff + n) :=
-    fun n => llmBssAddr_add P.L P.L.bundle.bss.respBufOff n
+  have hRespMem := prefill_send_ok_resp_mem P hRespGe sF.cpu.mem reqId kvSlot newPos
   have hEnd_unch_resp : ∀ a, (∀ k < 24, a ≠ llmBssAddr P.L (P.L.bundle.bss.respBufOff + k)) →
       sEnd.cpu.mem.read8 a = sF.cpu.mem.read8 a := fun a ha => by
-    rw [hEnd_mem,
-        read8_write32_ne _ _ (fun j hj => by rw [show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add, Nat.add_assoc]; exact ha (20 + j) (by omega)),
-        read8_write32_ne _ _ (fun j hj => by rw [show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add, Nat.add_assoc]; exact ha (16 + j) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add, Nat.add_assoc]; exact ha (8 + j) (by omega)),
-        read8_write32_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, Nat.add_assoc]; exact ha (4 + j) (by omega)),
-        read8_write32_ne _ _ (fun j hj => by rw [hRAdd j]; exact ha j (by omega))]
+    rw [hEnd_mem]; exact hRespMem.1 a ha
   have hEnd_respBytes : sEnd.cpu.mem.readBytes respBase 24 =
       encodeVaneResponse (.prefillOk reqId kvSlot newPos) := by
-    refine readBytes_prefillOk_eq ?_ ?_ ?_ ?_ ?_
-    · have h1 : ∀ k < 4, sEnd.cpu.mem.read8 (respBase + BitVec.ofNat 64 k) =
-          (sF.cpu.mem.write32 respBase TAG_PREFILL_OK.toBitVec).read8 (respBase + BitVec.ofNat 64 k) := fun k hk => by
-        rw [hEnd_mem,
-            read8_write32_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-            read8_write32_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-            read8_write64_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-            read8_write32_ne _ _ (fun j hj => by rw [hRAdd k, show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-      rw [read32_eq_of_read8 h1, read32_write32_self]
-    · have h1 : ∀ k < 4, sEnd.cpu.mem.read8 (respBase + 4#64 + BitVec.ofNat 64 k) =
-          ((sF.cpu.mem.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).read8
-            (respBase + 4#64 + BitVec.ofNat 64 k) := fun k hk => by
-        rw [hEnd_mem,
-            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-            read8_write64_ne _ _ (fun j hj => by rw [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) from hRAdd 4, llmBssAddr_add, show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-      rw [read32_eq_of_read8 h1, read32_write32_self]
-    · have h1 : ∀ k < 8, sEnd.cpu.mem.read8 (respBase + 8#64 + BitVec.ofNat 64 k) =
-          (((sF.cpu.mem.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).write64
-            (respBase + 8#64) reqId.toBitVec).read8 (respBase + 8#64 + BitVec.ofNat 64 k) := fun k hk => by
-        rw [hEnd_mem,
-            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) from hRAdd 8, llmBssAddr_add, show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-      rw [read64_eq_of_read8 h1, read64_write64_self]
-    · have h1 : ∀ k < 4, sEnd.cpu.mem.read8 (respBase + 16#64 + BitVec.ofNat 64 k) =
-          ((((sF.cpu.mem.write32 respBase TAG_PREFILL_OK.toBitVec).write32 (respBase + 4#64) 0#32).write64
-            (respBase + 8#64) reqId.toBitVec).write32 (respBase + 16#64) kvSlot.toBitVec).read8
-            (respBase + 16#64 + BitVec.ofNat 64 k) := fun k hk => by
-        rw [hEnd_mem,
-            read8_write32_ne _ _ (fun j hj => by rw [show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) from hRAdd 16, llmBssAddr_add, show respBase + 20#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 20) from hRAdd 20, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-      rw [read32_eq_of_read8 h1, read32_write32_self]
-    · rw [hEnd_mem, read32_write32_self]
+    rw [hEnd_mem]; exact hRespMem.2
   have hSz' : (σ.setSlot kvSlot.toNat slot').slots.size = spec.maxSlots := by
     unfold LlmServerState.setSlot; split <;> simp [hinv.slotsSize]
   have hEnd_inv : LlmExecInv P ctx (σ.setSlot kvSlot.toNat slot') sEnd P.L.bundle.numProgs wBase shmBase := by
@@ -371,7 +388,6 @@ theorem prefill_send_ok_264 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     hEnd_respBytes hEnd_shm (by rw [hsEnd]; exact h4_os.trans hFos) (by rw [hsEnd]; exact h4_dev.trans hFdev)
     hFex hFop hFld hFcl
 
-set_option maxHeartbeats 800000 in
 theorem prefill_nan_poison_247 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
     {σ : LlmServerState} {s sN : VaneState} {tr trN : List VaneEffect}
@@ -521,7 +537,6 @@ theorem prefill_nan_poison_247 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     (by rw [hsP]; simp [readReg64_writeReg64_gpr, hZ_x24])
     (by rw [hsP]; simp [readReg64_writeReg64_gpr]; rfl) hcont
 
-set_option maxHeartbeats 800000 in
 theorem prefill_all_ok_256 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
     {σ : LlmServerState} {s sK : VaneState} {tr trK : List VaneEffect}

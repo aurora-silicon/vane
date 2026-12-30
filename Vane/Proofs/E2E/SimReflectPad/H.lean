@@ -21,7 +21,123 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
 
-set_option maxHeartbeats 800000 in
+private theorem flatIndex_unit_row_lt {c w ci wi : Nat} (hCi : ci < c) (hWi : wi < w) :
+    flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd [1, c, 1, w] := by
+  simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add]
+  exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left hWi (ci * w))
+    (by rw [show ci * w + w = (ci + 1) * w by rw [Nat.add_mul, Nat.one_mul]]; exact Nat.mul_le_mul_right w (by omega))
+
+private theorem emitReflectH_data_eq
+    {c h w pT pB : Nat} (hpB : pB < h)
+    {x y : TensorVal UInt16} {topTs botTs : List (TensorVal UInt16)}
+    (hXSh : x.shape = [1, c, h, w])
+    (hTopLenEq : topTs.length = pT)
+    (hBotLenEq : botTs.length = pB)
+    (hTopAt : ∀ k (hk : k < topTs.length),
+      topTs[k].shape = [1, c, 1, w] ∧
+      ∀ ci wi, ci < c → wi < w →
+        ∀ (h1 : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd topTs[k].shape)
+          (h2 : flatIndex [1, c, h, w] [0, ci, ((List.range pT).map (fun j => pT - j))[k]'(by simp; omega), wi] < shapeProd x.shape),
+          topTs[k].data ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], h1⟩ =
+            x.data ⟨flatIndex [1, c, h, w] [0, ci, ((List.range pT).map (fun j => pT - j))[k]'(by simp; omega), wi], h2⟩)
+    (hBotAt : ∀ k (hk : k < botTs.length),
+      botTs[k].shape = [1, c, 1, w] ∧
+      ∀ ci wi, ci < c → wi < w →
+        ∀ (h1 : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd botTs[k].shape)
+          (h2 : flatIndex [1, c, h, w] [0, ci, ((List.range pB).map (fun j => h - 2 - j))[k]'(by simp; omega), wi] < shapeProd x.shape),
+          botTs[k].data ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], h1⟩ =
+            x.data ⟨flatIndex [1, c, h, w] [0, ci, ((List.range pB).map (fun j => h - 2 - j))[k]'(by simp; omega), wi], h2⟩)
+    (hYAt : ∀ ci oh wi, ci < c → oh < h + pT + pB → wi < w →
+      ∀ (t : TensorVal UInt16) (srcRow : Nat),
+        concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (t, srcRow) →
+        ∀ (h1 : flatIndex [1, c, h + pT + pB, w] [0, ci, oh, wi] < shapeProd y.shape)
+          (h2 : flatIndex t.shape [0, ci, srcRow, wi] < shapeProd t.shape),
+          y.data ⟨flatIndex [1, c, h + pT + pB, w] [0, ci, oh, wi], h1⟩ =
+            t.data ⟨flatIndex t.shape [0, ci, srcRow, wi], h2⟩) :
+    ∀ ci oh wi, ci < c → oh < h + pT + pB → wi < w →
+      ∀ (h1 : flatIndex [1, c, h + pT + pB, w] [0, ci, oh, wi] < shapeProd y.shape)
+        (h2 : flatIndex [1, c, h, w] [0, ci, reflectIdx h pT oh, wi] < shapeProd x.shape),
+        y.data ⟨flatIndex [1, c, h + pT + pB, w] [0, ci, oh, wi], h1⟩ =
+          x.data ⟨flatIndex [1, c, h, w] [0, ci, reflectIdx h pT oh, wi], h2⟩ := by
+  let topRows := (List.range pT).map (fun k => pT - k)
+  let botRows := (List.range pB).map (fun k => h - 2 - k)
+  have hTopUnit : ∀ t ∈ topTs, t.shape.getD 2 0 = 1 := by
+    intro t ht; obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp ht; rw [(hTopAt k hk).1]; rfl
+  have hBotUnit : ∀ t ∈ botTs, t.shape.getD 2 0 = 1 := by
+    intro t ht; obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp ht; rw [(hBotAt k hk).1]; rfl
+  intro ci oh wi hCi hOh hWi h1 h2
+  by_cases hLtT : oh < pT
+  · have hCL : concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (topTs[oh]'(by omega), 0) := by
+      rw [List.append_assoc]
+      exact concatLookup_prefix_unit_rows_ext topTs ([x] ++ botTs) hTopUnit oh (by omega)
+    have hRef : reflectIdx h pT oh = pT - oh := by unfold reflectIdx; simp [hLtT]
+    have hRowEq : topRows[oh]'(by simp [topRows]; omega) = pT - oh := by
+      simp [topRows, List.getElem_map, List.getElem_range]
+    have h2' : flatIndex [1, c, h, w] [0, ci, topRows[oh]'(by simp [topRows]; omega), wi] < shapeProd x.shape := by
+      rw [hRowEq, ← hRef]; exact h2
+    have hTopShK : topTs[oh].shape = [1, c, 1, w] := (hTopAt oh (by omega)).1
+    have hS1' : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd topTs[oh].shape := by
+      rw [hTopShK]; exact flatIndex_unit_row_lt hCi hWi
+    have hS1 : flatIndex topTs[oh].shape [0, ci, 0, wi] < shapeProd topTs[oh].shape := by
+      simpa [hTopShK] using hS1'
+    have hEq1 := hYAt ci oh wi hCi hOh hWi topTs[oh] 0 hCL h1 hS1
+    have hEq2 := (hTopAt oh (by omega)).2 ci wi hCi hWi hS1' h2'
+    rw [hEq1]
+    have hFinEq : (⟨flatIndex topTs[oh].shape [0, ci, 0, wi], hS1⟩ : Fin (shapeProd topTs[oh].shape)) =
+        ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], hS1'⟩ := by
+      apply Fin.ext; dsimp only; rw [hTopShK]
+    rw [hFinEq, hEq2]
+    apply congrArg x.data; apply Fin.ext; dsimp only; rw [hRowEq, hRef]
+  · by_cases hLtM : oh < pT + h
+    · have hCL : concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (x, oh - pT) := by
+        rw [List.append_assoc, concatLookup_skip_unit_rows_ext topTs ([x] ++ botTs) hTopUnit oh (by omega)]
+        rw [hTopLenEq]
+        simp only [List.cons_append, List.nil_append]
+        unfold concatLookup
+        rw [hXSh]
+        have hGet : ([1, c, h, w] : List Nat).getD 2 0 = h := rfl
+        rw [hGet]
+        have hSubLt : oh - pT < h := by omega
+        simp [hSubLt]
+      have hRef : reflectIdx h pT oh = oh - pT := by unfold reflectIdx; simp [hLtT, hLtM]
+      have h2' : flatIndex x.shape [0, ci, oh - pT, wi] < shapeProd x.shape := by
+        have hTmp : flatIndex x.shape [0, ci, oh - pT, wi] = flatIndex [1, c, h, w] [0, ci, reflectIdx h pT oh, wi] := by
+          rw [hXSh, hRef]
+        rw [hTmp]; exact h2
+      have hEq1 := hYAt ci oh wi hCi hOh hWi x (oh - pT) hCL h1 h2'
+      rw [hEq1]; apply congrArg x.data; apply Fin.ext; dsimp only; rw [hXSh, hRef]
+    · have hSubLt : oh - pT - h < pB := by omega
+      have hCL : concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (botTs[oh - pT - h]'(by omega), 0) := by
+        rw [List.append_assoc, concatLookup_skip_unit_rows_ext topTs ([x] ++ botTs) hTopUnit oh (by omega)]
+        rw [hTopLenEq]
+        simp only [List.cons_append, List.nil_append]
+        unfold concatLookup
+        rw [hXSh]
+        have hGet : ([1, c, h, w] : List Nat).getD 2 0 = h := rfl
+        rw [hGet]
+        have hNotLt : ¬(oh - pT < h) := by omega
+        simp only [hNotLt, ↓reduceIte]
+        exact concatLookup_unit_rows_ext botTs hBotUnit (oh - pT - h) (by omega)
+      have hRef : reflectIdx h pT oh = h - 2 - (oh - pT - h) := by
+        unfold reflectIdx; simp only [hLtT, hLtM, ↓reduceIte]; omega
+      have hRowEq : botRows[oh - pT - h]'(by simp [botRows]; omega) = h - 2 - (oh - pT - h) := by
+        simp [botRows, List.getElem_map, List.getElem_range]
+      have h2' : flatIndex [1, c, h, w] [0, ci, botRows[oh - pT - h]'(by simp [botRows]; omega), wi] < shapeProd x.shape := by
+        rw [hRowEq, ← hRef]; exact h2
+      have hBotShK : botTs[oh - pT - h].shape = [1, c, 1, w] := (hBotAt (oh - pT - h) (by omega)).1
+      have hS1' : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd botTs[oh - pT - h].shape := by
+        rw [hBotShK]; exact flatIndex_unit_row_lt hCi hWi
+      have hS1 : flatIndex botTs[oh - pT - h].shape [0, ci, 0, wi] < shapeProd botTs[oh - pT - h].shape := by
+        simpa [hBotShK] using hS1'
+      have hEq1 := hYAt ci oh wi hCi hOh hWi botTs[oh - pT - h] 0 hCL h1 hS1
+      have hEq2 := (hBotAt (oh - pT - h) (by omega)).2 ci wi hCi hWi hS1' h2'
+      rw [hEq1]
+      have hFinEq : (⟨flatIndex botTs[oh - pT - h].shape [0, ci, 0, wi], hS1⟩ : Fin (shapeProd botTs[oh - pT - h].shape)) =
+          ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], hS1'⟩ := by
+        apply Fin.ext; dsimp only; rw [hBotShK]
+      rw [hFinEq, hEq2]
+      apply congrArg x.data; apply Fin.ext; dsimp only; rw [hRowEq, hRef]
+
 theorem emitReflectH_sim
     {baseName : String} {inVid c h w pT pB nextVid : Nat}
     (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
@@ -120,86 +236,7 @@ theorem emitReflectH_sim
             · intro h; cases h
           · rw [evalNodes_append, evalNodes_append, hEvTop]; simp only [Option.bind_some]
             rw [hEvBot]; simp only [Option.bind_some]; dsimp only [evalNodes]; rw [hCatNd]
-          · intro ci oh wi hCi hOh hWi h1 h2
-            have hTopUnit : ∀ t ∈ topTs, t.shape.getD 2 0 = 1 := fun t ht => by rw [hTopSh1 t ht]; rfl
-            have hBotUnit : ∀ t ∈ botTs, t.shape.getD 2 0 = 1 := fun t ht => by rw [hBotSh1 t ht]; rfl
-            by_cases hLtT : oh < pT
-            · have hCL : concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (topTs[oh]'(by omega), 0) := by
-                rw [List.append_assoc]
-                exact concatLookup_prefix_unit_rows_ext topTs ([x] ++ botTs) hTopUnit oh (by omega)
-              have hRef : reflectIdx h pT oh = pT - oh := by unfold reflectIdx; simp [hLtT]
-              have hRowEq : topRows[oh]'(by simp [topRows]; omega) = pT - oh := by
-                simp [topRows, List.getElem_map, List.getElem_range]
-              have h2' : flatIndex [1, c, h, w] [0, ci, topRows[oh]'(by simp [topRows]; omega), wi] < shapeProd x.shape := by
-                rw [hRowEq, ← hRef]; exact h2
-              have hTopShK : topTs[oh].shape = [1, c, 1, w] := (hTopAt oh (by omega)).1
-              have hS1' : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd topTs[oh].shape := by
-                rw [hTopShK]
-                simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add]
-                exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left hWi (ci * w))
-                  (by rw [show ci * w + w = (ci + 1) * w by rw [Nat.add_mul, Nat.one_mul]]; exact Nat.mul_le_mul_right w (by omega))
-              have hS1 : flatIndex topTs[oh].shape [0, ci, 0, wi] < shapeProd topTs[oh].shape := by
-                simpa [hTopShK] using hS1'
-              have hEq1 := hYAt ci oh wi hCi hOh hWi topTs[oh] 0 hCL h1 hS1
-              have hEq2 := (hTopAt oh (by omega)).2 ci wi hCi hWi hS1' h2'
-              rw [hEq1]
-              have hFinEq : (⟨flatIndex topTs[oh].shape [0, ci, 0, wi], hS1⟩ : Fin (shapeProd topTs[oh].shape)) =
-                  ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], hS1'⟩ := by
-                apply Fin.ext; dsimp only; rw [hTopShK]
-              rw [hFinEq, hEq2]
-              apply congrArg x.data; apply Fin.ext; dsimp only; rw [hRowEq, hRef]
-            · by_cases hLtM : oh < pT + h
-              · have hCL : concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (x, oh - pT) := by
-                  rw [List.append_assoc, concatLookup_skip_unit_rows_ext topTs ([x] ++ botTs) hTopUnit oh (by omega)]
-                  rw [hTopLenEq]
-                  simp only [List.cons_append, List.nil_append]
-                  unfold concatLookup
-                  rw [hXSh]
-                  have hGet : ([1, c, h, w] : List Nat).getD 2 0 = h := rfl
-                  rw [hGet]
-                  have hSubLt : oh - pT < h := by omega
-                  simp [hSubLt]
-                have hRef : reflectIdx h pT oh = oh - pT := by unfold reflectIdx; simp [hLtT, hLtM]
-                have h2' : flatIndex x.shape [0, ci, oh - pT, wi] < shapeProd x.shape := by
-                  have hTmp : flatIndex x.shape [0, ci, oh - pT, wi] = flatIndex [1, c, h, w] [0, ci, reflectIdx h pT oh, wi] := by
-                    rw [hXSh, hRef]
-                  rw [hTmp]; exact h2
-                have hEq1 := hYAt ci oh wi hCi hOh hWi x (oh - pT) hCL h1 h2'
-                rw [hEq1]; apply congrArg x.data; apply Fin.ext; dsimp only; rw [hXSh, hRef]
-              · have hSubLt : oh - pT - h < pB := by omega
-                have hCL : concatLookup 2 (topTs ++ [x] ++ botTs) oh = some (botTs[oh - pT - h]'(by omega), 0) := by
-                  rw [List.append_assoc, concatLookup_skip_unit_rows_ext topTs ([x] ++ botTs) hTopUnit oh (by omega)]
-                  rw [hTopLenEq]
-                  simp only [List.cons_append, List.nil_append]
-                  unfold concatLookup
-                  rw [hXSh]
-                  have hGet : ([1, c, h, w] : List Nat).getD 2 0 = h := rfl
-                  rw [hGet]
-                  have hNotLt : ¬(oh - pT < h) := by omega
-                  simp only [hNotLt, ↓reduceIte]
-                  exact concatLookup_unit_rows_ext botTs hBotUnit (oh - pT - h) (by omega)
-                have hRef : reflectIdx h pT oh = h - 2 - (oh - pT - h) := by
-                  unfold reflectIdx; simp only [hLtT, hLtM, ↓reduceIte]; omega
-                have hRowEq : botRows[oh - pT - h]'(by simp [botRows]; omega) = h - 2 - (oh - pT - h) := by
-                  simp [botRows, List.getElem_map, List.getElem_range]
-                have h2' : flatIndex [1, c, h, w] [0, ci, botRows[oh - pT - h]'(by simp [botRows]; omega), wi] < shapeProd x.shape := by
-                  rw [hRowEq, ← hRef]; exact h2
-                have hBotShK : botTs[oh - pT - h].shape = [1, c, 1, w] := (hBotAt (oh - pT - h) (by omega)).1
-                have hS1' : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd botTs[oh - pT - h].shape := by
-                  rw [hBotShK]
-                  simp only [flatIndex, shapeProd, Nat.one_mul, Nat.mul_one, Nat.zero_mul, Nat.zero_add]
-                  exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left hWi (ci * w))
-                    (by rw [show ci * w + w = (ci + 1) * w by rw [Nat.add_mul, Nat.one_mul]]; exact Nat.mul_le_mul_right w (by omega))
-                have hS1 : flatIndex botTs[oh - pT - h].shape [0, ci, 0, wi] < shapeProd botTs[oh - pT - h].shape := by
-                  simpa [hBotShK] using hS1'
-                have hEq1 := hYAt ci oh wi hCi hOh hWi botTs[oh - pT - h] 0 hCL h1 hS1
-                have hEq2 := (hBotAt (oh - pT - h) (by omega)).2 ci wi hCi hWi hS1' h2'
-                rw [hEq1]
-                have hFinEq : (⟨flatIndex botTs[oh - pT - h].shape [0, ci, 0, wi], hS1⟩ : Fin (shapeProd botTs[oh - pT - h].shape)) =
-                    ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], hS1'⟩ := by
-                  apply Fin.ext; dsimp only; rw [hBotShK]
-                rw [hFinEq, hEq2]
-                apply congrArg x.data; apply Fin.ext; dsimp only; rw [hRowEq, hRef]
+          · exact emitReflectH_data_eq hpB hXSh hTopLenEq hBotLenEq hTopAt hBotAt hYAt
           · intro v hv
             have hvN : (v : Nat) < nextVid := hv
             dsimp only [envOut]

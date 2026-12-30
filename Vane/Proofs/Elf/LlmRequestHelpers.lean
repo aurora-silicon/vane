@@ -446,7 +446,6 @@ theorem llm_send_resp_and_loop {spec buf srv} {P : CompiledLlmPlan spec buf srv}
   refine hcont _ (llmExecInv_of_unchanged h1_inv (by simp [h1r]) rfl rfl rfl (fun _ _ => rfl))
     rfl h1mem h1fs h1ane (by rw [h0_os, h0_mem] at h1tr'; exact h1tr')
 
-set_option maxHeartbeats 800000 in
 /-- Common in-band `TAG_ERR` builder (`pcAt 492..501 → 502 → 96`). -/
 theorem llm_send_err_from_492 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}

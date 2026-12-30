@@ -56,7 +56,6 @@ open Vane.Proofs.Elf.LlmInv
 open Vane.Proofs.Elf.LlmExecBridge
 open Vane.Proofs.Elf.LlmSurfaceBridge
 
-set_option maxHeartbeats 600000 in
 /-- Exact specification of `fn_decode_one_core` (`pcAt 1056..1102`):
     runs `fn_pack_embed_decode`, `fn_pack_rope_decode`, `fn_fill_decode_mask`, and
     `dec_core_chunk_loop`, matching `runDecodeChunksAux` bit-for-bit on `.ok` and `.nanFault`. -/

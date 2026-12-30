@@ -314,7 +314,6 @@ theorem llmBss_kvSlot_ne_other {spec buf srv} (L : CompiledLlmLayout spec buf sr
       Nat.mul_le_mul_right _ (by omega)
     rw [Nat.add_mul, Nat.one_mul] at h; omega
 
-set_option maxHeartbeats 500000 in
 theorem llmSlotMatchesMem_after_writeKVDecode {spec buf srv} (P : CompiledLlmPlan spec buf srv)
     {m0 m1 : Arm64.Memory} {slotIdx pos layerStart layerCount : Nat}
     {kCache vCache outs : Array (Machine.Surface UInt16)}

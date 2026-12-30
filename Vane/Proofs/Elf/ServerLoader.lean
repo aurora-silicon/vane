@@ -670,21 +670,17 @@ theorem srv_seg0_bytesAt_mem {chain buf srv} {P : CompiledServerPlan chain buf s
         exact ⟨trivial, hrec.2.2⟩
   simpa using haux 0 (Nat.zero_le _)
 
-/-- Every instruction in `serverStartInstrs` (`idx < 278`) fetches and decodes from `m` under `ServerMemOk`. -/
-theorem fetch_serverStart_eq {chain buf srv} {P : CompiledServerPlan chain buf srv}
+private theorem fetch_encoded_instr_eq {chain buf srv} {P : CompiledServerPlan chain buf srv}
     {ctx : ServerLoadedCtx P} {m : Arm64.Memory} (hmem : ServerMemOk P ctx m)
-    {idx : Nat} (hidx : idx < 278) {inst : Arm64.Instr}
-    (heq : asmInstrToArm64 (serverStartInstrAt idx) = inst) :
-    baseCpuProgram.fetchMem m (pcAt idx) = some inst := by
-  have heq' : asmInstrToArm64 (serverStartInstrs[idx]'(serverStartInstrs_length ▸ hidx)) = inst := by
-    rw [serverStartInstrs_getElem_eq_at idx hidx]; exact heq
-  have hidx' : idx < serverStartInstrs.length := serverStartInstrs_length ▸ hidx
-  have hBytes4 : BytesAt (baBytes (encodeInstrs serverStartInstrs)) (4 * idx)
-      (u32BytesLE (encodeInstr (serverStartInstrs[idx]'hidx'))) := by
+    (insns : List AsmInstr) (hText : BytesAt srv.elfBytes ENTRY_OFFSET (baBytes (encodeInstrs insns)))
+    {idx : Nat} (hidx : idx < insns.length) :
+    baseCpuProgram.fetchMem m (pcAt idx) = some (asmInstrToArm64 (insns[idx]'hidx)) := by
+  have hBytes4 : BytesAt (baBytes (encodeInstrs insns)) (4 * idx)
+      (u32BytesLE (encodeInstr (insns[idx]'hidx))) := by
     refine ⟨by rw [baBytes_length, encodeInstrs_size]; simp [u32BytesLE]; omega, fun k hk => ?_⟩
     have hk4 : k < 4 := by simpa [u32BytesLE] using hk
-    simpa [baBytes] using encodeInstrs_byte_at serverStartInstrs idx hidx' k hk4
-  have hAt := P.L.text_at.trans hBytes4
+    simpa [baBytes] using encodeInstrs_byte_at insns idx hidx k hk4
+  have hAt := hText.trans hBytes4
   have hAddr : SEG0_VADDR + (ENTRY_OFFSET + 4 * idx) = ENTRY_VADDR + 4 * idx := by
     unfold ENTRY_VADDR; omega
   have hrb := srv_seg0_bytesAt_mem hmem hAt
@@ -693,7 +689,7 @@ theorem fetch_serverStart_eq {chain buf srv} {P : CompiledServerPlan chain buf s
   have hlist := hrb.1
   simp only [u32BytesLE, List.length_cons, List.length_nil, Mem.readBytes, List.cons.injEq] at hlist
   rcases hlist with ⟨b0, b1, b2, b3, _⟩
-  have hread32 : m.read32 (pcAt idx) = encodeInstr (serverStartInstrs[idx]'hidx') := by
+  have hread32 : m.read32 (pcAt idx) = encodeInstr (insns[idx]'hidx) := by
     unfold Mem.read32 pcAt
     have ha0 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 0#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) := by simp
     have ha2 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 1#64 + 1#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 2#64 := by
@@ -707,8 +703,18 @@ theorem fetch_serverStart_eq {chain buf srv} {P : CompiledServerPlan chain buf s
     unfold pcAt
     have hE : ENTRY_VADDR % 4 = 0 := by decide
     simp only [BitVec.toNat_ofNat]; omega
-  rw [hEntryMod, hexec, hread32, decode_encodeInstr, heq']
+  rw [hEntryMod, hexec, hread32, decode_encodeInstr]
   simp
+
+/-- Every instruction in `serverStartInstrs` (`idx < 278`) fetches and decodes from `m` under `ServerMemOk`. -/
+theorem fetch_serverStart_eq {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {m : Arm64.Memory} (hmem : ServerMemOk P ctx m)
+    {idx : Nat} (hidx : idx < 278) {inst : Arm64.Instr}
+    (heq : asmInstrToArm64 (serverStartInstrAt idx) = inst) :
+    baseCpuProgram.fetchMem m (pcAt idx) = some inst := by
+  have h := fetch_encoded_instr_eq hmem serverStartInstrs P.L.text_at (serverStartInstrs_length ▸ hidx)
+  rw [serverStartInstrs_getElem_eq_at idx hidx, heq] at h
+  exact h
 
 /-- General Segment 0 64-bit LE readout under `ServerMemOk`. -/
 theorem srvRodata_read64 {chain buf srv} {P : CompiledServerPlan chain buf srv}

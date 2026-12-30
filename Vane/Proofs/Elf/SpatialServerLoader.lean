@@ -614,41 +614,49 @@ theorem sp_seg0_bytesAt_mem {chain vt buf srv} {P : SpatialServerPlan chain vt b
         exact ⟨trivial, hrec.2.2⟩
   simpa using haux 0 (Nat.zero_le _)
 
+private theorem sp_fetch_encoded_instr_eq {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
+    {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (hmem : SpatialMemOk P ctx m)
+    (insns : List AsmInstr) (hText : BytesAt srv.elfBytes ENTRY_OFFSET (baBytes (encodeInstrs insns)))
+    {idx : Nat} (hidx : idx < insns.length) :
+    baseCpuProgram.fetchMem m (pcAt idx) = some (asmInstrToArm64 (insns[idx]'hidx)) := by
+  have hBytes4 : BytesAt (baBytes (encodeInstrs insns)) (4 * idx)
+      (u32BytesLE (encodeInstr (insns[idx]'hidx))) := by
+    refine ⟨by rw [baBytes_length, encodeInstrs_size]; simp [u32BytesLE]; omega, fun k hk => ?_⟩
+    have hk4 : k < 4 := by simpa [u32BytesLE] using hk
+    simpa [baBytes] using encodeInstrs_byte_at insns idx hidx k hk4
+  have hAt := hText.trans hBytes4
+  have hAddr : SEG0_VADDR + (ENTRY_OFFSET + 4 * idx) = ENTRY_VADDR + 4 * idx := by
+    unfold ENTRY_VADDR; omega
+  have hrb := sp_seg0_bytesAt_mem hmem hAt
+  rw [hAddr] at hrb
+  have hexec : m.canExec (pcAt idx) 4 = true := by simpa [u32BytesLE, pcAt] using hrb.2.2
+  have hlist := hrb.1
+  simp only [u32BytesLE, List.length_cons, List.length_nil, Mem.readBytes, List.cons.injEq] at hlist
+  rcases hlist with ⟨b0, b1, b2, b3, _⟩
+  have hread32 : m.read32 (pcAt idx) = encodeInstr (insns[idx]'hidx) := by
+    unfold Mem.read32 pcAt
+    have ha0 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 0#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) := by simp
+    have ha2 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 1#64 + 1#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 2#64 := by
+      rw [BitVec.add_assoc]; rfl
+    have ha3 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 1#64 + 1#64 + 1#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 3#64 := by
+      simp [BitVec.add_assoc]
+    rw [ha2] at b2; rw [ha3] at b3; rw [ha0, b0, b1, b2, b3]
+    exact u32BytesLE_reconstruct _
+  unfold CpuProgram.fetchMem
+  have hEntryMod : (pcAt idx).toNat % 4 = 0 := by
+    unfold pcAt; have hE : ENTRY_VADDR % 4 = 0 := by decide
+    simp only [BitVec.toNat_ofNat]; omega
+  rw [hEntryMod, hexec, hread32, decode_encodeInstr]
+  simp
+
 /-- Every `SpatialMemOk` memory satisfies `SpCodeLoaded m` (for all 295 instructions). -/
 theorem SpatialMemOk.codeLoaded {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (hmem : SpatialMemOk P ctx m) :
     SpCodeLoaded m where
   fetch idx hidx := by
     have hidx' : idx < spatialServerStartInstrs.length := spatialServerStartInstrs_length ▸ hidx
-    have hBytes4 : BytesAt (baBytes (encodeInstrs spatialServerStartInstrs)) (4 * idx)
-        (u32BytesLE (encodeInstr (spatialServerStartInstrs[idx]'hidx'))) := by
-      refine ⟨by rw [baBytes_length, encodeInstrs_size]; simp [u32BytesLE]; omega, fun k hk => ?_⟩
-      have hk4 : k < 4 := by simpa [u32BytesLE] using hk
-      simpa [baBytes] using encodeInstrs_byte_at spatialServerStartInstrs idx hidx' k hk4
-    have hAt := P.L.text_at.trans hBytes4
-    have hAddr : SEG0_VADDR + (ENTRY_OFFSET + 4 * idx) = ENTRY_VADDR + 4 * idx := by
-      unfold ENTRY_VADDR; omega
-    have hrb := sp_seg0_bytesAt_mem hmem hAt
-    rw [hAddr] at hrb
-    have hexec : m.canExec (pcAt idx) 4 = true := by simpa [u32BytesLE, pcAt] using hrb.2.2
-    have hlist := hrb.1
-    simp only [u32BytesLE, List.length_cons, List.length_nil, Mem.readBytes, List.cons.injEq] at hlist
-    rcases hlist with ⟨b0, b1, b2, b3, _⟩
-    have hread32 : m.read32 (pcAt idx) = encodeInstr (spatialServerStartInstrs[idx]'hidx') := by
-      unfold Mem.read32 pcAt
-      have ha0 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 0#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) := by simp
-      have ha2 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 1#64 + 1#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 2#64 := by
-        rw [BitVec.add_assoc]; rfl
-      have ha3 : BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 1#64 + 1#64 + 1#64 = BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx) + 3#64 := by
-        simp [BitVec.add_assoc]
-      rw [ha2] at b2; rw [ha3] at b3; rw [ha0, b0, b1, b2, b3]
-      exact u32BytesLE_reconstruct _
-    unfold CpuProgram.fetchMem
-    have hEntryMod : (pcAt idx).toNat % 4 = 0 := by
-      unfold pcAt; have hE : ENTRY_VADDR % 4 = 0 := by decide
-      simp only [BitVec.toNat_ofNat]; omega
-    rw [hEntryMod, hexec, hread32, decode_encodeInstr, spatialServerStartInstrs_getElem_eq_at idx hidx']
-    simp
+    have h := sp_fetch_encoded_instr_eq hmem spatialServerStartInstrs P.L.text_at hidx'
+    rwa [spatialServerStartInstrs_getElem_eq_at idx hidx'] at h
   frozen off hoff := by
     have hLen := spSeg0Region_length P.L
     have hSeg0Ge := P.L.seg0Len_ge_hdr
