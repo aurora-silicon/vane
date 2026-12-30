@@ -3,18 +3,18 @@ module
 public import Vane.Frontend.Lower
 public import Vane.Elf.SpatialServerEmit
 
-import Vane.Proofs.Elf.SpatialServerRequest
-import Vane.Proofs.Elf.SpatialServerStartup
-import Vane.Proofs.Elf.ServerTarget
-import Vane.Proofs.Elf.ServerResp
-import Vane.Proofs.Elf.ServerExecBridge
-import Vane.Proofs.Elf.OutputSize
+import Vane.Proofs.Elf.Spatial.Request
+import Vane.Proofs.Elf.Spatial.Startup
+import Vane.Proofs.Elf.Server.Target
+import Vane.Proofs.Elf.Server.Resp
+import Vane.Proofs.Elf.Server.ExecBridge
+import Vane.Proofs.Elf.Core.OutputSize
 import Vane.Proofs.ConcurrentSync.Core
 import Vane.Proofs.VerifyTile
 import all Vane.Proofs.E2E
 import all Vane.Proofs.VerifyTileView
-import all Vane.Proofs.Elf.SpatialServerLayout
-import all Vane.Proofs.Elf.SpatialServerSurface
+import all Vane.Proofs.Elf.Spatial.Layout
+import all Vane.Proofs.Elf.Spatial.Surface
 import all Vane.UnifiedChain
 
 public section

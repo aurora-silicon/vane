@@ -1,7 +1,7 @@
 module
 
-public import Vane.Proofs.Elf.Plan
-import Vane.Proofs.Elf.StepRules
+public import Vane.Proofs.Elf.Core.Plan
+import Vane.Proofs.Elf.Core.StepRules
 
 public section
 

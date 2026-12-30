@@ -1,16 +1,16 @@
 module
 
 
-import all Vane.Proofs.Elf.LlmStepRules
-public import Vane.Proofs.Elf.LlmInv
-import all Vane.Proofs.Elf.LlmInv
-import Vane.Proofs.Elf.LlmRequestHelpers
-import Vane.Proofs.Elf.ServerInv
-import Vane.Proofs.Elf.ServerSyscalls
-import Vane.Proofs.Elf.LlmDecodeBatchValidate
-import Vane.Proofs.Elf.LlmDecodeCoreHelpers
-import Vane.Proofs.Elf.LlmLeafLoopsIo
-import Vane.Proofs.Elf.LlmStartupShutdownSyscalls
+import all Vane.Proofs.Elf.Llm.StepRules
+public import Vane.Proofs.Elf.Llm.Inv
+import all Vane.Proofs.Elf.Llm.Inv
+import Vane.Proofs.Elf.Llm.RequestHelpers
+import Vane.Proofs.Elf.Server.Inv
+import Vane.Proofs.Elf.Server.Syscalls
+import Vane.Proofs.Elf.Llm.DecodeBatchValidate
+import Vane.Proofs.Elf.Llm.DecodeCoreHelpers
+import Vane.Proofs.Elf.Llm.LeafLoopsIo
+import Vane.Proofs.Elf.Llm.StartupShutdownSyscalls
 
 public section
 

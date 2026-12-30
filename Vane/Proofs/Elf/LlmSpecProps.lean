@@ -1,16 +1,16 @@
 module
 
 public import Vane.Elf.LlmServerEmit
-import Vane.Proofs.Elf.LlmTopKProps
+import Vane.Proofs.Elf.Llm.TopKProps
 import Vane.Proofs.E2E
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.VerifyChain
 import Vane.Proofs.ConcurrentSync.Core
-import Vane.Proofs.Elf.ServerExecBridge
+import Vane.Proofs.Elf.Server.ExecBridge
 import all Vane.Elf.LlmBundle
 import all Vane.Elf.LlmServerEmit
 import all Vane.Proofs.E2E.Surface
-import Vane.Proofs.Elf.LlmSpecPropsHelpers
+import Vane.Proofs.Elf.Llm.SpecPropsHelpers
 
 public section
 
