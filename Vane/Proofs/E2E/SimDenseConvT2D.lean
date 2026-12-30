@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.SimDenseResize
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase
 public import Vane.Proofs.E2E.SimDenseConvT2D.Validate2D

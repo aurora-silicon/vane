@@ -5,7 +5,6 @@ public import Vane.Proofs.E2E.SimHelpers.EnvRel
 public import Vane.Proofs.E2E.SimHelpers.ConcatReshape
 public import Vane.Proofs.E2E.SimHelpers.Step
 public import Vane.Proofs.E2E.SimHelpers.LookupConcat
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 
 public section

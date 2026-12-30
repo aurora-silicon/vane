@@ -3,7 +3,6 @@ module
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Bridged
 public import Vane.Proofs.E2E.SimTensorOpsHelpers.ConcatGeneral
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimHelpers.LookupConcat
 import Vane.Proofs.CoreToHwx.Common.Fp16Lift

@@ -1,7 +1,6 @@
 module
 
 import Vane.Proofs.E2E.SimExtendedBase
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 
 public import Vane.Proofs.E2E.SimExtendedHelpers.StateRel

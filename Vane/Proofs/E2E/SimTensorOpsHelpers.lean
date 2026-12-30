@@ -7,7 +7,6 @@ public import Vane.Proofs.E2E.SimTensorOpsHelpers.Materialize
 public import Vane.Proofs.E2E.SimTensorOpsHelpers.ConcatGeneral
 public import Vane.Proofs.E2E.SimTensorOpsHelpers.Concat2D
 public import Vane.Proofs.E2E.SimTensorOpsHelpers.TransposeSwap
-import all Vane.Frontend.Lower
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimHelpers.ConcatReshape

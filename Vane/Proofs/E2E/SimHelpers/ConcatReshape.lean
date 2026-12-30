@@ -2,7 +2,6 @@ module
 
 import Vane.Proofs.E2E.SimHelpers.EnvRel
 public import Vane.Proofs.E2E.OnnxCoreSem
-import all Vane.Frontend.Lower
 import Vane.Proofs.CoreToHwx.Extract
 import Vane.Proofs.E2E.Surface
 

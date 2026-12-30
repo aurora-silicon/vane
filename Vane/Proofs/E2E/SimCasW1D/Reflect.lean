@@ -1,7 +1,6 @@
 module
 
 public import Vane.Proofs.E2E.OnnxCoreSem
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Bridged
 import Vane.Proofs.E2E.SimDenseResize.StepHelpers
 import Vane.Proofs.E2E.SimExtendedHelpers.StateRel

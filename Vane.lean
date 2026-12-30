@@ -67,6 +67,11 @@ public import Vane.Elf.LlmServerAsm
 public import Vane.Elf.LlmServerEmit
 public import Vane.Graph
 public import Vane.Frontend.Onnx
+public import Vane.Frontend.Lower.Helpers
+public import Vane.Frontend.Lower.Views
+public import Vane.Frontend.Lower.NormOps
+public import Vane.Frontend.Lower.ConvTranspose
+public import Vane.Frontend.Lower.ExtendedOps
 public import Vane.Frontend.Lower
 public import Vane.Spec.Machine
 public import Vane.Spec.PeAneDesc

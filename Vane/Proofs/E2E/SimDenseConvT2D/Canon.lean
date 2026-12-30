@@ -1,7 +1,7 @@
 module
 
 import Vane.Proofs.E2E.SimDenseConvT2D.Validate2D
-public import Vane.Frontend.Lower
+public import Vane.Frontend.Lower.ConvTranspose
 
 public section
 

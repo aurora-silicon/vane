@@ -1,7 +1,6 @@
 module
 
 public import Vane.Proofs.E2E.OnnxCoreSem
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.BackendDag.Matmul

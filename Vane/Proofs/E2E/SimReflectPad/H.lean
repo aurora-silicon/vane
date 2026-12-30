@@ -1,6 +1,5 @@
 module
 
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimReflectPad.Rows
 import Vane.Proofs.E2E.SimReflectPad.Concat
 public import Vane.Proofs.E2E.OnnxCoreSem

@@ -1,6 +1,5 @@
 module
 
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
 public import Vane.Proofs.E2E.SimHelpers.Lowering

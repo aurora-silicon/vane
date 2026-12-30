@@ -1,9 +1,8 @@
 module
 
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase
-public import Vane.Frontend.Lower
+public import Vane.Frontend.Lower.ConvTranspose
 
 public section
 

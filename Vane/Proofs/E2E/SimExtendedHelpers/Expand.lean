@@ -2,7 +2,6 @@ module
 
 import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords
 public import Vane.Proofs.E2E.OnnxCoreSem
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimTensorOpsHelpers.ChannelRow
 
 public section
