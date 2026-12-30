@@ -8,9 +8,8 @@ import Vane.Proofs.Elf.Spatial.Leaf
 import Vane.Proofs.Elf.Core.SyscallRules
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.Inv
-import all Vane.Proofs.Elf.Spatial.Loader
-import all Vane.Proofs.Elf.Spatial.Inv
-import all Vane.UnifiedChain
+import all Vane.Proofs.Elf.Spatial.Decode
+import all Vane.Proofs.Elf.Spatial.Plan
 
 public section
 

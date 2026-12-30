@@ -1,7 +1,6 @@
 module
 
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
-import all Vane.Frontend.Lower
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ProofHelpers
 public import Vane.Proofs.E2E.SimHelpers.Step

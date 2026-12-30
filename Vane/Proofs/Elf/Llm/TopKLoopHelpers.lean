@@ -1,7 +1,6 @@
 module
 
 
-import all Vane.Proofs.Elf.Llm.StepRules
 import all Vane.Proofs.Elf.Llm.LeafLoops
 public import Vane.Proofs.Elf.Llm.LeafLoopsMem
 public section

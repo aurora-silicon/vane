@@ -6,13 +6,9 @@ import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.Server.LoadLoop
 import Vane.Proofs.Elf.Server.Rodata
-import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Core.SyscallRules
 import all Vane.Proofs.Elf.Spatial.Loader
-import all Vane.Proofs.Elf.Server.Inv
-import all Vane.UnifiedChain
 import all Vane.Sections
-import all Vane.Hwx
 
 public section
 
@@ -50,7 +46,6 @@ open Vane.Proofs.Elf.ServerSyscalls
 open Vane.Proofs.Elf.ServerLoadLoop
 open Vane.Proofs.Elf.ServerLoader
 open Vane.Proofs.Elf.ServerRodata
-open Vane.Proofs.Elf.ServerInv
 open Vane.Proofs.Elf.SpatialServerDecode
 open Vane.Proofs.Elf.SpatialServerPlan
 open Vane.Proofs.Elf.SpatialServerLayout

@@ -1,14 +1,12 @@
 module
 
 
-import all Vane.Proofs.Elf.Llm.StepRules
 public import Vane.Proofs.Elf.Llm.Inv
 import Vane.Proofs.Elf.Llm.DecodeItemNan
 import Vane.Proofs.Elf.Llm.DecodeItemWrite
 import Vane.Proofs.Elf.ServerStepComb
 import all Vane.Proofs.Elf.Llm.TopKProps
 import all Vane.Proofs.Elf.Llm.Loader
-import all Vane.Elf.Common
 import all Vane.Elf.LlmBundle
 import Vane.Proofs.Elf.Llm.LeafLoops
 import Vane.Proofs.Elf.Llm.ExecBridge

@@ -1,6 +1,5 @@
 module
 
-import all Vane.Frontend.Lower
 public import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.SimDenseResize.StepHelpers
 import Vane.Proofs.E2E.SimExtendedHelpers.StateRel

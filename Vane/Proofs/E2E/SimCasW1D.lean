@@ -5,7 +5,6 @@ public import Vane.Proofs.E2E.SimCasW1D.Reflect
 public import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.SimDenseAct
 import Vane.Proofs.E2E.SimDenseResize
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Bridged
 import Vane.Proofs.E2E.SimViewHelpers.SliceConcat
 

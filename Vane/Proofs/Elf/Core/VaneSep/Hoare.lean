@@ -2,8 +2,7 @@ module
 
 public import Vane.Spec.VaneMachine
 
-import all Vane.Proofs.Elf.Core.VaneSep.RA
-import all Vane.Proofs.Elf.Core.VaneSep.Model
+import Vane.Proofs.Elf.Core.VaneSep.Model
 import all Vane.Proofs.Elf.Core.VaneSep.Frame
 import ProofLib.IPM.Dsl
 import ProofLib.Solvers.BoundSolve

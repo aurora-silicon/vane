@@ -5,7 +5,6 @@ public import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords
 public import Vane.Proofs.E2E.SimExtendedHelpers.Expand
 public import Vane.Proofs.E2E.SimExtendedHelpers.GatherSlices
 import Vane.Proofs.E2E.SimHelpers
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.E2E.SimExtendedBase

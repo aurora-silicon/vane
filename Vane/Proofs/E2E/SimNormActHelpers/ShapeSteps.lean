@@ -1,6 +1,5 @@
 module
 
-import all Vane.Frontend.Lower
 import all Vane.Pe
 import all Vane.Pool
 import Vane.Proofs.E2E.Surface

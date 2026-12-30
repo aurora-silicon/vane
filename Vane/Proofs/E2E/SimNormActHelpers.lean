@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.E2E.SimNormActHelpers.ShapeSteps
 public import Vane.Proofs.E2E.SimNormActHelpers.BroadcastBinary
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 public import Vane.Proofs.E2E.SimHelpers
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Bridged

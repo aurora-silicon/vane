@@ -3,7 +3,6 @@ import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords
 import Vane.Proofs.E2E.SimHelpers
 public import Vane.Proofs.E2E.OnnxCoreSem
 
-import all Vane.Frontend.Lower
 
 public section
 

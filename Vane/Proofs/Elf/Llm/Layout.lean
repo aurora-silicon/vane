@@ -1,8 +1,6 @@
 module
 
 import Vane.Proofs.Elf.Llm.LayoutSeg0
-import all Vane.Elf.LlmBundle
-import all Vane.Elf.LlmServerEmit
 import all Vane.Proofs.Elf.Core.Loader
 import all Vane.Proofs.Elf.Llm.StepRules
 public import Vane.Proofs.Elf.Llm.LayoutBundle

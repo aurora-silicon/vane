@@ -7,9 +7,8 @@ import Vane.Proofs.Elf.Spatial.Guard
 import Vane.Proofs.Elf.Server.Resp
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Server.LoadLoop
-import Vane.Proofs.Elf.Server.Inv
+import all Vane.Proofs.Elf.Spatial.Decode
 import all Vane.Proofs.Elf.Spatial.Inv
-import all Vane.Proofs.Elf.Server.Inv
 
 public section
 

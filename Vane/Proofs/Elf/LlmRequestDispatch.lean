@@ -1,6 +1,5 @@
 module
 
-import all Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Llm.RequestDispatchCommon
 
 public import Vane.Proofs.Elf.Llm.Inv

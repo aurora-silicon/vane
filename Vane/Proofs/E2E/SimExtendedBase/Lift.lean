@@ -1,5 +1,5 @@
 module
-public import Vane.Frontend.Lower
+public import Vane.Frontend.Lower.Helpers
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase
 import Vane.Proofs.E2E.SimHelpers.LookupConcat

@@ -3,9 +3,6 @@ module
 public import Vane.Proofs.Elf.Spatial.Inv
 public import Vane.Proofs.Elf.Core.GuardBridge
 import all Vane.Proofs.Elf.Spatial.Decode
-import all Vane.Proofs.Elf.Spatial.Layout
-import all Vane.Proofs.Elf.Core.Decode
-import all Vane.Proofs.Elf.Core.Plan
 import all Vane.Proofs.Elf.Core.GuardBridge
 import Vane.Proofs.Elf.Spatial.Leaf
 import Vane.Proofs.Elf.ServerStepComb

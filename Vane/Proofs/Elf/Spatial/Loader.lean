@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.Elf.Spatial.Layout
 import all Vane.Proofs.Elf.Spatial.Layout
-import all Vane.Proofs.Elf.Spatial.Plan
 import all Vane.Proofs.Elf.Spatial.Decode
 import Vane.Proofs.Elf.Core.Loader
 import Vane.Proofs.Elf.Core.StepRules

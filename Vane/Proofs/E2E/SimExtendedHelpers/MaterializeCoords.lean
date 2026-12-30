@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.E2E.SimExtendedHelpers.StateRel
 import Vane.Proofs.E2E.SimHelpers.LookupConcat
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimExtendedBase
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
 

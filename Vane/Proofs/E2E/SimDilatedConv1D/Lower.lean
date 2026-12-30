@@ -1,7 +1,6 @@
 module
 
-import all Vane.Frontend.Lower
-public import Vane.Frontend.Lower
+public import Vane.Frontend.Lower.ConvTranspose
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
 
 public section

@@ -1,7 +1,6 @@
 module
 
 import Vane.Proofs.E2E.SimDenseAct
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimTensorOpsHelpers.ChannelRow
 
 import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords

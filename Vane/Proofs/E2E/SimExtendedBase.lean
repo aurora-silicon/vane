@@ -1,8 +1,7 @@
 module
 
-public import Vane.Frontend.Lower
+public import Vane.Frontend.Lower.Helpers
 import Vane.Proofs.E2E.SimHelpers
-import all Vane.Frontend.Lower
 
 public section
 

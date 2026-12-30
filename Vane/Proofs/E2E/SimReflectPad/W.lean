@@ -1,6 +1,5 @@
 module
 
-import all Vane.Frontend.Lower
 import Vane.Proofs.E2E.SimReflectPad.H
 public import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.E2E.SimExtendedHelpers.StateRel

@@ -1,5 +1,5 @@
 module
-public import Vane.Frontend.Lower
+public import Vane.Frontend.Lower.ConvTranspose
 import Vane.Proofs.E2E.SimDenseConvT2D
 
 

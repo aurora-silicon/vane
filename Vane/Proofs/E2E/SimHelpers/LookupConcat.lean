@@ -1,7 +1,6 @@
 module
 
 public import Vane.Proofs.E2E.SimHelpers.Step
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.CoreToHwx.Common.Fp16Lift

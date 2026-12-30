@@ -1,7 +1,6 @@
 module
 
 public import Vane.Elf.LlmBundle
-import all Vane.Elf.LlmServerEmit
 public import Vane.Proofs.Elf.Core.Layout
 import all Vane.Proofs.Elf.Core.Layout
 public section
@@ -20,7 +19,6 @@ open AsmCore.Process
 open Arm64
 open Arm64.Process
 open Vane.Elf
-open Vane.Elf.AArch64
 open Vane.Spec
 open Vane.Spec.Drivers.AneH17
 open Vane.Spec.VaneMachine

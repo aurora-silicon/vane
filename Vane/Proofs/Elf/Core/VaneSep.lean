@@ -1,10 +1,6 @@
 module
 
 public import Vane.Proofs.Elf.Core.VaneSep.Hoare
-
-import all Vane.Proofs.Elf.Core.VaneSep.RA
-import all Vane.Proofs.Elf.Core.VaneSep.Model
-import all Vane.Proofs.Elf.Core.VaneSep.Frame
 import all Vane.Proofs.Elf.Core.VaneSep.Hoare
 
 /-!
