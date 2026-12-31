@@ -220,21 +220,134 @@ theorem strip_neConvQuantInt_eval_eq
       (int_sub_toNat_lt h1.1 h1.2.1) (int_sub_toNat_lt h2.1 h2.2.1)
       (int_sub_toNat_lt h1.2.2.1 h1.2.2.2) hIdx]
 
+/-- Exact fp16 MAC equivalence for stride-2 `2x2` valid H-strip convolution
+    (`inLo = 2 * outLo`, `inHi = 2 * outHi`). -/
+theorem strip_neConv_conv2x2_eval_eq
+    {inDims : TensorDims} {outLo outHi inLo inHi cinW : Nat}
+    (t : Tensor UInt16 inDims)
+    {weightAt : Nat → Nat → Nat → UInt16} {biasAt : Nat → UInt16}
+    (hInHiLe : inHi ≤ inDims.h)
+    (hInLo : inLo = 2 * outLo) (hInHi : inHi = 2 * outHi)
+    (oc oy ox : Nat) (hoy : oy < outHi - outLo) :
+    let tSlice := sliceTensor inDims t inLo inHi hInHiLe
+    let readLocal (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inHi - inLo ∧ x < inDims.w then
+        tSlice ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let readGlobal (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    evalNeConvPixel (inHi - inLo) inDims.w cinW 2 2 2 2 0 0 false
+      readLocal weightAt biasAt oc oy ox =
+    evalNeConvPixel inDims.h inDims.w cinW 2 2 2 2 0 0 false
+      readGlobal weightAt biasAt oc (outLo + oy) ox := by
+  intro tSlice readLocal readGlobal
+  unfold evalNeConvPixel; dsimp only; apply congrArg q15ToFp16
+  apply list_foldl_congr; intro _ ci _
+  apply array_foldl_congr; intro _ tpOpt htpMem
+  cases tpOpt with
+  | none => rfl
+  | some tp =>
+    rcases convPhaseTapSlots_mem_lt htpMem with ⟨hky, _, _⟩
+    dsimp only; simp only [Bool.false_eq_true, ↓reduceIte, Int.ofNat_zero, Int.sub_zero,
+      Int.natCast_nonneg, true_and, Int.ofNat_lt, Int.toNat_natCast]
+    have hyL : oy * 2 + tp / 2 < inHi - inLo := by omega
+    have hyG : (outLo + oy) * 2 + tp / 2 < inDims.h := by omega
+    simp only [hyL, hyG, true_and]
+    apply congrArg (macAdd _)
+    by_cases hx : ox * 2 + tp % 2 < inDims.w
+    · simp only [hx, ↓reduceIte]
+      exact congrArg (macProd · _) (sliceTensor_read_eq t hInHiLe hyL hyG hx (by omega))
+    · simp only [hx, ↓reduceIte]
+
+/-- Exact fp16 MAC equivalence for `1x1` (including phase-upsampling `hx, vy ∈ {1, 2}`) H-strip
+    convolution at aligned input row `qyG = inLo + qyL`. -/
+theorem strip_neConv_phase1x1_eval_eq
+    {inDims : TensorDims} {inLo inHi qyL qyG cinW : Nat} {isDw : Bool}
+    (t : Tensor UInt16 inDims)
+    {weightAt : Nat → Nat → Nat → UInt16} {biasAt : Nat → UInt16}
+    (hInHiLe : inHi ≤ inDims.h)
+    (hqyL : qyL < inHi - inLo) (hqyG : qyG < inDims.h) (hIdx : inLo + qyL = qyG)
+    (oc ox : Nat) :
+    let tSlice := sliceTensor inDims t inLo inHi hInHiLe
+    let readLocal (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inHi - inLo ∧ x < inDims.w then
+        tSlice ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    let readGlobal (ch y x : Nat) : UInt16 :=
+      if hc : ch < inDims.c ∧ y < inDims.h ∧ x < inDims.w then
+        t ⟨ch, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩
+      else 0x0000
+    evalNeConvPixel (inHi - inLo) inDims.w cinW 1 1 1 1 0 0 isDw
+      readLocal weightAt biasAt oc qyL ox =
+    evalNeConvPixel inDims.h inDims.w cinW 1 1 1 1 0 0 isDw
+      readGlobal weightAt biasAt oc qyG ox := by
+  intro tSlice readLocal readGlobal
+  unfold evalNeConvPixel; dsimp only; apply congrArg q15ToFp16
+  apply list_foldl_congr; intro _ ci _
+  apply array_foldl_congr; intro _ tpOpt htpMem
+  cases tpOpt with
+  | none => rfl
+  | some tp =>
+    rcases convPhaseTapSlots_mem_lt htpMem with ⟨hky, _, _⟩
+    have htp0 : tp = 0 := Nat.lt_one_iff.mp (Nat.div_one tp ▸ hky)
+    subst htp0; dsimp only
+    simp only [Bool.false_eq_true, ↓reduceIte, Nat.mul_one, Nat.zero_div, Nat.zero_mod,
+      Nat.add_zero, Int.ofNat_zero, Int.sub_zero, Int.toNat_natCast, Int.natCast_nonneg,
+      true_and, Int.ofNat_lt, hqyL, hqyG]
+    apply congrArg (macAdd _)
+    by_cases hx : ox < inDims.w
+    · simp only [hx, ↓reduceIte]
+      exact congrArg (macProd · _) (sliceTensor_read_eq t hInHiLe hqyL hqyG hx hIdx)
+    · simp only [hx, ↓reduceIte]
+
 -- ============================================================================
 -- 3. Single-Strip Invariant & Step Soundness
 -- ============================================================================
 
-/-- Core single-strip translation-validation invariant over `stripLoc`. -/
-@[expose] def StripLiveStateMatch (out0 : ValidatedSurface) (hFull wFull : Nat)
+/-- Multi-scale graph input invariant: each input in `inMap` holds its own full-frame `surfaceOf`
+    tensor matching `vEnv` (without requiring all inputs to share a single `(hFull, wFull)`). -/
+@[expose] def MultiScaleStripInputMatch (vEnv : DagEnv)
+    (inMap : StripInputMap) (st : ProgState) : Prop :=
+  ∀ v surf fullD, (v, surf, fullD) ∈ inMap →
+    0 < fullD.c ∧ 0 < fullD.h ∧ 0 < fullD.w ∧
+    ∃ t : Tensor UInt16 fullD, lookupDagVal vEnv v = some ⟨fullD, t⟩ ∧
+      st.readBuf (.inputSurf surf.sect.addr surf.span.toNat) = .ok (surfaceOf fullD t)
+
+theorem strip_init_inputs_match_multiscale
+    {info : HwxInfo} {inputs : Array DagAneInput}
+    {xs : (i : Fin inputs.size) → Tensor UInt16 (inputs[i]'i.isLt).dims}
+    {inMap : StripInputMap}
+    {outs0 : Array (ValidatedSurface × Machine.Surface UInt16)}
+    (hInSz : (info.surfaces.filter (·.direction == .input)).size = inputs.size)
+    (hInNdList : ((info.surfaces.filter (·.direction == .input)).toList.map (·.sect.addr)).Nodup)
+    (hIdNd : (inputs.toList.map (·.id)).Nodup)
+    (hInPos : ∀ inp ∈ inputs.toList, 0 < inp.dims.c ∧ 0 < inp.dims.h ∧ 0 < inp.dims.w)
+    (hInMapMem : ∀ v s d, (v, s, d) ∈ inMap →
+      (s, { id := v, dims := d : DagAneInput }) ∈
+        (info.surfaces.filter (·.direction == .input)).toList.zip inputs.toList) :
+    MultiScaleStripInputMatch
+      (List.ofFn fun i : Fin inputs.size => ((inputs[i]'i.isLt).id, (⟨(inputs[i]'i.isLt).dims, xs i⟩ : DagVal))) inMap
+      { inputs := (info.surfaces.filter (·.direction == .input)).zip
+          (Array.ofFn fun i : Fin inputs.size => surfaceOf (inputs[i]'i.isLt).dims (xs i))
+        outputs := outs0, l2 := #[], scratch := #[] } := by
+  intro v s d hm
+  rcases init_inputSurf_lookup (xs := xs) hInSz hInNdList hIdNd (hInMapMem v s d hm) with ⟨i, hd, hid, hValLu, hReadBuf⟩
+  have hPosI := hInPos (inputs[i]'i.isLt) (Array.getElem_mem_toList i.isLt)
+  rw [← hd, ← hid]; exact ⟨hPosI.1, hPosI.2.1, hPosI.2.2, xs i, hValLu, hReadBuf⟩
+
+/-- Core single-strip translation-validation invariant over `stripLoc` (multi-scale). -/
+@[expose] def StripLiveStateMatch (out0 : ValidatedSurface) (_hFull _wFull : Nat)
     (vEnv : DagEnv) (inMap : StripInputMap) (stripLoc : StripLiveLocMap)
     (st : ProgState) : Prop :=
   (∃ y, st.outputs = #[(out0, y)]) ∧
-  StripInputMatch hFull wFull vEnv inMap st ∧
-  ∀ v reg d lo hi, (v, reg, d, lo, hi) ∈ stripLoc →
-    lo < hi ∧ hi ≤ hFull ∧
+  MultiScaleStripInputMatch vEnv inMap st ∧
+  ∀ v reg d fullH lo hi, (v, reg, d, fullH, lo, hi) ∈ stripLoc →
+    lo < hi ∧ hi ≤ fullH ∧
     RegionValid reg d ∧
     ∃ (fullD : TensorDims) (hHi : hi ≤ fullD.h) (t : Tensor UInt16 fullD),
-      fullD.h = hFull ∧
+      fullD.h = fullH ∧
       d = { fullD with h := hi - lo } ∧
       lookupDagVal vEnv v = some ⟨fullD, t⟩ ∧
       RegionMatches st reg { fullD with h := hi - lo } (sliceTensor fullD t lo hi hHi)
@@ -250,25 +363,42 @@ private theorem lookupStripInput_mem {inMap : StripInputMap} {v : ValueId} {s : 
     | true => rw [hEq] at h; cases h; rw [beq_iff_eq.mp hEq]; exact List.mem_cons_self ..
     | false => rw [hEq] at h; exact List.mem_cons_of_mem _ (ih h)
 
-private theorem lookupStripLoc_mem {loc : StripLiveLocMap} {v : ValueId} {reg : MemRegion} {d : TensorDims} {lo hi : Nat}
-    (h : lookupStripLoc loc v = some (reg, d, lo, hi)) : (v, reg, d, lo, hi) ∈ loc := by
+private theorem lookupStripLoc_mem {loc : StripLiveLocMap} {v : ValueId} {reg : MemRegion}
+    {d : TensorDims} {fullH lo hi : Nat}
+    (h : lookupStripLoc loc v = some (reg, d, fullH, lo, hi)) : (v, reg, d, fullH, lo, hi) ∈ loc := by
   induction loc with
   | nil => cases h
   | cons hd tl ih =>
-    rcases hd with ⟨v', r', d', lo', hi'⟩
-    change (if (v' == v) = true then some (r', d', lo', hi') else lookupStripLoc tl v) = some (reg, d, lo, hi) at h
+    rcases hd with ⟨v', r', d', fh', lo', hi'⟩
+    change (if (v' == v) = true then some (r', d', fh', lo', hi') else lookupStripLoc tl v) = some (reg, d, fullH, lo, hi) at h
     cases hEq : (v' == v) with
     | true => rw [hEq] at h; cases h; rw [beq_iff_eq.mp hEq]; exact List.mem_cons_self ..
     | false => rw [hEq] at h; exact List.mem_cons_of_mem _ (ih h)
+
+private theorem shiftRegionRows_regionMatches
+    {st : ProgState} {reg : MemRegion} {fullD : TensorDims} {t : Tensor UInt16 fullD}
+    {vLo vHi inLo inHi : Nat} (hVHi : vHi ≤ fullD.h) (hLoLe : vLo ≤ inLo)
+    (hInHiLeV : inHi ≤ vHi)
+    (hM : RegionMatches st reg { fullD with h := vHi - vLo } (sliceTensor fullD t vLo vHi hVHi)) :
+    RegionMatches st (shiftRegionRows reg (inLo - vLo)) { fullD with h := inHi - inLo }
+      (sliceTensor fullD t inLo inHi (Nat.le_trans hInHiLeV hVHi)) := by
+  rcases hM with ⟨buf, hRead, hElem⟩
+  refine ⟨buf, hRead, fun ch oy col => ?_⟩
+  have hOff : (shiftRegionRows reg (inLo - vLo)).port.offset ch.val oy.val col.val =
+      reg.port.offset ch.val (inLo - vLo + oy.val) col.val := by
+    simp only [shiftRegionRows, MemPort.offset, Nat.add_mul]; ac_rfl
+  have hRowLt : inLo - vLo + oy.val < vHi - vLo := by have := oy.isLt; omega
+  rw [hOff, hElem ch ⟨inLo - vLo + oy.val, hRowLt⟩ col]
+  dsimp only [sliceTensor]
+  exact congrArg (fun r => some (t ch r col)) (Fin.ext (by omega))
 
 private theorem resolveStripInput_sound
     {out0 : ValidatedSurface} {hFull wFull inLo inHi taskId : Nat}
     {vEnv : DagEnv} {inMap : StripInputMap} {stripLoc : StripLiveLocMap} {st : ProgState}
     {v : ValueId} {fullD : TensorDims} {srcReg : MemRegion}
     (hInv : StripLiveStateMatch out0 hFull wFull vEnv inMap stripLoc st)
-    (hInH : fullD.h = hFull)
     (hHi : inHi ≤ fullD.h)
-    (hRes : resolveStripInput inMap stripLoc v { fullD with h := inHi - inLo } inLo inHi taskId = .ok srcReg) :
+    (hRes : resolveStripInput inMap stripLoc v fullD { fullD with h := inHi - inLo } inLo inHi taskId = .ok srcReg) :
     ∃ t : Tensor UInt16 fullD,
       lookupDagVal vEnv v = some ⟨fullD, t⟩ ∧
       RegionMatches st srcReg { fullD with h := inHi - inLo } (sliceTensor fullD t inLo inHi hHi) := by
@@ -276,22 +406,28 @@ private theorem resolveStripInput_sound
   cases hIn : lookupStripInput inMap v with
   | some pair =>
     rcases pair with ⟨surf, inFullD⟩; rw [hIn] at hRes; dsimp only at hRes
-    apply strip_ebind_guard hRes; clear hRes; intro hDimsB hPure; cases hPure; have hDims := of_decide_eq_true hDimsB
-    rcases hInv.2.1 v surf inFullD (lookupStripInput_mem hIn) with ⟨_, hInFullH, _, t, htLookup, hRead⟩
-    rcases stripDag_tensorDims_eq_of_with_h hDims (hInFullH.trans hInH.symm) with rfl
+    apply strip_ebind_guard hRes; clear hRes; intro hCond hPure; cases hPure
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+    rcases hCond with ⟨⟨⟨_, _⟩, hFullEq⟩, _⟩
+    subst hFullEq
+    rcases hInv.2.1 v surf inFullD (lookupStripInput_mem hIn) with ⟨_, _, _, t, htLookup, hRead⟩
     exact ⟨t, htLookup, surfaceOf inFullD t, hRead, fun ch oy col =>
       surfaceOf_getD_stripInputPort surf inFullD t hHi ch oy col⟩
   | none =>
     rw [hIn] at hRes; dsimp only at hRes
     apply strip_ebind_some hRes; clear hRes; intro locEntry hLoc hRest
-    rcases locEntry with ⟨locReg, d, vLo, vHi⟩; dsimp only at hRest
+    rcases locEntry with ⟨locReg, d, vFullH, vLo, vHi⟩; dsimp only at hRest
     apply strip_ebind_guard hRest; clear hRest; intro hCond hPure; cases hPure
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
-    rcases hCond with ⟨⟨rfl, rfl⟩, rfl⟩
-    rcases hInv.2.2 v srcReg { fullD with h := vHi - vLo } vLo vHi (lookupStripLoc_mem hLoc) with
-      ⟨_, _, _, fullD', _, t, hFull'H, hDEq2, htLookup, hRegM⟩
-    rcases stripDag_tensorDims_eq_of_with_h hDEq2.symm (hFull'H.trans hInH.symm) with rfl
-    exact ⟨t, htLookup, hRegM⟩
+    rcases hCond with ⟨⟨⟨⟨⟨⟨hLoLe, _⟩, hInHiLeV⟩, hFullHEq⟩, hCEq⟩, hWEq⟩, _⟩
+    rcases hInv.2.2 v locReg d vFullH vLo vHi (lookupStripLoc_mem hLoc) with
+      ⟨_, _, _, fullD', hVHi, t, hFull'H, hDEq2, htLookup, hRegM⟩
+    have hFD : fullD' = fullD := by
+      subst hDEq2; cases fullD'; cases fullD
+      simp only [TensorDims.mk.injEq] at hCEq hWEq hFull'H hFullHEq ⊢
+      exact ⟨hCEq, hFull'H.trans hFullHEq, hWEq⟩
+    subst hFD
+    exact ⟨t, htLookup, shiftRegionRows_regionMatches hVHi hLoLe hInHiLeV hRegM⟩
 
 private theorem strip_bcastValid {d outD : TensorDims} {stripH : Nat}
     (hPos : 0 < stripH) (hb : BcastValid d outD) :
@@ -299,7 +435,7 @@ private theorem strip_bcastValid {d outD : TensorDims} {stripH : Nat}
   ⟨hb.1, hPos, hb.2.2.1, hb.2.2.2.1, Or.inr rfl, hb.2.2.2.2.2⟩
 
 private theorem sliceTensor_bget {d outD : TensorDims} {lo hi : Nat}
-    (hFullGt1 : 1 < outD.h) (hdH : d.h = outD.h) (hHi : hi ≤ outD.h)
+    (hdH : d.h = outD.h) (hHi : hi ≤ outD.h)
     (hbFull : BcastValid d outD)
     (hbStrip : BcastValid { d with h := hi - lo } { outD with h := hi - lo })
     (t : Tensor UInt16 d)
@@ -308,11 +444,18 @@ private theorem sliceTensor_bget {d outD : TensorDims} {lo hi : Nat}
       t.bget hbFull ch ⟨lo + oy.val, StripHelpers.add_lt_of_sub_lt oy.isLt hHi⟩ col := by
   unfold Tensor.bget sliceTensor; apply congrArg (fun y => t _ y _); apply Fin.ext; dsimp only
   unfold Machine.bcastIdx
-  have hne : (d.h == 1) = false := beq_false_of_ne (Nat.ne_of_gt (hdH.symm ▸ hFullGt1))
-  simp only [hne, Bool.false_eq_true, ↓reduceIte]
-  cases h1 : (hi - lo == 1) with
-  | true => simp only [↓reduceIte]; exact congrArg (lo + ·) (Nat.lt_one_iff.mp (beq_iff_eq.mp h1 ▸ oy.isLt)).symm
-  | false => rfl
+  cases hFull1 : (d.h == 1) with
+  | true =>
+    have hd1 : d.h = 1 := beq_iff_eq.mp hFull1
+    have hOut1 : outD.h = 1 := hdH.symm.trans hd1
+    have hLo0 : lo = 0 := by have := oy.isLt; omega
+    have hSub1 : (hi - lo == 1) = true := beq_iff_eq.mpr (by have := oy.isLt; omega)
+    simp only [hSub1, ↓reduceIte, hLo0, Nat.add_zero]
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    cases h1 : (hi - lo == 1) with
+    | true => simp only [↓reduceIte]; exact congrArg (lo + ·) (Nat.lt_one_iff.mp (beq_iff_eq.mp h1 ▸ oy.isLt)).symm
+    | false => rfl
 
 theorem stripDag_stripLiveStateMatch_after_step
     {out0 : ValidatedSurface} {hFull wFull : Nat}
@@ -322,11 +465,11 @@ theorem stripDag_stripLiveStateMatch_after_step
     {outT : Tensor UInt16 fullOutD}
     (hInv : StripLiveStateMatch out0 hFull wFull vEnv inMap stripLoc st)
     (hFresh : lookupDagVal vEnv outId = none)
-    (hFullH : fullOutD.h = hFull) (hLoHi : outLo < outHi) (hHiLe : outHi ≤ hFull)
+    (hLoHi : outLo < outHi) (hHiLe : outHi ≤ fullOutD.h)
     (hOuts' : ∃ y', st'.outputs = #[(out0, y')]) (hInEq : st'.inputs = st.inputs)
     (hDstV : RegionValid dst { fullOutD with h := outHi - outLo })
     (hDstM : RegionMatches st' dst { fullOutD with h := outHi - outLo }
-      (sliceTensor fullOutD outT outLo outHi (hFullH.symm ▸ hHiLe)))
+      (sliceTensor fullOutD outT outLo outHi hHiLe))
     (hFrame : ∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
       regionDisjointFromWrite dst { fullOutD with h := outHi - outLo } liveReg liveD = true →
       (liveReg.target = .l2 →
@@ -336,7 +479,7 @@ theorem stripDag_stripLiveStateMatch_after_step
     (hDisjAll : checkDisjointAll dst { fullOutD with h := outHi - outLo } taskId (stripLocToLiveLoc stripLoc) = .ok ())
     (hStageAll : checkStageDisjointAll stages taskId (stripLocToLiveLoc stripLoc) = .ok ()) :
     StripLiveStateMatch out0 hFull wFull ((outId, ⟨fullOutD, outT⟩) :: vEnv) inMap
-      ((outId, dst, { fullOutD with h := outHi - outLo }, outLo, outHi) ::
+      ((outId, dst, { fullOutD with h := outHi - outLo }, fullOutD.h, outLo, outHi) ::
         (stripLoc.filter fun e => lastUse e.1 > localIdx)) st' := by
   refine ⟨hOuts', ?_, ?_⟩
   · intro v surf inD hm
@@ -345,15 +488,15 @@ theorem stripDag_stripLiveStateMatch_after_step
     exact ⟨hc, hh, hw, t,
       by unfold lookupDagVal; simp only [beq_eq_false_iff_ne.mpr hNe, Bool.false_eq_true, ↓reduceIte, htLookup],
       by simpa only [ProgState.readBuf, hInEq] using hRead⟩
-  · intro v reg d lo hi hm
+  · intro v reg d fullH lo hi hm
     rcases List.mem_cons.mp hm with heq | hm'
     · cases heq
-      exact ⟨hLoHi, hHiLe, hDstV, fullOutD, hFullH.symm ▸ hHiLe, outT, hFullH, rfl,
+      exact ⟨hLoHi, hHiLe, hDstV, fullOutD, hHiLe, outT, rfl, rfl,
         by simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte], hDstM⟩
     · have hmLoc := (List.mem_filter.mp hm').1
-      rcases hInv.2.2 v reg d lo hi hmLoc with ⟨hlo, hhi, hRegV, fullD', hHi', t', hFull'H, hDEq, htLookup, hRegM⟩
+      rcases hInv.2.2 v reg d fullH lo hi hmLoc with ⟨hlo, hhi, hRegV, fullD', hHi', t', hFull'H, hDEq, htLookup, hRegM⟩
       have hMemLive : (v, reg, d, false) ∈ stripLocToLiveLoc stripLoc :=
-        List.mem_map.mpr ⟨(v, reg, d, lo, hi), hmLoc, rfl⟩
+        List.mem_map.mpr ⟨(v, reg, d, fullH, lo, hi), hmLoc, rfl⟩
       have hNe : outId ≠ v := fun hEq => by subst hEq; rw [hFresh] at htLookup; cases htLookup
       refine ⟨hlo, hhi, hRegV, fullD', hHi', t', hFull'H, hDEq,
         by unfold lookupDagVal; simp only [beq_eq_false_iff_ne.mpr hNe, Bool.false_eq_true, ↓reduceIte, htLookup], ?_⟩
@@ -373,13 +516,13 @@ private theorem unpack_strip_conv_kernel_halo
                  (kh == 3 && kw == 3 && pt == 1 && pl == 1)) m1
         guardOk (decide ((inLo, inHi) =
           haloInBand hFull (if kh == 3 && kw == 3 && pt == 1 && pl == 1 then 1 else 0) outLo outHi)) m2
-        let srcReg ← resolveStripInput inMap stripLoc inId { inDims with h := inHi - inLo } inLo inHi taskId
+        let srcReg ← resolveStripInput inMap stripLoc inId inDims { inDims with h := inHi - inLo } inLo inHi taskId
         guardOk (classifyTask task == TaskKind.neConv) m3
         k (kh == 3 && kw == 3 && pt == 1 && pl == 1) srcReg) = .ok res) :
     ∃ srcReg : MemRegion,
       ((kh = 1 ∧ kw = 1 ∧ pt = 0 ∧ pl = 0) ∨ (kh = 3 ∧ kw = 3 ∧ pt = 1 ∧ pl = 1)) ∧
       (inLo, inHi) = haloInBand hFull (if kh == 3 then 1 else 0) outLo outHi ∧
-      resolveStripInput inMap stripLoc inId { inDims with h := inHi - inLo } inLo inHi taskId = .ok srcReg ∧
+      resolveStripInput inMap stripLoc inId inDims { inDims with h := inHi - inLo } inLo inHi taskId = .ok srcReg ∧
       classifyTask task = .neConv ∧
       k (kh == 3) srcReg = .ok res := by
   apply strip_ebind_guard hBody; clear hBody; intro hKOk hBody
@@ -428,22 +571,21 @@ theorem stripDag_validateStripNodeTask_sound
     {sEnv : List (ValueId × TensorDims)} {vEnv : DagEnv}
     {nd : DagAneNode} {task : DecodedTask} {stripLoc : StripLiveLocMap} {st : ProgState}
     {dst : MemRegion} {stages : List L2Range}
-    (hFullGt1 : 1 < hFull)
     (hNodupB : decide (task.writes.map (·.byteAddr)).toList.Nodup = true)
     (hNdV : nd.Valid sEnv)
     (hInv : StripLiveStateMatch out0 hFull wFull vEnv inMap stripLoc st)
     (hBody : validateStripNodeTask hwx info out0 inMap hFull wFull totalTasks taskId
       nd task outLo outHi inLo inHi stripLoc = .ok (dst, stages)) :
     ∃ (outT : Tensor UInt16 nd.outDims) (st' : ProgState)
-      (_ : outLo < outHi) (hHiLe : outHi ≤ hFull) (hOutH : nd.outDims.h = hFull),
+      (_ : outLo < outHi) (hHiLe : outHi ≤ nd.outDims.h),
       evalDagNode vEnv nd = some ((nd.outId, ⟨nd.outDims, outT⟩) :: vEnv) ∧
       Machine.stepTask hwx info totalTasks taskId task st = .ok st' ∧
       RegionValid dst { nd.outDims with h := outHi - outLo } ∧
       (∃ y', st'.outputs = #[(out0, y')]) ∧
       RegionMatches st' dst { nd.outDims with h := outHi - outLo }
-        (sliceTensor nd.outDims outT outLo outHi (hOutH.symm ▸ hHiLe)) ∧
+        (sliceTensor nd.outDims outT outLo outHi hHiLe) ∧
       TensorNormed { nd.outDims with h := outHi - outLo }
-        (sliceTensor nd.outDims outT outLo outHi (hOutH.symm ▸ hHiLe)) ∧
+        (sliceTensor nd.outDims outT outLo outHi hHiLe) ∧
       OutputsPreservedOutside out0 dst { nd.outDims with h := outHi - outLo } st st' ∧
       (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
         regionDisjointFromWrite dst { nd.outDims with h := outHi - outLo } liveReg liveD = true →
@@ -453,22 +595,21 @@ theorem stripDag_validateStripNodeTask_sound
         RegionMatches st' liveReg liveD liveT) := by
   cases nd with
   | unary inId outId dims op =>
-    dsimp only [validateStripNodeTask] at hBody
+    dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
     rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
-    rcases hSpat with ⟨⟨⟨hDimH, _⟩, hInLoEq⟩, hInHiEq⟩; subst inLo; subst inHi
+    rcases hSpat with ⟨hInLoEq, hInHiEq⟩; subst inLo; subst inHi
     rcases hNdV with ⟨hc0, _, hw0, _, _, hOpV⟩
     rcases except_bind_ok_dag hBody with ⟨srcReg, hResIn, hOpBody⟩
-    have hHiDim : outHi ≤ dims.h := hDimH.symm ▸ hOutHiLe
-    rcases resolveStripInput_sound hInv hDimH hHiDim hResIn with ⟨t, htLookup, hSrcM⟩
+    rcases resolveStripInput_sound hInv hOutHiLe hResIn with ⟨t, htLookup, hSrcM⟩
     let outT : Tensor UInt16 dims := fun ch r col => evalDagUnaryOp op (t ch r col)
     have hEval : evalDagNode vEnv (.unary inId outId dims op) =
         some ((outId, ⟨dims, outT⟩) :: vEnv) := by dsimp only [evalDagNode]; rw [htLookup]; simp only [↓reduceDIte]; rfl
     have hStripPos : 0 < dims.c ∧ 0 < outHi - outLo ∧ 0 < dims.w := ⟨hc0, Nat.sub_pos_of_lt hOutLoHi, hw0⟩
     have hRun : ∃ st', Machine.stepTask hwx info totalTasks taskId task st = .ok st' ∧
         RegionValid dst { dims with h := outHi - outLo } ∧ (∃ y', st'.outputs = #[(out0, y')]) ∧
-        RegionMatches st' dst { dims with h := outHi - outLo } (sliceTensor dims outT outLo outHi hHiDim) ∧
+        RegionMatches st' dst { dims with h := outHi - outLo } (sliceTensor dims outT outLo outHi hOutHiLe) ∧
         OutputsPreservedOutside out0 dst { dims with h := outHi - outLo } st st' ∧
         (∀ liveReg liveD liveT, RegionValid liveReg liveD → RegionMatches st liveReg liveD liveT →
           regionDisjointFromWrite dst { dims with h := outHi - outLo } liveReg liveD = true →
@@ -487,22 +628,21 @@ theorem stripDag_validateStripNodeTask_sound
           (fun _ _ _ _ _ _ _ hE hK => by simp only [hE] at hK; exact hK)
           (fun _ hK => hK) (fun _ _ hK => hK) ⟨by rintro rfl; rfl, by rintro rfl; rfl⟩
     rcases hRun with ⟨st', hStep, hDstV, hOuts', hDstM, hOutPres, hFrame⟩
-    exact ⟨outT, st', hOutLoHi, hOutHiLe, hDimH, hEval, hStep, hDstV, hOuts', hDstM,
+    exact ⟨outT, st', hOutLoHi, hOutHiLe, hEval, hStep, hDstV, hOuts', hDstM,
       fun _ _ _ => neNorm_evalDagUnaryOp hOpV _, hOutPres, hFrame⟩
   | binary xId zId outId xDims zDims outDims binOp rev =>
-    dsimp only [validateStripNodeTask] at hBody
+    dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
     rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
-    rcases hSpat with ⟨⟨⟨⟨⟨⟨⟨hxH, _⟩, hzH⟩, _⟩, hoH⟩, _⟩, hInLoEq⟩, hInHiEq⟩; subst inLo; subst inHi
+    rcases hSpat with ⟨⟨⟨⟨⟨hxH, _⟩, hzH⟩, _⟩, hInLoEq⟩, hInHiEq⟩; subst inLo; subst inHi
     rcases hNdV with ⟨hc0, _, hw0, _, _, _, houtEq, hbx, hbz⟩
     rcases except_bind_2 hBody with ⟨xReg, zReg, hResX, hResZ, hBinBody⟩
     have hxHi : outHi ≤ xDims.h := hxH.symm ▸ hOutHiLe
     have hzHi : outHi ≤ zDims.h := hzH.symm ▸ hOutHiLe
-    have hoHi : outHi ≤ outDims.h := hoH.symm ▸ hOutHiLe
     have hStripHPos : 0 < outHi - outLo := Nat.sub_pos_of_lt hOutLoHi
-    rcases resolveStripInput_sound hInv hxH hxHi hResX with ⟨tx, htxLookup, hxM⟩
-    rcases resolveStripInput_sound hInv hzH hzHi hResZ with ⟨tz, htzLookup, hzM⟩
+    rcases resolveStripInput_sound hInv hxHi hResX with ⟨tx, htxLookup, hxM⟩
+    rcases resolveStripInput_sound hInv hzHi hResZ with ⟨tz, htzLookup, hzM⟩
     let outT : Tensor UInt16 outDims := fun ch r col =>
       let a := tx.bget hbx ch r col; let b := tz.bget hbz ch r col
       if rev then peF16Binary (peBinOpToMachine binOp) b a else peF16Binary (peBinOpToMachine binOp) a b
@@ -521,86 +661,150 @@ theorem stripDag_validateStripNodeTask_sound
           let b := (sliceTensor zDims tz outLo outHi hzHi).bget hbzS ch oy col
           if rev then peF16Binary (peBinOpToMachine binOp) b a
           else peF16Binary (peBinOpToMachine binOp) a b) =
-        sliceTensor outDims outT outLo outHi hoHi := by
+        sliceTensor outDims outT outLo outHi hOutHiLe := by
       funext ch oy col; dsimp only [sliceTensor, outT]
-      rw [sliceTensor_bget (hoH.symm ▸ hFullGt1) (hxH.trans hoH.symm) hoHi hbx hbxS tx ch oy col,
-          sliceTensor_bget (hoH.symm ▸ hFullGt1) (hzH.trans hoH.symm) hoHi hbz hbzS tz ch oy col]
+      rw [sliceTensor_bget hxH hOutHiLe hbx hbxS tx ch oy col,
+          sliceTensor_bget hzH hOutHiLe hbz hbzS tz ch oy col]
     dsimp only at hDstM; rw [hOutTEq] at hDstM
-    exact ⟨outT, st', hOutLoHi, hOutHiLe, hoH, hEval, hStep, hDstV, hOuts', hDstM,
+    exact ⟨outT, st', hOutLoHi, hOutHiLe, hEval, hStep, hDstV, hOuts', hDstM,
       fun _ _ _ => by dsimp only [sliceTensor, outT]; cases rev <;> exact neNorm_peF16Binary _ _ _,
       hOutPres, hFrame⟩
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
-    dsimp only [validateStripNodeTask] at hBody
-    rcases strip_guard3_ok hBody with ⟨hOutIv, hInIv, hSpat, hBody1⟩
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv hInIv
-    rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩; rcases hInIv with ⟨_, hInHiLe⟩
-    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hSpat
-    rcases hSpat with ⟨⟨⟨⟨⟨⟨⟨⟨hInH, _⟩, hOutH⟩, _⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩
-    rcases hNdV with ⟨hc0, _, hw0, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
-    simp only [Nat.mul_one] at hEffSome
-    cases hEff : effectiveConvBias? outDims.c bias? act with
+    dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
+    rcases strip_guard3_ok hBody with ⟨hOutIv, hInIv, hNoEdge, hBody1⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv
+    rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
+    have hEdgeF : edgePad = false := Bool.not_eq_true'.mp hNoEdge
+    subst hEdgeF
+    rcases hNdV with ⟨hc0, _, hw0, _, _, _, _, _, _, _, _, _, hSy, hSx, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
+    cases hEff : effectiveConvBias? (outDims.c * (hx * vy)) bias? act with
     | none => rw [hEff] at hEffSome; cases hEffSome
     | some effBias? =>
-    rcases unpack_strip_conv_kernel_halo
-        (k := fun is3 srcReg => validateDagNeConv hwx info out0 totalTasks taskId task.writes
-          { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
-          kh kw 1 1 (if is3 then stripPadTop outLo else 0) pl isDw weights bias? act srcReg) hBody1 with
-      ⟨srcReg, hKernel, hHalo, hResIn, hCls, hConv⟩
-    have hInHiDim : inHi ≤ inDims.h := hInH.symm ▸ hInHiLe
-    have hOutHiDim : outHi ≤ outDims.h := hOutH.symm ▸ hOutHiLe
-    rcases resolveStripInput_sound hInv hInH hInHiDim hResIn with ⟨t, htLookup, hSrcM⟩
+    apply strip_ebind_guard hBody1; clear hBody1; intro hKindOk hBody2
+    apply strip_ebind_guard hBody2; clear hBody2; intro hIvOk hBody3
+    apply strip_ebind hBody3; clear hBody3; intro srcReg hResIn hBody4
+    apply strip_ebind_guard hBody4; clear hBody4; intro hClsB hConv
+    have hCls : classifyTask task = .neConv := by
+      cases hC : classifyTask task <;> rw [hC] at hClsB <;> first | rfl | cases hClsB
+    let is1x1Phase := kh == 1 && kw == 1 && sy == 1 && sx == 1 && pt == 0 && pl == 0 &&
+      (hx == 1 || hx == 2) && (vy == 1 || vy == 2) &&
+      outDims.h == inDims.h * vy && outDims.w == inDims.w * hx
+    let is3x3 := kh == 3 && kw == 3 && sy == 1 && sx == 1 && pt == 1 && pl == 1 &&
+      hx == 1 && vy == 1 && outDims.h == inDims.h && outDims.w == inDims.w
+    let is2x2s2 := kh == 2 && kw == 2 && sy == 2 && sx == 2 && pt == 0 && pl == 0 &&
+      hx == 1 && vy == 1 && !isDw &&
+      inDims.h == 2 * outDims.h && inDims.w == 2 * outDims.w
+    have hInHiDim : inHi ≤ inDims.h := by
+      by_cases h3 : is3x3 = true
+      · simp only [is3x3, h3, ↓reduceIte, decide_eq_true_eq] at hIvOk
+        have hHiEq := congrArg Prod.snd hIvOk
+        simp only [haloInBand] at hHiEq
+        rw [hHiEq]; exact Nat.min_le_left _ _
+      · by_cases h2 : is2x2s2 = true
+        · simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+            Bool.and_eq_true, beq_iff_eq] at hIvOk
+          simp only [is2x2s2, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h2
+          rcases hIvOk with ⟨_, hInHiEq⟩
+          rcases h2 with ⟨⟨_, hIn2Out⟩, _⟩
+          omega
+        · have h1 : is1x1Phase = true := by
+            simp only [is1x1Phase, is3x3, is2x2s2, h3, h2, Bool.or_false] at hKindOk ⊢
+            exact hKindOk
+          simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+            Bool.and_eq_true, beq_iff_eq] at hIvOk
+          simp only [is1x1Phase, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h1
+          rcases hIvOk with ⟨⟨⟨_, _⟩, _⟩, hInHiEq⟩
+          rcases h1 with ⟨⟨⟨_, hVy⟩, hOutHVy⟩, _⟩
+          rcases hVy with rfl | rfl <;> omega
+    rcases resolveStripInput_sound hInv hInHiDim hResIn with ⟨t, htLookup, hSrcM⟩
     rcases validateDagNeConv_sound (inDims := { inDims with h := inHi - inLo })
-        (outDims := { outDims with h := outHi - outLo }) (hx := 1) (vy := 1) (edgePad := false)
-        ⟨hc0, Nat.sub_pos_of_lt hOutLoHi, hw0⟩ (Or.inl rfl) (Or.inl rfl) hDwC hActV
-        (by simpa only [Nat.mul_one] using hEff) hInv.1 hSrcM hConv with
+        (outDims := { outDims with h := outHi - outLo }) (hx := hx) (vy := vy) (edgePad := false)
+        ⟨hc0, Nat.sub_pos_of_lt hOutLoHi, hw0⟩ hSy hSx hDwC hActV hEff hInv.1 hSrcM hConv with
       ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩
     let cinW := if isDw then 1 else inDims.c
+    let taps := kh * kw
     let readGlobal (c y x : Nat) : UInt16 :=
       if hc : c < inDims.c ∧ y < inDims.h ∧ x < inDims.w then t ⟨c, hc.1⟩ ⟨y, hc.2.1⟩ ⟨x, hc.2.2⟩ else 0x0000
-    let weightAt (oc ci tp : Nat) : UInt16 := weights.getD ((oc * cinW + ci) * (kh * kw) + tp) 0x0000
-    let biasAt (oc : Nat) : UInt16 := match (generalizing := false) effBias? with | none => 0x0000 | some b => b.getD oc 0x0000
+    let weightAt (lane ci tp : Nat) : UInt16 := weights.getD ((lane * cinW + ci) * taps + tp) 0x0000
+    let biasAt (lane : Nat) : UInt16 := match (generalizing := false) effBias? with | none => 0x0000 | some b => b.getD lane 0x0000
     let outT : Tensor UInt16 outDims := fun ch r col =>
-      act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw 1 1 pt pl isDw readGlobal weightAt biasAt ch.val r.val col.val)
-    have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw 1 1 pt pl isDw weights bias? act 1 1 false) =
+      let qy := r.val / vy
+      let py := r.val % vy
+      let qx := col.val / hx
+      let px := col.val % hx
+      let lane := (ch.val * vy + py) * hx + px
+      act.eval (evalNeConvPixel inDims.h inDims.w cinW kh kw sy sx pt pl isDw
+        readGlobal (fun _ ci tp => weightAt lane ci tp) (fun _ => biasAt lane) ch.val qy qx false)
+    have hEval : evalDagNode vEnv (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy false) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by
-      dsimp only [evalDagNode]; rw [htLookup]; simp only [Nat.mul_one, hEff, ↓reduceDIte, Nat.div_one, Nat.mod_one, Nat.add_zero]; rfl
+      dsimp only [evalDagNode]; rw [htLookup, hEff]; simp only [↓reduceDIte]; rfl
     rcases hDstM with ⟨dstBuf, hReadDst, hDstElem⟩
     have hDstM' : RegionMatches st' dst { outDims with h := outHi - outLo }
-        (sliceTensor outDims outT outLo outHi hOutHiDim) :=
-      ⟨dstBuf, hReadDst, fun ch oy col => by
-        rw [hDstElem ch oy col]; dsimp only [sliceTensor, outT]
+        (sliceTensor outDims outT outLo outHi hOutHiLe) := by
+      refine ⟨dstBuf, hReadDst, fun ch oy col => ?_⟩
+      rw [hDstElem ch oy col]; dsimp only [sliceTensor, outT]
+      by_cases h3 : is3x3 = true
+      · simp only [is3x3, h3, ↓reduceIte, decide_eq_true_eq] at hIvOk ⊢
+        simp only [is3x3, Bool.and_eq_true, beq_iff_eq] at h3
+        rcases h3 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hOutInH⟩, _⟩
         simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
         exact congrArg (fun x => some (act.eval x))
-          (strip_neConv_eval_eq t hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hKernel hHalo ch.val oy.val col.val oy.isLt)⟩
-    refine ⟨outT, st', hOutLoHi, hOutHiLe, hOutH, hEval, ?_, hDstV, hOuts', hDstM',
+          (strip_neConv_eval_eq (hFull := inDims.h) t rfl ⟨hOutLoHi, hOutInH ▸ hOutHiLe⟩ hInHiDim
+            (Or.inr ⟨rfl, rfl, rfl, rfl⟩) hIvOk ch.val oy.val col.val oy.isLt)
+      · by_cases h2 : is2x2s2 = true
+        · simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+            Bool.and_eq_true, beq_iff_eq] at hIvOk ⊢
+          simp only [is2x2s2, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h2
+          rcases h2 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, _⟩, _⟩
+          simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
+          exact congrArg (fun x => some (act.eval x))
+            (strip_neConv_conv2x2_eval_eq t hInHiDim hIvOk.1 hIvOk.2 ch.val oy.val col.val oy.isLt)
+        · have h1 : is1x1Phase = true := by
+            simp only [is1x1Phase, is3x3, is2x2s2, h3, h2, Bool.or_false] at hKindOk ⊢
+            exact hKindOk
+          simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+            Bool.and_eq_true, beq_iff_eq] at hIvOk ⊢
+          simp only [is1x1Phase, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h1
+          rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, _⟩, hVy⟩, hOutHVy⟩, _⟩
+          rcases hIvOk with ⟨⟨⟨hLoMod, hHiMod⟩, hInLoEq⟩, hInHiEq⟩
+          have hPy : (outLo + oy.val) % vy = oy.val % vy := by rcases hVy with rfl | rfl <;> omega
+          have hQyIdx : inLo + oy.val / vy = (outLo + oy.val) / vy := by rcases hVy with rfl | rfl <;> omega
+          have hQyL : oy.val / vy < inHi - inLo := by have := oy.isLt; rcases hVy with rfl | rfl <;> omega
+          have hQyG : (outLo + oy.val) / vy < inDims.h := by have := oy.isLt; rcases hVy with rfl | rfl <;> omega
+          rw [hPy]
+          exact congrArg (fun x => some (act.eval x))
+            (strip_neConv_phase1x1_eval_eq t hInHiDim hQyL hQyG hQyIdx ch.val (col.val / hx))
+    refine ⟨outT, st', hOutLoHi, hOutHiLe, hEval, ?_, hDstV, hOuts', hDstM',
       fun _ _ _ => neNorm_convActDesc hActV (neNorm_q15ToFp16 _), hOutPres, hFrame⟩
     unfold Machine.stepTask; simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hStep
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
-    dsimp only [validateStripNodeTask] at hBody
-    rcases strip_guard3_ok hBody with ⟨hOutIv, hInIv, hSpat, hBody1⟩
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv hInIv
-    rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩; rcases hInIv with ⟨_, hInHiLe⟩
+    dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
+    rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody1⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv
+    rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
-    rcases hSpat with ⟨⟨⟨hInH, _⟩, hOutH⟩, _⟩
+    rcases hSpat with ⟨hInOutH, _⟩
     rcases hNdV with ⟨hc0, _, hw0, _, _, _, _, _, _, _, _, _, hBiasOk, hActV, _⟩
     rcases unpack_strip_conv_kernel_halo
         (k := fun is3 srcReg => validateDagNeConvQuant hwx info out0 totalTasks taskId task.writes
           { inDims with h := inHi - inLo } { outDims with h := outHi - outLo }
           kh kw (if is3 then stripPadTop outLo else 0) pl qWeights bias? act srcReg) hBody1 with
       ⟨srcReg, hKernel, hHalo, hResIn, hCls, hConv⟩
-    have hInHiDim : inHi ≤ inDims.h := hInH.symm ▸ hInHiLe
-    have hOutHiDim : outHi ≤ outDims.h := hOutH.symm ▸ hOutHiLe
-    rcases resolveStripInput_sound hInv hInH hInHiDim hResIn with ⟨t, htLookup, hSrcM⟩
+    have hInHiDim : inHi ≤ inDims.h := by
+      have hHiEq := congrArg Prod.snd hHalo
+      simp only [haloInBand] at hHiEq
+      rw [hHiEq]; exact Nat.min_le_left _ _
+    rcases resolveStripInput_sound hInv hInHiDim hResIn with ⟨t, htLookup, hSrcM⟩
     rcases evalNeConvQuantTensor_isSome (inDims := inDims) (outDims := outDims)
       (kh := kh) (kw := kw) (pt := pt) (pl := pl) (act := act) hBiasOk t with ⟨outT, hEvalQ⟩
     have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by dsimp only [evalDagNode]; rw [htLookup]; simp only [hEvalQ, ↓reduceDIte]
-    have hStripEval := evalNeConvQuantTensor_strip_eq hInH ⟨hOutLoHi, hOutHiLe⟩ hInHiDim hOutHiDim hKernel hHalo hEvalQ
+    have hStripEval := evalNeConvQuantTensor_strip_eq (hFull := inDims.h) rfl ⟨hOutLoHi, hInOutH ▸ hOutHiLe⟩ hInHiDim hOutHiLe hKernel hHalo hEvalQ
     rcases validateDagNeConvQuant_sound (inDims := { inDims with h := inHi - inLo })
         (outDims := { outDims with h := outHi - outLo })
         ⟨hc0, Nat.sub_pos_of_lt hOutLoHi, hw0⟩ hActV hStripEval hInv.1 hSrcM hConv with
       ⟨hDstV, st', hStep, hOuts', hDstM, hOutPres, hFrame⟩
-    refine ⟨outT, st', hOutLoHi, hOutHiLe, hOutH, hEval, ?_, hDstV, hOuts', hDstM,
+    refine ⟨outT, st', hOutLoHi, hOutHiLe, hEval, ?_, hDstV, hOuts', hDstM,
       neNorm_evalNeConvQuantTensor hActV hStripEval, hOutPres, hFrame⟩
     unfold Machine.stepTask; simp only [hNodupB, hCls, Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact hStep
   | _ => dsimp only [validateStripNodeTask] at hBody; exact False.elim (strip_ebind_guard2 hBody fun _ _ h => by cases h)

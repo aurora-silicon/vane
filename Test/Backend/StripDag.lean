@@ -802,6 +802,86 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       prog { aneOut with stripWidth := 32 } cm.hwx cm.info
   ))
 
+  -- 10. Multi-scale H-strip bit-exact end-to-end tests:
+  --     (a) Encoder stage: conv2x2 s=2 valid + ResBlock (conv3x3->conv1x1->pe_add with internal L2 row crop)
+  --     (b) 2-input Decoder stage: phase_conv1x1 (hx=2,vy=2) + pe_add(skip, up) + conv3x3->pe_add + output phase_conv1x1 (hx=2,vy=2)
+  tasks := tasks.push (fun () => checkOk "v2-strip-dag: multi-scale H-strip encoder (conv2x2 s=2 + L2-cropped residual skip) bit-exact vs multiDagAneSem" (do
+    let dIn : TensorDims := { c := 4, h := 16, w := 16 }
+    let dMid : TensorDims := { c := 8, h := 8, w := 8 }
+    let wDown := mkF16Bytes (8 * 4 * 4) 201
+    let bDown := mkF16Bytes 8 202
+    let wC3a := mkF16Bytes (8 * 8 * 9) 203
+    let bC3a := mkF16Bytes 8 204
+    let wC1a := mkF16Bytes (8 * 8 * 1) 205
+    let bC1a := mkF16Bytes 8 206
+    let wC3b := mkF16Bytes (8 * 8 * 9) 207
+    let bC3b := mkF16Bytes 8 208
+    let prog : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "x", mkTy dIn)]
+        nodes := #[
+          { name := "down", op := .neConv 2 2 2 2 .valid .dense 4 8 (.fp16 wDown) (some bDown) .relu none 0 "down" 1 1 false,
+            inputs := #[0], outputs := #[(1, mkTy dMid)] },
+          { name := "c3a", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3a) (some bC3a) .relu none 0 "c3a" 1 1 false,
+            inputs := #[1], outputs := #[(2, mkTy dMid)] },
+          { name := "c1a", op := .neConv 1 1 1 1 .same .dense 8 8 (.fp16 wC1a) (some bC1a) .none none 0 "c1a" 1 1 false,
+            inputs := #[2], outputs := #[(3, mkTy dMid)] },
+          { name := "add1", op := .pe (.binary .add false) "add1",
+            inputs := #[3, 1], outputs := #[(4, mkTy dMid)] },
+          { name := "c3b", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3b) (some bC3b) .relu none 0 "c3b" 1 1 false,
+            inputs := #[4], outputs := #[(5, mkTy dMid)] },
+          { name := "add2", op := .pe (.binary .add false) "add2",
+            inputs := #[5, 4], outputs := #[(6, mkTy dMid)] }
+        ]
+        outputs := #[6]
+      }
+    }
+    let (aneOut, cm) ← checkStripDagEndToEnd "multiscale-enc" prog (.fixed 3) 41 true
+    if cm.machine.scratchBytes != 0 then
+      throw s!"multiscale-enc: expected 0B scratch, got {cm.machine.scratchBytes}B"
+    if aneOut.stripCount != 3 then
+      throw s!"multiscale-enc: expected 3 strips for H=8, hOut=3, got {aneOut.stripCount}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "v2-strip-dag: 2-input multi-scale H-strip decoder (internal & output phase_conv1x1 + L2-cropped skip) bit-exact vs multiDagAneSem" (do
+    let dLow : TensorDims := { c := 4, h := 4, w := 8 }
+    let dSkip : TensorDims := { c := 8, h := 8, w := 16 }
+    let dOut : TensorDims := { c := 4, h := 16, w := 32 }
+    let wUp1 := mkF16Bytes (8 * 4 * 4) 211
+    let bUp1 := mkF16Bytes (8 * 4) 212
+    let wC3 := mkF16Bytes (8 * 8 * 9) 213
+    let bC3 := mkF16Bytes 8 214
+    let wUp2 := mkF16Bytes (4 * 4 * 8) 215
+    let bUp2 := mkF16Bytes (4 * 4) 216
+    let prog : AneProgram := {
+      graph := {
+        target := .h17
+        inputs := #[(0, "p11", mkTy dLow), (1, "p2", mkTy dSkip)]
+        nodes := #[
+          { name := "up1", op := .neConv 1 1 1 1 .same .dense 4 8 (.fp16 wUp1) (some bUp1) .none none 0 "up1" 2 2 false,
+            inputs := #[0], outputs := #[(2, mkTy dSkip)] },
+          { name := "fuse", op := .pe (.binary .add false) "fuse",
+            inputs := #[1, 2], outputs := #[(3, mkTy dSkip)] },
+          { name := "c3", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3) (some bC3) .relu none 0 "c3" 1 1 false,
+            inputs := #[3], outputs := #[(4, mkTy dSkip)] },
+          { name := "res", op := .pe (.binary .add false) "res",
+            inputs := #[4, 3], outputs := #[(5, mkTy dSkip)] },
+          { name := "up_out", op := .neConv 1 1 1 1 .same .dense 8 4 (.fp16 wUp2) (some bUp2) .none none 0 "up_out" 2 2 false,
+            inputs := #[5], outputs := #[(6, mkTy dOut)] }
+        ]
+        outputs := #[6]
+      }
+    }
+    let (aneOut, cm) ← checkStripDagEndToEnd "multiscale-dec" prog (.fixed 6) 53 true
+    if cm.machine.scratchBytes != 0 then
+      throw s!"multiscale-dec: expected 0B scratch, got {cm.machine.scratchBytes}B"
+    if aneOut.stripCount != 3 then
+      throw s!"multiscale-dec: expected 3 strips for H=16, hOut=6, got {aneOut.stripCount}"
+    pure ()
+  ))
+
   runTasks parallel tasks
 
 end BackendStripDagTests

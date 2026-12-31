@@ -529,17 +529,25 @@ def isLogicalBufL2Eligible
       | .neConv kh kw sh sw pad mode cin cout _ _ _ _ _ _ hx vy edgePad =>
         if sh > 1 || sw > 1 then
           let cMode := mode.toConv3x3Mode?.getD .dense
+          let effH :=
+            if cons.inputs[0]? == some outVid && cons.src1Win.fullH > 0 then
+              sh * cons.outShape.h
+            else pt.outShape.h
+          let effW :=
+            if cons.inputs[0]? == some outVid && cons.src1Win.fullW > 0 then
+              sw * cons.outShape.w
+            else pt.outShape.w
           let cs : ConvSpec :=
             if kh == 3 && kw == 3 && sh == sw then
-              { kernelSize := 3, mode := cMode, h := pt.outShape.h, w := pt.outShape.w,
+              { kernelSize := 3, mode := cMode, h := effH, w := effW,
                 cin := cin, cout := cout, stride := sh, pad := pad,
                 hx := hx, vy := vy, edgePad := edgePad }
             else
-              { kernelSize := max kh kw, mode := cMode, h := pt.outShape.h, w := pt.outShape.w,
+              { kernelSize := max kh kw, mode := cMode, h := effH, w := effW,
                 cin := cin, cout := cout, stride := max sh sw, pad := pad,
                 kh? := some kh, kw? := some kw, sy? := some sh, sx? := some sw,
                 hx := hx, vy := vy, edgePad := edgePad }
-          if cs.winReg != pt.outShape.w || cs.hinReg != pt.outShape.h then
+          if cs.winReg != effW || cs.hinReg != effH then
             return false
       | .pe (.pool op kh kw sh sw pad excl) _ | .neAct (.nePool op kh kw sh sw pad excl) _ _ =>
         let pspec : PoolSpec := {

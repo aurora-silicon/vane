@@ -230,6 +230,7 @@ structure MachineTask where
   sync : TaskSyncInfo := {}
   extProducerTask : Option Nat := none
   src1L2Win : SurfaceWindow := {}
+  src2L2Win : SurfaceWindow := {}
   deriving Inhabited
 
 /-- Explicit auditable memory-plan witness produced by `Backend/MemoryPlan.lean`. -/

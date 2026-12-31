@@ -127,7 +127,34 @@ private def buildProducerMap (g : SSAGraph AneOp) : Array (ValueId × Sum Nat Na
 private def lookupProd (pm : Array (ValueId × Sum Nat Nat)) (v : ValueId) : Option (Sum Nat Nat) :=
   (pm.find? fun p => p.1 == v).map Prod.snd
 
-/-- Reverse halo propagation across the DAG for an output row band `[y0, y1)` on ALL graph outputs.
+private def isZeroPadMode : PadMode → Bool
+  | .valid => true
+  | .explicit 0 0 0 0 => true
+  | .strip 0 0 => true
+  | _ => false
+
+/-- Required output strip-height alignment (`2` when any graph output is a `vy = 2` phase-conv,
+    otherwise `1`). -/
+def hStripOutputAlign (prog : AneProgram) : Nat := Id.run do
+  let g := prog.graph
+  let pm := buildProducerMap g
+  let mut align := 1
+  for ov in g.outputs do
+    if let some (.inr ni) := lookupProd pm ov then
+      if let some nd := g.nodes[ni]? then
+        match nd.op with
+        | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ _ vy _ =>
+          if vy == 2 then align := 2
+        | _ => pure ()
+  return align
+
+/-- Reverse halo & multi-scale interval propagation across the DAG for an output row band `[y0, y1)`
+    on ALL graph outputs. Supports:
+    - `conv1x1` (including `phase_conv1x1` with `hx, vy ∈ {1, 2}`),
+    - `conv3x3 s=1 same` (`halo = 1` at the node's own spatial scale),
+    - `conv2x2 s=2 valid` (`[lo, hi) -> [2*lo, 2*hi)`),
+    - `pe` unary / non-broadcast binary / `neAct`,
+    - Multi-consumer internal skip hull merging with zero-cost 64B-aligned L2 row-offset cropping.
     Returns `(outIntervals, inIntervals)` per node `0..M-1`. -/
 def propagateStripIntervals
     (g : SSAGraph AneOp) (radii : Array Nat) (hFull y0 y1 : Nat) :
@@ -135,44 +162,97 @@ def propagateStripIntervals
   let m := g.nodes.size
   if y0 >= y1 || y1 > hFull then
     throw s!"invalid strip row band [{y0}, {y1}) for H={hFull}"
+  let shMap ← buildShapeMap g
   let pm := buildProducerMap g
   let mut reqOut : Array (Option (Nat × Nat)) := Array.replicate m none
+  let mut isGraphOut : Array Bool := Array.replicate m false
   let mut reqIn : Array (Nat × Nat) := Array.replicate m (0, 0)
 
   for ov in g.outputs do
     match lookupProd pm ov with
     | some (.inr ni) =>
       reqOut := reqOut.set! ni (some (y0, y1))
+      isGraphOut := isGraphOut.set! ni true
     | _ =>
       throw "spatial strip fusion: graph output must be produced by a node"
 
   for step in [:m] do
     let u := m - 1 - step
-    let some (lo, hi) := reqOut[u]!
-      | throw s!"spatial strip fusion: node '{g.nodes[u]!.name}' is unreachable from output"
-    let rad := radii[u]!
-    let (inLo, inHi) := haloInBand hFull rad lo hi
-    if inLo >= inHi then
-      throw s!"spatial strip fusion: empty input interval [{inLo}, {inHi}) on node '{g.nodes[u]!.name}'"
+    let nd := g.nodes[u]!
+    let some (lo0, hi0) := reqOut[u]!
+      | throw s!"spatial strip fusion: node '{nd.name}' is unreachable from output"
+    let outSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
+    let (lo, hi) ← match nd.op with
+      | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ _ vy _ =>
+        if vy == 2 then
+          if isGraphOut[u]! then
+            if lo0 % 2 != 0 || hi0 % 2 != 0 then
+              throw s!"spatial strip fusion: phase-conv output '{nd.name}' band [{lo0}, {hi0}) must be 2-aligned"
+            pure (lo0, hi0)
+          else
+            let lo' := (lo0 / 2) * 2
+            let hi' := min outSh.h (ceilDiv hi0 2 * 2)
+            if lo' >= hi' || hi' > outSh.h || lo' % 2 != 0 || hi' % 2 != 0 then
+              throw s!"spatial strip fusion: phase-conv node '{nd.name}' cannot 2-align band [{lo0}, {hi0}) in H={outSh.h}"
+            reqOut := reqOut.set! u (some (lo', hi'))
+            pure (lo', hi')
+        else
+          pure (lo0, hi0)
+      | _ => pure (lo0, hi0)
+    if lo >= hi || hi > outSh.h then
+      throw s!"spatial strip fusion: invalid output interval [{lo}, {hi}) on node '{nd.name}' (H={outSh.h})"
+    let in0Sh ← lookupShape shMap nd.inputs[0]! nd.name
+    let (inLo, inHi) := match nd.op with
+      | .neConv 2 2 2 2 pad _ _ _ _ _ _ _ _ _ 1 1 false =>
+        if isZeroPadMode pad then (2 * lo, 2 * hi) else haloInBand in0Sh.h radii[u]! lo hi
+      | .neConv 1 1 1 1 _ _ _ _ _ _ _ _ _ _ _ vy false =>
+        (lo / max 1 vy, hi / max 1 vy)
+      | _ =>
+        haloInBand outSh.h radii[u]! lo hi
+    if inLo >= inHi || inHi > in0Sh.h then
+      throw s!"spatial strip fusion: empty or out-of-bounds input interval [{inLo}, {inHi}) on node '{nd.name}' (inH={in0Sh.h})"
     reqIn := reqIn.set! u (inLo, inHi)
-    for iv in g.nodes[u]!.inputs do
+    for iv in nd.inputs do
       match lookupProd pm iv with
-      | some (.inl _) => pure ()
+      | some (.inl _) =>
+        let extSh ← lookupShape shMap iv nd.name
+        if inHi > extSh.h then
+          throw s!"spatial strip fusion: external input interval [{inLo}, {inHi}) exceeds H={extSh.h} on node '{nd.name}'"
       | some (.inr prodIdx) =>
         match reqOut[prodIdx]! with
         | none =>
           reqOut := reqOut.set! prodIdx (some (inLo, inHi))
         | some (prevLo, prevHi) =>
-          if prevLo != inLo || prevHi != inHi then
-            throw s!"spatial strip fusion ineligible: skip-halo interval mismatch on internal node '{g.nodes[prodIdx]!.name}' (consumer '{g.nodes[u]!.name}' requires [{inLo}, {inHi}), another consumer requires [{prevLo}, {prevHi}))"
+          if isGraphOut[prodIdx]! then
+            if !(prevLo <= inLo && inHi <= prevHi) then
+              throw s!"spatial strip fusion ineligible: consumer '{nd.name}' requires [{inLo}, {inHi}) outside graph output band [{prevLo}, {prevHi}) of '{g.nodes[prodIdx]!.name}'"
+          else
+            reqOut := reqOut.set! prodIdx (some (min prevLo inLo, max prevHi inHi))
       | none =>
-        throw s!"spatial strip fusion: unknown input %{iv} on node '{g.nodes[u]!.name}'"
+        throw s!"spatial strip fusion: unknown input %{iv} on node '{nd.name}'"
 
   let mut outIntervals : Array (Nat × Nat) := Array.mkEmpty m
   for u in [:m] do
     match reqOut[u]! with
     | some iv => outIntervals := outIntervals.push iv
     | none => throw s!"spatial strip fusion: node '{g.nodes[u]!.name}' missing interval"
+
+  -- Verify every internal skip-crop edge is contained in its producer's interval and 64B L2-aligned.
+  for u in [:m] do
+    let nd := g.nodes[u]!
+    let (inLo, inHi) := reqIn[u]!
+    for iv in nd.inputs do
+      if let some (.inr prodIdx) := lookupProd pm iv then
+        let (pLo, pHi) := outIntervals[prodIdx]!
+        if !(pLo <= inLo && inHi <= pHi) then
+          throw s!"spatial strip fusion ineligible: internal skip interval [{inLo}, {inHi}) on '{nd.name}' outside producer '{g.nodes[prodIdx]!.name}' [{pLo}, {pHi})"
+        let rowOff := inLo - pLo
+        if rowOff > 0 then
+          let pSh ← lookupShape shMap g.nodes[prodIdx]!.outputs[0]!.1 g.nodes[prodIdx]!.name
+          let l2Row := pSh.c * (2 * alignUp pSh.w 8)
+          if (rowOff * l2Row) % dmaLineBytes != 0 then
+            throw s!"spatial strip fusion ineligible: internal skip crop on node '{g.nodes[prodIdx]!.name}' requires 64B-aligned L2 row offset (rowOff={rowOff}, rowBytes={l2Row})"
+
   pure (outIntervals, reqIn)
 
 /-- Check whether an `AneProgram` is eligible for spatial H-strip cascading.
@@ -186,54 +266,71 @@ def checkHStripEligible (prog : AneProgram) : Except String (Nat × Nat × Array
   let m := g.nodes.size
   if m == 0 then
     throw "spatial strip fusion ineligible: graph has 0 nodes"
+  if g.outputs.isEmpty then
+    throw "spatial strip fusion ineligible: graph has 0 outputs"
   -- Reject duplicate graph output ValueIds so each node maps cleanly to at most one output slot
   for i in [:g.outputs.size] do
     for j in [i + 1 : g.outputs.size] do
       if g.outputs[i]! == g.outputs[j]! then
         throw "spatial strip fusion ineligible: duplicate graph output ValueIds"
   let shMap ← buildShapeMap g
-  let in0Sh ← lookupShape shMap g.inputs[0]!.1 "in0"
-  let hFull := in0Sh.h
-  let wFull := in0Sh.w
+  let out0Sh ← lookupShape shMap g.outputs[0]! "out0"
+  let hFull := out0Sh.h
+  let wFull := out0Sh.w
   if hFull <= 1 then
-    throw s!"spatial strip fusion ineligible: input height H={hFull} must be > 1"
+    throw s!"spatial strip fusion ineligible: output height H={hFull} must be > 1"
+  for ov in g.outputs do
+    let s ← lookupShape shMap ov "out"
+    if s.h != hFull || s.w != wFull then
+      throw s!"spatial strip fusion ineligible: graph outputs have mismatched spatial dims ({s.h}x{s.w}) != ({hFull}x{wFull})"
   for (iv, nm, _) in g.inputs do
     let s ← lookupShape shMap iv nm
-    if s.h != hFull || s.w != wFull then
-      throw s!"spatial strip fusion ineligible: input '{nm}' shape ({s.h}x{s.w}) != ({hFull}x{wFull})"
+    if s.h == 0 || s.w == 0 then
+      throw s!"spatial strip fusion ineligible: input '{nm}' has empty spatial dims ({s.h}x{s.w})"
 
   let mut radii : Array Nat := Array.mkEmpty m
   for ni in [:m] do
     let nd := g.nodes[ni]!
     let outSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
     let rad ← match nd.op with
-      | .neConv kh kw sh sw pad _ _ _ _ _ _ _ _ _ hx vy edgePad =>
-        if hx != 1 || vy != 1 || edgePad then
-          throw s!"spatial strip fusion ineligible: node '{nd.name}' phase-conv/edge-pad is not supported by spatial H-strip fusion"
-        else if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
-          if outSh.w != wFull then
-            throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
+      | .neConv kh kw sh sw pad _ _ _ weight _ _ _ _ _ hx vy edgePad =>
+        let inSh ← lookupShape shMap nd.inputs[0]! nd.name
+        if edgePad then
+          throw s!"spatial strip fusion ineligible: node '{nd.name}' edge-pad is not supported by spatial H-strip fusion"
+        else if kh == 1 && kw == 1 && sh == 1 && sw == 1 && (hx == 1 || hx == 2) && (vy == 1 || vy == 2) then
+          if hx > 1 || vy > 1 then
+            if let .quant _ := weight then
+              throw s!"spatial strip fusion ineligible: node '{nd.name}' phase-conv requires fp16 weights"
+          if outSh.h != vy * inSh.h || outSh.w != hx * inSh.w then
+            throw s!"spatial strip fusion ineligible: node '{nd.name}' conv1x1 shape mismatch ({inSh.h}x{inSh.w} -> {outSh.h}x{outSh.w}, hx={hx}, vy={vy})"
           pure 0
-        else if kh == 3 && kw == 3 && sh == 1 && sw == 1 && pad == .same then
-          if outSh.w != wFull then
-            throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
+        else if kh == 3 && kw == 3 && sh == 1 && sw == 1 && pad == .same && hx == 1 && vy == 1 then
+          if outSh.h != inSh.h || outSh.w != inSh.w then
+            throw s!"spatial strip fusion ineligible: node '{nd.name}' conv3x3 shape mismatch ({inSh.h}x{inSh.w} -> {outSh.h}x{outSh.w})"
           pure 1
+        else if kh == 2 && kw == 2 && sh == 2 && sw == 2 && isZeroPadMode pad && hx == 1 && vy == 1 then
+          if let .quant _ := weight then
+            throw s!"spatial strip fusion ineligible: node '{nd.name}' conv2x2 stride=2 requires fp16 weights"
+          if inSh.h != 2 * outSh.h || inSh.w != 2 * outSh.w then
+            throw s!"spatial strip fusion ineligible: node '{nd.name}' conv2x2 stride=2 requires exact 2x downsampling ({inSh.h}x{inSh.w} -> {outSh.h}x{outSh.w})"
+          pure 0
         else
           throw s!"spatial strip fusion ineligible: node '{nd.name}' conv{kh}x{kw} requires stride=1 and pad=same (got stride={sh}x{sw}, pad={pad.name})"
       | .pe (.unary _) _ =>
-        if outSh.w != wFull then
-          throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
+        let inSh ← lookupShape shMap nd.inputs[0]! nd.name
+        if outSh.h != inSh.h || outSh.w != inSh.w then
+          throw s!"spatial strip fusion ineligible: node '{nd.name}' unary shape mismatch"
         pure 0
       | .pe (.binary _ _) _ =>
         let s1 ← lookupShape shMap nd.inputs[0]! nd.name
         let s2 ← lookupShape shMap nd.inputs[1]! nd.name
-        if s1.h != hFull || s1.w != wFull || s2.h != hFull || s2.w != wFull ||
-           outSh.h != hFull || outSh.w != wFull then
+        if s1.h != outSh.h || s1.w != outSh.w || s2.h != outSh.h || s2.w != outSh.w then
           throw s!"spatial strip fusion ineligible: node '{nd.name}' pe2 broadcast inputs are not supported"
         pure 0
       | .neAct (.act _) _ _ =>
-        if outSh.w != wFull then
-          throw s!"spatial strip fusion ineligible: node '{nd.name}' width {outSh.w} != {wFull}"
+        let inSh ← lookupShape shMap nd.inputs[0]! nd.name
+        if outSh.h != inSh.h || outSh.w != inSh.w then
+          throw s!"spatial strip fusion ineligible: node '{nd.name}' act shape mismatch"
         pure 0
       | .pe (.pool ..) _ | .neAct (.nePool ..) _ _ =>
         throw s!"spatial strip fusion ineligible: node '{nd.name}' pool operation is not supported by spatial H-strip fusion"
@@ -245,10 +342,15 @@ def checkHStripEligible (prog : AneProgram) : Except String (Nat × Nat × Array
         throw s!"spatial strip fusion ineligible: node '{nd.name}' matmul operation is not supported by spatial H-strip fusion"
     radii := radii.push rad
 
-  -- Probe skip-halo exact interval match on top and interior 1-row bands
-  let _ ← propagateStripIntervals g radii hFull 0 1
-  let mid := hFull / 2
-  let _ ← propagateStripIntervals g radii hFull mid (mid + 1)
+  let outAlign := hStripOutputAlign prog
+  if hFull % outAlign != 0 || hFull < 2 * outAlign then
+    throw s!"spatial strip fusion ineligible: output height H={hFull} must be a multiple of {outAlign} (>= {2 * outAlign})"
+
+  -- Probe interval propagation and L2 skip-crop alignment on top, interior, and bottom bands
+  let _ ← propagateStripIntervals g radii hFull 0 outAlign
+  let mid := ((hFull / 2) / outAlign) * outAlign
+  let _ ← propagateStripIntervals g radii hFull mid (mid + outAlign)
+  let _ ← propagateStripIntervals g radii hFull (hFull - outAlign) hFull
 
   let anyKern := g.nodes.any fun nd => nd.op.usesKernel
   let maxTasks := if anyKern then 255 else 256
@@ -318,6 +420,9 @@ def unrollHStripCascade (prog : AneProgram) (hFull : Nat) (radii : Array Nat)
     (maxTasks hOut : Nat) : Except String AneProgram := do
   if hOut == 0 then
     throw "strip height must be >= 1"
+  let outAlign := hStripOutputAlign prog
+  if hOut % outAlign != 0 then
+    throw s!"strip height {hOut} must be a multiple of {outAlign}"
   let g := prog.graph
   let m := g.nodes.size
   let sCount := ceilDiv hFull hOut
@@ -364,18 +469,20 @@ def unrollHStripCascade (prog : AneProgram) (hFull : Nat) (radii : Array Nat)
       let nd := g.nodes[l]!
       let origMeta := prog.getNodeMeta l
       let (outLo, outHi) := outIntervals[l]!
-      let (inLo, _inHi) := inIntervals[l]!
+      let (inLo, inHi) := inIntervals[l]!
       let outH := outHi - outLo
       let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
       let stripOutSh : Shape4D := { origOutSh with h := outH }
 
       let newOp : AneOp := match nd.op with
-        | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
+        | .neConv kh kw sh sw pad mode cin cout w b act til wgId lbl hx vy edgePad =>
           if kh == 1 && kw == 1 then
             .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl hx vy edgePad
+          else if kh == 2 && kw == 2 && sh == 2 && sw == 2 then
+            .neConv 2 2 2 2 pad mode cin cout w b act til wgId lbl hx vy edgePad
           else
             let pt := stripPadTop outLo
-            let pb := stripPadBot outHi hFull
+            let pb := stripPadBot outHi origOutSh.h
             .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
         | other => other
 
@@ -385,15 +492,24 @@ def unrollHStripCascade (prog : AneProgram) (hFull : Nat) (radii : Array Nat)
         | some (.inr pIdx) => stripVidMap[pIdx]!
         | none => iv
 
-      let isSrcInput := fun (slot : Nat) =>
+      let mkSrcWin (slot : Nat) : Except String AneSurfaceWindow := do
         match nd.inputs[slot]? with
-        | some iv => match lookupProd pm iv with | some (.inl _) => true | _ => false
-        | none => false
+        | none => pure {}
+        | some iv =>
+          match lookupProd pm iv with
+          | some (.inl _) =>
+            let inFullSh ← lookupShape shMap iv nd.name
+            pure { rowOffset := inLo, fullH := inFullSh.h }
+          | some (.inr pIdx) =>
+            let (pLo, pHi) := outIntervals[pIdx]!
+            if inLo != pLo || inHi != pHi then
+              pure { rowOffset := inLo - pLo, fullH := pHi - pLo }
+            else
+              pure {}
+          | none => pure {}
 
-      let src1Win : AneSurfaceWindow :=
-        if isSrcInput 0 then { rowOffset := inLo, fullH := hFull } else {}
-      let src2Win : AneSurfaceWindow :=
-        if isSrcInput 1 then { rowOffset := inLo, fullH := hFull } else {}
+      let src1Win ← mkSrcWin 0
+      let src2Win ← mkSrcWin 1
       let resWin : AneSurfaceWindow :=
         if nodeOutIdx[l]!.isSome then { rowOffset := outLo, fullH := hFull } else {}
 
@@ -460,6 +576,18 @@ def unroll2DStripCascade (prog : AneProgram) (hFull wFull : Nat) (radii : Array 
   if totalTasks > maxTasks then
     throw s!"2D strip cascade ({wCols}x{hStrips} × {m} = {totalTasks} tasks) exceeds limit {maxTasks}"
   let shMap ← buildShapeMap g
+  -- 2D `(W x H)` strip cascade currently requires uniform single-scale graphs without internal L2 row-crops.
+  for (iv, nm, _) in g.inputs do
+    let s ← lookupShape shMap iv nm
+    if s.h != hFull || s.w != wFull then
+      throw s!"2D strip cascade requires uniform single-scale input '{nm}' ({s.h}x{s.w} != {hFull}x{wFull})"
+  for nd in g.nodes do
+    let s ← lookupShape shMap nd.outputs[0]!.1 nd.name
+    if s.h != hFull || s.w != wFull then
+      throw s!"2D strip cascade requires uniform single-scale node '{nd.name}' ({s.h}x{s.w} != {hFull}x{wFull})"
+    if let .neConv kh kw sh sw _ _ _ _ _ _ _ _ _ _ hx vy _ := nd.op then
+      if sh != 1 || sw != 1 || hx != 1 || vy != 1 || (kh != 1 && kh != 3) || kh != kw then
+        throw s!"2D strip cascade does not support multi-scale conv on node '{nd.name}'"
   let mut nextVid : ValueId := g.inputs.foldl (fun acc e => max acc (e.1 + 1)) 0
   let mut newNodes : Array (IRNode AneOp) := Array.mkEmpty totalTasks
   let mut newMeta : Array AneNodeMeta := Array.mkEmpty totalTasks
@@ -477,6 +605,13 @@ def unroll2DStripCascade (prog : AneProgram) (hFull wFull : Nat) (radii : Array 
     for s in [:hStrips] do
       let (y0, y1) := stripOutBand hFull hOut s
       let (outIntervals, inIntervals) ← propagateStripIntervals g radii hFull y0 y1
+      for l in [:m] do
+        let (inLo, inHi) := inIntervals[l]!
+        for iv in g.nodes[l]!.inputs do
+          if let some (.inr pIdx) := lookupProd pm iv then
+            let (pLo, pHi) := outIntervals[pIdx]!
+            if pLo != inLo || pHi != inHi then
+              throw s!"2D strip cascade does not support internal skip-crop on '{g.nodes[pIdx]!.name}'"
       let mut stripVidMap : Array ValueId := Array.replicate m 0
 
       for l in [:m] do
@@ -575,7 +710,25 @@ def buildSingleInterior2DStripAne (prog : AneProgram) (hFull wFull : Nat) (radii
       throw "2D strip probe: final 1x1 output node must have zero padding"
   | _ => throw "2D strip probe: final output node must be a 1x1 stride-1 neConv"
   let shMap ← buildShapeMap g
+  for (iv, nm, _) in g.inputs do
+    let s ← lookupShape shMap iv nm
+    if s.h != hFull || s.w != wFull then
+      throw s!"2D strip probe requires uniform single-scale input '{nm}'"
+  for nd in g.nodes do
+    let s ← lookupShape shMap nd.outputs[0]!.1 nd.name
+    if s.h != hFull || s.w != wFull then
+      throw s!"2D strip probe requires uniform single-scale node '{nd.name}'"
+    if let .neConv kh kw sh sw _ _ _ _ _ _ _ _ _ _ hx vy _ := nd.op then
+      if sh != 1 || sw != 1 || hx != 1 || vy != 1 || (kh != 1 && kh != 3) || kh != kw then
+        throw s!"2D strip probe does not support multi-scale conv on node '{nd.name}'"
   let (outIntervals, inIntervals) ← propagateStripIntervals g radii hFull y0 y1
+  for l in [:m] do
+    let (inLo, inHi) := inIntervals[l]!
+    for iv in g.nodes[l]!.inputs do
+      if let some (.inr pIdx) := lookupProd pm iv then
+        let (pLo, pHi) := outIntervals[pIdx]!
+        if pLo != inLo || pHi != inHi then
+          throw s!"2D strip probe does not support internal skip-crop on '{g.nodes[pIdx]!.name}'"
   let outW := x1 - x0
   let leftCrop := x0 - inX0
   let mut nextVid : ValueId := g.inputs.foldl (fun acc e => max acc (e.1 + 1)) 0
@@ -678,17 +831,19 @@ def buildSingleInteriorStripAne (prog : AneProgram) (hFull : Nat) (radii : Array
     let nd := g.nodes[l]!
     let origMeta := prog.getNodeMeta l
     let (outLo, outHi) := outIntervals[l]!
-    let (inLo, _) := inIntervals[l]!
+    let (inLo, inHi) := inIntervals[l]!
     let outH := outHi - outLo
     let origOutSh ← lookupShape shMap nd.outputs[0]!.1 nd.name
     let stripOutSh : Shape4D := { origOutSh with h := outH }
     let newOp : AneOp := match nd.op with
-      | .neConv kh kw sh sw _ mode cin cout w b act til wgId lbl hx vy edgePad =>
+      | .neConv kh kw sh sw pad mode cin cout w b act til wgId lbl hx vy edgePad =>
         if kh == 1 && kw == 1 then
           .neConv 1 1 sh sw .same mode cin cout w b act til wgId lbl hx vy edgePad
+        else if kh == 2 && kw == 2 && sh == 2 && sw == 2 then
+          .neConv 2 2 2 2 pad mode cin cout w b act til wgId lbl hx vy edgePad
         else
-          let pt := if outLo == 0 then 1 else 0
-          let pb := if outHi == hFull then 1 else 0
+          let pt := stripPadTop outLo
+          let pb := stripPadBot outHi origOutSh.h
           .neConv 3 3 sh sw (.strip pt pb) mode cin cout w b act til wgId lbl hx vy edgePad
       | other => other
     let newInps : Array ValueId := nd.inputs.map fun iv =>
@@ -696,12 +851,23 @@ def buildSingleInteriorStripAne (prog : AneProgram) (hFull : Nat) (radii : Array
       | some (.inl _) => iv
       | some (.inr pIdx) => stripVidMap[pIdx]!
       | none => iv
-    let isSrcInput := fun (slot : Nat) =>
+    let mkSrcWin (slot : Nat) : Except String AneSurfaceWindow := do
       match nd.inputs[slot]? with
-      | some iv => match lookupProd pm iv with | some (.inl _) => true | _ => false
-      | none => false
-    let src1Win : AneSurfaceWindow := if isSrcInput 0 then { rowOffset := inLo, fullH := hFull } else {}
-    let src2Win : AneSurfaceWindow := if isSrcInput 1 then { rowOffset := inLo, fullH := hFull } else {}
+      | none => pure {}
+      | some iv =>
+        match lookupProd pm iv with
+        | some (.inl _) =>
+          let inFullSh ← lookupShape shMap iv nd.name
+          pure { rowOffset := inLo, fullH := inFullSh.h }
+        | some (.inr pIdx) =>
+          let (pLo, pHi) := outIntervals[pIdx]!
+          if inLo != pLo || inHi != pHi then
+            pure { rowOffset := inLo - pLo, fullH := pHi - pLo }
+          else
+            pure {}
+        | none => pure {}
+    let src1Win ← mkSrcWin 0
+    let src2Win ← mkSrcWin 1
     let resWin : AneSurfaceWindow := if nodeOutIdx[l]!.isSome then { rowOffset := outLo, fullH := hFull } else {}
     let nv := nextVid; nextVid := nextVid + 1
     stripVidMap := stripVidMap.set! l nv
@@ -1182,38 +1348,43 @@ def chooseAutoWStripBounds (prog : AneProgram) (wFull maxTasks : Nat) : Option (
 
 /-- Estimate whether an interior strip of height `h` fits comfortably inside 2 MiB L2. -/
 private def interiorStripFitsL2 (g : SSAGraph AneOp) (shMap : Array (ValueId × Shape4D))
-    (radii : Array Nat) (hFull h : Nat) : Bool :=
-  if h == 0 || h > hFull then false
+    (radii : Array Nat) (hFull h : Nat) (outAlign : Nat := 1) : Bool :=
+  let step := max 1 outAlign
+  if h == 0 || h > hFull || h % step != 0 then false
   else
-    let y0 := (hFull - h) / 2
+    let y0 := (((hFull - h) / 2) / step) * step
     let y1 := y0 + h
-    match propagateStripIntervals g radii hFull y0 y1 with
-    | .error _ => false
-    | .ok (outIvs, _) =>
-      let hs := outIvs.map fun (lo, hi) => hi - lo
-      estimateGraphL2Bytes g shMap (some hs) <= l2CapacityBytes
+    if y1 > hFull then false
+    else
+      match propagateStripIntervals g radii hFull y0 y1 with
+      | .error _ => false
+      | .ok (outIvs, _) =>
+        let hs := outIvs.map fun (lo, hi) => hi - lo
+        estimateGraphL2Bytes g shMap (some hs) <= l2CapacityBytes
 
 /-- Choose the largest legal strip height `h in [minH, hFull)` whose interior strip fits in 2 MiB L2,
     falling back to `minH` when even `minH` requires minimal DRAM spill (e.g. 1080p frames). -/
 def chooseAutoHStripHeight (g : SSAGraph AneOp) (shMap : Array (ValueId × Shape4D))
-    (radii : Array Nat) (hFull minH : Nat) : Option Nat := Id.run do
-  if minH == 0 || minH >= hFull then
+    (radii : Array Nat) (hFull minH : Nat) (outAlign : Nat := 1) : Option Nat := Id.run do
+  let step := max 1 outAlign
+  let minHA := alignUp minH step
+  if minHA == 0 || minHA >= hFull then
     return none
-  if interiorStripFitsL2 g shMap radii hFull minH then
-    let mut lo := minH
-    let mut hi := hFull - 1
-    let mut best := minH
+  if interiorStripFitsL2 g shMap radii hFull minHA step then
+    let mut lo := minHA / step
+    let mut hi := (hFull - step) / step
+    let mut best := lo
     for _ in [:20] do
       if lo > hi then break
       let mid := (lo + hi) / 2
-      if interiorStripFitsL2 g shMap radii hFull mid then
+      if interiorStripFitsL2 g shMap radii hFull (mid * step) step then
         best := mid
         lo := mid + 1
       else
         if mid == 0 then break
         hi := mid - 1
-    return some best
-  return some minH
+    return some (best * step)
+  return some minHA
 
 /-- Pure SSA L2 rolling cascade pass on `AneProgram`.
     - `.off`: returns `prog` unchanged.
@@ -1243,8 +1414,9 @@ def cascadePass (prog : AneProgram) (cfg : CascadeConfig := {}) : Except String 
       let m := prog.graph.nodes.size
       let maxStrips := maxTasks / m
       if maxStrips > 1 then
-        let minH := ceilDiv hFull maxStrips
-        if let some hOut := chooseAutoHStripHeight prog.graph shMap radii hFull minH then
+        let outAlign := hStripOutputAlign prog
+        let minH := alignUp (ceilDiv hFull maxStrips) outAlign
+        if let some hOut := chooseAutoHStripHeight prog.graph shMap radii hFull minH outAlign then
           return ← unrollHStripCascade prog hFull radii maxTasks hOut
     | .error _ =>
       -- 3. Try W/sequence stripping for `H = 1, W = seq_len` blocks (accounting for `w_slice` L2 buffers!)

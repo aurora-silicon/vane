@@ -34,15 +34,14 @@ theorem stripDag_initStripInputMap_props (hFull wFull : Nat)
     (h : initStripInputMap hFull wFull ss inps = .ok inMap) :
     (∀ (s : ValidatedSurface) (inp : DagAneInput), (s, inp) ∈ ss.zip inps → s.span.toNat = surfSpan inp.dims) ∧
     (∀ v s d, (v, s, d) ∈ inMap →
-      (s, { id := v, dims := d : DagAneInput }) ∈ ss.zip inps ∧ d.h = hFull ∧ d.w = wFull) := by
+      (s, { id := v, dims := d : DagAneInput }) ∈ ss.zip inps) := by
   induction ss generalizing inps inMap with
   | nil => cases inps with | cons _ _ => cases h | nil => cases h; exact ⟨(fun _ _ hm => by cases hm), fun _ _ _ hm => by cases hm⟩
   | cons s ss ih =>
     cases inps with | nil => cases h | cons inp inps =>
     have hInpNone : inp.staticData? = none := hNoSt inp (List.mem_cons_self ..)
     have hRestNone : ∀ x ∈ inps, x.staticData? = none := fun x hx => hNoSt x (List.mem_cons_of_mem _ hx)
-    apply strip_ebind_eq h; clear h; intro hSpan h; apply strip_ebind_guard h; clear h; intro hDims h
-    simp only [Bool.and_eq_true, beq_iff_eq] at hDims
+    apply strip_ebind_eq h; clear h; intro hSpan h; apply strip_ebind_guard h; clear h; intro _ h
     apply strip_ebind h; clear h; intro rest hRest hPure; cases hPure
     rcases ih hRestNone hRest with ⟨hSpRest, hMapRest⟩
     refine ⟨fun s' inp' hm => ?_, fun v s' d hm => ?_⟩
@@ -53,8 +52,8 @@ theorem stripDag_initStripInputMap_props (hFull wFull : Nat)
       · cases heq
         have hInpEq : ({ id := inp.id, dims := inp.dims : DagAneInput }) = inp := by
           cases inp; simp only [DagAneInput.mk.injEq, true_and]; exact hInpNone.symm
-        rw [hInpEq]; exact ⟨List.mem_cons_self .., hDims.1, hDims.2⟩
-      · rcases hMapRest v s' d hm' with ⟨hm', hh', hw'⟩; exact ⟨List.mem_cons_of_mem _ hm', hh', hw'⟩
+        rw [hInpEq]; exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (hMapRest v s' d hm')
 
 -- ============================================================================
 -- 4B. Multi-Output Packed Spatial H-Strip Soundness (`validateMultiStripDagHwx_sound`)
@@ -442,8 +441,8 @@ private theorem validateMultiStripStep_sound
   apply strip_ebind hVal; clear hVal; intro res hBody hVal
   rcases res with ⟨dst, stages⟩; dsimp only at hVal
   apply strip_ebind2 hVal; clear hVal; intro ⟨⟩ ⟨⟩ hDisjAll hStageAll hVal
-  rcases stripDag_validateStripNodeTask_sound hFullGt1 hNodupB hNdV hInv hBody with
-    ⟨outT, st1, hOutLoHi, hOutHiLe, hOutH, hEv1, hStep1, hDstV, hOuts1, hDstM1, hNorm1, hOutPres1, hFrame1⟩
+  rcases stripDag_validateStripNodeTask_sound hNodupB hNdV hInv hBody with
+    ⟨outT, st1, hOutLoHi, hOutHiLe, hEv1, hStep1, hDstV, hOuts1, hDstM1, hNorm1, hOutPres1, hFrame1⟩
   have hFreshV := lookupDagVal_none_of_shape_none hDom hNdV.fresh
   let vEnv1 : DagEnv := (nd.outId, ⟨nd.outDims, outT⟩) :: vEnv
   have hEvRest : evalDagNodes vEnv1 nds = some vEnvFull := by unfold evalDagNodes at hEvFull; rw [hEv1] at hEvFull; exact hEvFull
@@ -452,7 +451,7 @@ private theorem validateMultiStripStep_sound
     evalDagNodes_preserves_lookup hRestV hDom1 hEvRest nd.outId ⟨nd.outDims, outT⟩
       (by simp only [lookupDagVal, beq_self_eq_true, ↓reduceIte])
   have hInv1WithNd := stripDag_stripLiveStateMatch_after_step (lastUse := lastUse) (localIdx := localIdx)
-    hInv hFreshV hOutH hOutLoHi hOutHiLe hOuts1 hOutPres1.1 hDstV hDstM1 hFrame1 hDisjAll hStageAll
+    hInv hFreshV hOutLoHi hOutHiLe hOuts1 hOutPres1.1 hDstV hDstM1 hFrame1 hDisjAll hStageAll
   cases hFind : outputs.findIdx? (fun o => o.id == nd.outId) with
   | none =>
     rw [hFind] at hVal; dsimp only at hVal
@@ -474,7 +473,7 @@ private theorem validateMultiStripStep_sound
     apply strip_ebind_some hVal; clear hVal; intro outSpec hSpecReq hVal
     apply strip_ebind_guard hVal; clear hVal; intro hBand hVal
     simp only [Bool.and_eq_true, beq_iff_eq] at hBand
-    rcases hBand with ⟨hLoEq, hHiEq⟩; subst outLo; subst outHi
+    rcases hBand with ⟨⟨hLoEq, hHiEq⟩, hOutH⟩; subst outLo; subst outHi
     apply strip_ebind_guard hVal; clear hVal; intro hDimsEqB hVal; have hDimsEq := of_decide_eq_true hDimsEqB
     rcases Array.findIdx?_eq_some_iff_getElem.mp hFind with ⟨hOiLt, hOiIdB, _⟩
     have hSpecEq : outputs[oi]'hOiLt = outSpec := by rw [Array.getElem?_eq_getElem hOiLt] at hSpecReq; exact Option.some.inj hSpecReq
@@ -486,12 +485,12 @@ private theorem validateMultiStripStep_sound
         hDimsEq hOutH hFullLookupNd hOutM hOuts1 hDstV hDstM1 hDir hOutPres1
       have hNextInv : StripLiveStateMatch out0 hFull wFull vEnv1 inMap
           (if lastUse nd.outId > localIdx then
-            (nd.outId, dst, { nd.outDims with h := y1 - y0 }, y0, y1) :: (stripLoc.filter fun e => lastUse e.1 > localIdx)
+            (nd.outId, dst, { nd.outDims with h := y1 - y0 }, nd.outDims.h, y0, y1) :: (stripLoc.filter fun e => lastUse e.1 > localIdx)
           else stripLoc.filter fun e => lastUse e.1 > localIdx) st1 := by
         by_cases hLast : lastUse nd.outId > localIdx
         · rw [ite_eq_left hLast]; exact hInv1WithNd
         · rw [ite_eq_right hLast]
-          exact ⟨hInv1WithNd.1, hInv1WithNd.2.1, fun v reg d lo hi hm => hInv1WithNd.2.2 v reg d lo hi (List.mem_cons_of_mem _ hm)⟩
+          exact ⟨hInv1WithNd.1, hInv1WithNd.2.1, fun v reg d fh lo hi hm => hInv1WithNd.2.2 v reg d fh lo hi (List.mem_cons_of_mem _ hm)⟩
       exact ⟨vEnv1, st1, [task], restTasks, _, rfl, hEvRest, hDom1,
         by simp only [Machine.runTasksFrom, hStep1, bind, Except.bind], hOutPres1.1, hNextInv, hOutM1, hVal⟩
     · simp only [hDir, Bool.false_eq_true, ↓reduceIte] at hVal
@@ -517,31 +516,31 @@ private theorem validateMultiStripStep_sound
           ⟨packSrc, hPackSrcV, hPackSrcEq, hSrcDisj, hSrcStDisj⟩
         have hNextInv : StripLiveStateMatch out0 hFull wFull vEnv1 inMap
             (if lastUse nd.outId > localIdx then
-              (nd.outId, dst, { nd.outDims with h := y1 - y0 }, y0, y1) :: (stripLoc.filter fun e => lastUse e.1 > localIdx)
+              (nd.outId, dst, { nd.outDims with h := y1 - y0 }, nd.outDims.h, y0, y1) :: (stripLoc.filter fun e => lastUse e.1 > localIdx)
             else stripLoc.filter fun e => lastUse e.1 > localIdx) st2 := by
-          refine ⟨hOuts2, fun v surf inD hm => ?_, fun v reg d lo hi hm => ?_⟩
+          refine ⟨hOuts2, fun v surf inD hm => ?_, fun v reg d fh lo hi hm => ?_⟩
           · rcases hInv1WithNd.2.1 v surf inD hm with ⟨hc, hh, hw, t, htLu, hRead⟩
             exact ⟨hc, hh, hw, t, htLu, by simpa only [ProgState.readBuf, hOutPres2.1] using hRead⟩
-          · have hCase : (v = nd.outId ∧ reg = dst ∧ d = { nd.outDims with h := y1 - y0 } ∧ lo = y0 ∧ hi = y1) ∨
-                (v, reg, d, lo, hi) ∈ stripLoc.filter (fun e => lastUse e.1 > localIdx) := by
+          · have hCase : (v = nd.outId ∧ reg = dst ∧ d = { nd.outDims with h := y1 - y0 } ∧ fh = nd.outDims.h ∧ lo = y0 ∧ hi = y1) ∨
+                (v, reg, d, fh, lo, hi) ∈ stripLoc.filter (fun e => lastUse e.1 > localIdx) := by
               by_cases hLast : lastUse nd.outId > localIdx
               · rw [ite_eq_left hLast] at hm
                 rcases List.mem_cons.mp hm with hEq | hm'
-                · cases hEq; exact Or.inl ⟨rfl, rfl, rfl, rfl, rfl⟩
+                · cases hEq; exact Or.inl ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
                 · exact Or.inr hm'
               · rw [ite_eq_right hLast] at hm; exact Or.inr hm
-            rcases hCase with ⟨hv, hreg, hd, hlo, hhi⟩ | hmPruned
-            · subst v; subst reg; subst d; subst lo; subst hi
+            rcases hCase with ⟨hv, hreg, hd, hfh, hlo, hhi⟩ | hmPruned
+            · subst v; subst reg; subst d; subst fh; subst lo; subst hi
               have hSrcM2 := hFrame2 packSrc { nd.outDims with h := y1 - y0 }
-                (sliceTensor nd.outDims outT y0 y1 (hOutH.symm ▸ hOutHiLe))
+                (sliceTensor nd.outDims outT y0 y1 hOutHiLe)
                 hPackSrcV (memRegionEquiv_regionMatches hPackSrcEq hDstM1) hSrcDisj hSrcStDisj
-              exact ⟨hOutLoHi, hOutHiLe, hDstV, nd.outDims, hOutH.symm ▸ hOutHiLe, outT, hOutH, rfl,
+              exact ⟨hOutLoHi, hOutHiLe, hDstV, nd.outDims, hOutHiLe, outT, rfl, rfl,
                 by simp only [vEnv1, lookupDagVal, beq_self_eq_true, ↓reduceIte],
                 memRegionEquiv_regionMatches (memRegionEquiv_symm hPackSrcEq) hSrcM2⟩
-            · rcases hInv1WithNd.2.2 v reg d lo hi (List.mem_cons_of_mem _ hmPruned) with
+            · rcases hInv1WithNd.2.2 v reg d fh lo hi (List.mem_cons_of_mem _ hmPruned) with
                 ⟨hlo, hhi, hRegV, fullD', hHi', t', hFull'H, hDEq, htLu, hRegM⟩
               have hMemLive : (v, reg, d, false) ∈ stripLocToLiveLoc (stripLoc.filter fun e => lastUse e.1 > localIdx) :=
-                List.mem_map.mpr ⟨(v, reg, d, lo, hi), hmPruned, rfl⟩
+                List.mem_map.mpr ⟨(v, reg, d, fh, lo, hi), hmPruned, rfl⟩
               refine ⟨hlo, hhi, hRegV, fullD', hHi', t', hFull'H, hDEq, htLu, ?_⟩; subst hDEq
               exact hFrame2 reg { fullD' with h := hi - lo } (sliceTensor fullD' t' lo hi hHi') hRegV hRegM
                 (checkDisjointAll_elim hPackDisj v reg _ false hMemLive)
@@ -595,7 +594,7 @@ theorem stripDag_validateMultiStripLoop_sound
     (hNodesV : DagNodesValid (dagInputShapeEnv desc.inputs.toList) desc.nodes.toList envFinal)
     (hEvOut : evalDagNodes (initMultiDagEnv desc xs) desc.nodes.toList = some vEnvOut) :
     ∀ (rem s taskId : Nat) (tasks : List DecodedTask) (st : ProgState),
-      rem = sCount - s → StripInputMatch hFull wFull (initMultiDagEnv desc xs) inMap st →
+      rem = sCount - s → MultiScaleStripInputMatch (initMultiDagEnv desc xs) inMap st →
       MultiOutputBandMatch out0 desc.outputs vEnvOut (initMultiDagEnv desc xs) (min hFull (s * hOut)) (min hFull (s * hOut)) st →
       validateMultiStripLoop hwx info out0 desc radii inMap lastUse hFull wFull hOut sCount totalTasks s taskId tasks = .ok () →
       ∃ stFinal, Machine.runTasksFrom hwx info totalTasks taskId tasks st = .ok stFinal ∧
@@ -624,9 +623,9 @@ theorem stripDag_validateMultiStripLoop_sound
       refine ⟨y0Buf, hy0Buf, fun oi t htLu ch r col hCond => hCond.elim (fun hLt0 => hCells0 oi t htLu ch r col (Or.inl (hMinPrev.symm ▸ hLt0))) fun ⟨hSome0, _⟩ => ?_⟩
       have hDom0 := initMultiDagEnv_dom desc xs (desc.outputs[oi]'oi.isLt).id; rw [hOutsNone0 oi, hSome0] at hDom0; cases hDom0
     rcases validateMultiStripSteps_sound hFullGt1 hBandOk.1 hBandOk.2 hOutNd hAllOutsH hNodesV (initMultiDagEnv_dom desc xs) hEvOut
-        (⟨⟨y0Buf, hy0Buf⟩, hInM, fun _ _ _ _ _ hm => by cases hm⟩ : StripLiveStateMatch out0 hFull wFull (initMultiDagEnv desc xs) inMap [] st) hOutM0 hStripSteps with
+        (⟨⟨y0Buf, hy0Buf⟩, hInM, fun _ _ _ _ _ _ hm => by cases hm⟩ : StripLiveStateMatch out0 hFull wFull (initMultiDagEnv desc xs) inMap [] st) hOutM0 hStripSteps with
       ⟨stAfter, tsConsumed, hSplit, hNextEq, hRunStrip, hInAfter, hOutAfter⟩
-    have hInNext : StripInputMatch hFull wFull (initMultiDagEnv desc xs) inMap stAfter := fun v surf inD hm => by
+    have hInNext : MultiScaleStripInputMatch (initMultiDagEnv desc xs) inMap stAfter := fun v surf inD hm => by
       rcases hInM v surf inD hm with ⟨hc, hh, hw, t, htLu, hRead⟩
       exact ⟨hc, hh, hw, t, htLu, by simpa only [ProgState.readBuf, hInAfter] using hRead⟩
     have hMinNext : min hFull ((s + 1) * hOut) = y1 := by rw [Nat.add_mul, Nat.one_mul]; rfl
