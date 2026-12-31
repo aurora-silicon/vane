@@ -497,24 +497,24 @@ typeclass instances, verifier decoders, inductives, constructors, and recursors)
 def requiredClosureHashes : List (Name × String) := [
   -- Single unbroken top-level ONNX -> HWX soundness theorem:
   --   Vane.Proofs.E2E.compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound
-  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "ce672c6f1ce6b15124f688a2243e52c041fd1d1386cee79b23f0a33b9c943573"),
+  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "510b0910de6f9b762fe3f8e68e09bcad845ef4dc19371d5943ac9549627f09ef"),
   -- Single unbroken top-level whole-process ONNX -> persistent VaneServer aarch64-linux ELF64 soundness theorem:
   --   Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound :
   --     Vane.Spec.S_compileOnnxToServerElf_e2e_sound @Vane.Elf.compileOnnxToServerElf
-  (`Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound, "edfe499c61dd3a85e2c9b65c0a44a6b335462fa73b034c7863fdfbc58b255335"),
+  (`Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound, "a4d9d1ff99bb58430feef978fb0f40c38e095a0d64c4252eaeec990831dddbc1"),
   -- Sealing equivalence locking the CLI entrypoint `compileOnnxToVerifiedServerElf` to `compileOnnxToServerElf`:
   --   Vane.Proofs.Elf.ServerE2E.compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf
-  (`Vane.Proofs.Elf.ServerE2E.compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf, "a442afb03020f78412fee9d4eeb9b07eb0096424c91248f1d1d8b47277f2c982"),
+  (`Vane.Proofs.Elf.ServerE2E.compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf, "1bb44ae5bf14dc3d9bef9c62fd2a8e021baa3cd5776c136bae3922138c5ce176"),
   -- Single unbroken top-level whole-process LLM -> persistent multi-slot VaneServer aarch64-linux ELF64 soundness theorem:
   --   Vane.Proofs.Elf.LlmServerE2E.compileLlmToServerElf_e2e_sound :
   --     Vane.Spec.S_compileLlmToServerElf_e2e_sound @Vane.Elf.compileLlmToServerElf
-  (`Vane.Proofs.Elf.LlmServerE2E.compileLlmToServerElf_e2e_sound, "2ee9b21672e07f05f8c315e9c74d9ca335c7dc0cdcce6bcf473ab8457995611d"),
+  (`Vane.Proofs.Elf.LlmServerE2E.compileLlmToServerElf_e2e_sound, "dffe128b291b8788a2e8eb7b0e90f93188b8979b42a513257dec43865a9e9c31"),
   -- Sealing equivalence locking the CLI entrypoint `compileLlmToVerifiedServerElf` to `compileLlmToServerElf`:
   --   Vane.Proofs.Elf.LlmServerE2E.compileLlmToVerifiedServerElf_eq_compileLlmToServerElf
   (`Vane.Proofs.Elf.LlmServerE2E.compileLlmToVerifiedServerElf_eq_compileLlmToServerElf, "b57fbc874376d7c5d689323da8b16099cfd8f3598ef05dd6097f09030b84a7c2"),
   -- Unconditional sealing equivalence locking the parallel CLI entrypoint `assembleVerifiedLlmServerElf` to `compileLlmToServerElf`:
   --   Vane.Proofs.Elf.LlmServerE2E.assembleVerifiedLlmServerElf_eq_compileLlmToServerElf
-  (`Vane.Proofs.Elf.LlmServerE2E.assembleVerifiedLlmServerElf_eq_compileLlmToServerElf, "ed80ead3562df451ccb10e58c888c4aadb9ec81a84aa68edaf6c6fd276e28ce5")
+  (`Vane.Proofs.Elf.LlmServerE2E.assembleVerifiedLlmServerElf_eq_compileLlmToServerElf, "c48e160fbf21f3bbbffaba88fac5d428e6dc358e042a22ef075ad9ffed4e390d")
 ]
 
 structure Report where
