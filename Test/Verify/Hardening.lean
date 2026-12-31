@@ -155,6 +155,14 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   let fConv ← spawnFixture parallel "hardening conv1x1" fun () =>
     let sh : Conv1x1Shape := { h := 4, w := 8, cin := 8, cout := 8 }
     compileConv .h17 sh.toConvSpec (mkTestW1x1 8 8 1) none false
+  let fConv2x2S2 ← spawnFixture parallel "hardening conv2x2 s=2" fun () =>
+    let spec : ConvSpec := {
+      kernelSize := 2, mode := .dense, h := 8, w := 8, cin := 4, cout := 8,
+      stride := 2, pad := .valid
+    }
+    let w2x2 := u16ArrayToBytes (Array.ofFn (n := 8 * 4 * 4) fun i =>
+      if i.val % 3 == 0 then 0x3400 else 0x3800)
+    compileConv .h17 spec w2x2 none false
   let fNeActLut ← spawnFixture parallel "hardening neAct LUT" fun () =>
     compileNeAct .h17 (.lut .gelu) 8 4 16
   let fNeActRelu ← spawnFixture parallel "hardening neAct ReLU" fun () =>
@@ -198,6 +206,7 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
     }
 
   let baseConv ← awaitFixture fConv
+  let baseConv2x2S2 ← awaitFixture fConv2x2S2
   let baseNeActLut ← awaitFixture fNeActLut
   let baseNeActRelu ← awaitFixture fNeActRelu
   let basePe1 ← awaitFixture fPe1
@@ -451,6 +460,32 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
     let _ ← verifyHwxTasksWithFootprints hwx2 info2 (requireKnownTask := true)
     pure ()
   ) "code 0x41 invalid")
+
+  -- =========================================================================
+  -- 6. Stride-2 2x2 Conv Sub-Surface Bounds (`Vane.Verify.verifyConvTaskMulti`)
+  -- =========================================================================
+  tasks := tasks.push (fun () => checkOk "hardening conv2x2 s=2 pos: valid stride-2 conv2x2 verifies cleanly" (do
+    let (_, fps) ← verifyHwxTasksWithFootprints baseConv2x2S2.hwx baseConv2x2S2.info true
+    if fps.size != 1 || fps[0]!.authorizedRelocs != baseConv2x2S2.info.relocPatchOffsets then
+      throw "conv2x2 s=2 authorizedRelocs mismatch"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkErr "hardening conv2x2 s=2 neg: Hin exceeding bound input surface height rejected" (do
+    let fHin ← findTaskRegOffset baseConv2x2S2.hwx baseConv2x2S2.info 0 regHin
+    let hwx1 ← putU32LE baseConv2x2S2.hwx fHin 10
+    let info1 ← validateHwx hwx1
+    let _ ← verifyHwxTasksWithFootprints hwx1 info1 (requireKnownTask := true)
+    pure ()
+  ) "exceeds bound input surface height")
+
+  tasks := tasks.push (fun () => checkErr "hardening conv2x2 s=2 neg: Win exceeding bound input surface width rejected" (do
+    let fWin ← findTaskRegOffset baseConv2x2S2.hwx baseConv2x2S2.info 0 regWin
+    let hwx1 ← putU32LE baseConv2x2S2.hwx fWin 10
+    let info1 ← validateHwx hwx1
+    let _ ← verifyHwxTasksWithFootprints hwx1 info1 (requireKnownTask := true)
+    pure ()
+  ) "exceeds bound input surface width")
 
   runTasks parallel tasks
 
