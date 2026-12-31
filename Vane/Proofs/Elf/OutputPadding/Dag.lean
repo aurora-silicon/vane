@@ -85,6 +85,92 @@ theorem ex_stepTask_split {hwx : ByteArray} {info : HwxInfo} {tot tid : Nat}
   exact except_bind_ok hRun
 
 -- ============================================================================
+-- 0. CPS Combinators & Single-Unfold `stepTask` Helpers
+-- ============================================================================
+
+private theorem ebind_cps {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
+    (k : ∀ a, m = .ok a → f a = .ok r → P) : (m >>= f) = .ok r → P := by
+  intro h; cases hm : m with
+  | error _ => rw [hm] at h; cases h
+  | ok a => rw [hm] at h; exact k a hm h
+
+private theorem ebind_drop {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
+    (k : ∀ a, f a = .ok r → P) : (m >>= f) = .ok r → P :=
+  ebind_cps fun a _ h => k a h
+
+private theorem ebind2_drop {α β γ : Type} {P : Prop} {m1 : Except String α}
+    {m2 : α → Except String β} {f : α → β → Except String γ} {r : γ}
+    (k : ∀ a b, f a b = .ok r → P) : (m1 >>= fun a => m2 a >>= fun b => f a b) = .ok r → P :=
+  ebind_drop fun a => ebind_drop fun b => k a b
+
+private theorem ebind3_drop {α β γ δ : Type} {P : Prop} {m1 : Except String α}
+    {m2 : α → Except String β} {m3 : α → β → Except String γ} {f : α → β → γ → Except String δ} {r : δ}
+    (k : ∀ a b c, f a b c = .ok r → P) :
+    (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => f a b c) = .ok r → P :=
+  ebind_drop fun a => ebind2_drop fun b c => k a b c
+
+private theorem ebind4_drop {α β γ δ ε : Type} {P : Prop} {m1 : Except String α}
+    {m2 : α → Except String β} {m3 : α → β → Except String γ}
+    {m4 : α → β → γ → Except String δ} {f : α → β → γ → δ → Except String ε} {r : ε}
+    (k : ∀ a b c d, f a b c d = .ok r → P) :
+    (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => f a b c d) = .ok r → P :=
+  ebind_drop fun a => ebind3_drop fun b c d => k a b c d
+
+private theorem eguard_cps {β : Type} {P : Prop} {c : Bool} {msg : String} {k : Unit → Except String β} {r : β}
+    (cont : c = true → k () = .ok r → P) : (guardOk c msg >>= k) = .ok r → P :=
+  ebind_cps fun _ hc hr => cont (guardOk_ok_dag hc) hr
+
+private theorem ematch_ok_or {α : Type} {P : Prop} {m1 m2 : Except String α} {r : α}
+    (k1 : m1 = .ok r → P) (k2 : m2 = .ok r → P) :
+    (match m1 with | Except.ok x => Except.ok x | Except.error _ => m2) = .ok r → P := by
+  intro h; cases hm : m1 with
+  | ok x => rw [hm] at h; cases h; exact k1 hm
+  | error _ => rw [hm] at h; exact k2 h
+
+private theorem eite_true_cps {β : Type} {P : Prop} {c : Bool} {t e : Except String β} {r : β}
+    (hc : c = true) (k : t = .ok r → P) : (if c = true then t else e) = .ok r → P := by
+  rw [hc]; exact k
+
+private theorem eite_false_cps {β : Type} {P : Prop} {c : Bool} {t e : Except String β} {r : β}
+    (hc : c = false) (k : e = .ok r → P) : (if c = true then t else e) = .ok r → P := by
+  rw [hc]; exact k
+
+private theorem eite_prop_true_cps {β : Type} {P : Prop} {p : Prop} [Decidable p] {t e : Except String β} {r : β}
+    (hp : p) (k : t = .ok r → P) : (if p then t else e) = .ok r → P := by
+  rw [ite_eq_left hp]; exact k
+
+private theorem eite_prop_false_cps {β : Type} {P : Prop} {p : Prop} [Decidable p] {t e : Except String β} {r : β}
+    (hp : ¬p) (k : e = .ok r → P) : (if p then t else e) = .ok r → P := by
+  rw [ite_eq_right hp]; exact k
+
+private theorem eite_ok_err {β : Type} {c : Bool} {a r : β} {e : String}
+    (h : (if c = true then Except.ok a else Except.error e) = .ok r) : a = r := by
+  cases c with
+  | true => cases h; rfl
+  | false => cases h
+
+private theorem stepTask_neConv {hwx : ByteArray} {info : HwxInfo} {tot tid : Nat}
+    {task : DecodedTask} {st st' : ProgState}
+    (hStep : stepTask hwx info tot tid task st = .ok st')
+    (hCls : (classifyTask task == .neConv) = true) :
+    stepNeConv hwx info tot tid task.writes st = .ok st' := by
+  unfold stepTask at hStep; have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rwa [taskKind_eq_of_beq hCls] at hStep
+
+private theorem stepTask_neView {hwx : ByteArray} {info : HwxInfo} {tot tid : Nat}
+    {task : DecodedTask} {st st' : ProgState}
+    (hStep : stepTask hwx info tot tid task st = .ok st')
+    (hCls : (classifyTask task == .neView) = true) :
+    stepNeView info task.writes st = .ok st' := by
+  unfold stepTask at hStep; have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rwa [taskKind_eq_of_beq hCls] at hStep
+
+private theorem stepTask_neMatmul {hwx : ByteArray} {info : HwxInfo} {tot tid : Nat}
+    {task : DecodedTask} {st st' : ProgState}
+    (hStep : stepTask hwx info tot tid task st = .ok st')
+    (hCls : (classifyTask task == .neMatmul) = true) :
+    stepNeMatmul info tot tid task.writes st = .ok st' := by
+  unfold stepTask at hStep; have ⟨_, hStep⟩ := except_ite_throw_ok hStep; rwa [taskKind_eq_of_beq hCls] at hStep
+
+-- ============================================================================
 -- 1. `forbidOutputSurf = true` Output-Surface Preservation
 -- ============================================================================
 
@@ -94,66 +180,137 @@ private theorem validateDagStep_forbidOut {hwx : ByteArray} {info : HwxInfo} {ou
     (hStep : stepTask hwx info tot tid task st = .ok st')
     (hVal : validateDagStep hwx info out0 tot lastUse nodeIdx tid nd task loc true = .ok loc') :
     st'.outputs = st.outputs := by
-  unfold validateDagStep at hVal
-  (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-  simp only [↓reduceIte] at hVal
-  (try dsimp only [] at hVal); have ⟨hNoOut, hVal⟩ := ex_guard_ok hVal
-  exact (stepTask_validateDagNodeTask hStep hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
+  unfold validateDagStep at hVal; revert hVal
+  refine ebind_drop fun _ => ebind_cps fun ⟨dst, stages⟩ hp =>
+    eite_true_cps rfl (eguard_cps fun hNoOut _ =>
+      (stepTask_validateDagNodeTask hStep hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp))
 
 private theorem validateDagMatCConcatRest_forbidOut {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot : Nat} {loc : LiveLocMap} {outDims : TensorDims}
     {dstTgt : MemTarget} {dstBase : Nat}
     (hNoOut : ∀ sp, dstTgt ≠ .outputSurf out0.sect.addr sp) :
-    ∀ {tid cOff tid' : Nat} {vs : List ValueId} {ds : List TensorDims}
-      {tasks rem : List DecodedTask} {st stEnd : ProgState},
+    ∀ {vs : List ValueId} {ds : List TensorDims} {tasks rem : List DecodedTask}
+      {tid cOff tid' : Nat} {st stEnd : ProgState},
       validateDagMatCConcatRest info out0 loc outDims dstTgt dstBase tid cOff vs ds tasks = .ok (tid', rem) →
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
-      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs
-  | tid, cOff, tid', [], [], tasks, rem, st, stEnd, hVal, hRun => by
-    simp only [validateDagMatCConcatRest, Except.ok.injEq, Prod.mk.injEq] at hVal
-    rcases hVal with ⟨rfl, rfl⟩; exact ⟨st, hRun, rfl⟩
-  | tid, cOff, tid', v :: vs, d :: ds, task :: tasks, rem, st, stEnd, hVal, hRun => by
-    unfold validateDagMatCConcatRest at hVal
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hN, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-    (try dsimp only [] at hVal); have ⟨hEq, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-    have hOut := stepTask_validateDagViewCopy hSt1 hp
-    have hTgt := (memRegionEquiv_elim hEq).1
-    have hOutEq : st1.outputs = st.outputs := hOut.2.1 (fun sp => hTgt ▸ hNoOut sp)
-    rcases validateDagMatCConcatRest_forbidOut hNoOut hVal hRun1 with ⟨st', hRun', hEq'⟩
-    exact ⟨st', hRun', hEq'.trans hOutEq⟩
-  | _, _, _, _ :: _, [], _, _, _, _, hVal, _ => by cases hVal
-  | _, _, _, [], _ :: _, _, _, _, _, hVal, _ => by cases hVal
-  | _, _, _, _ :: _, _ :: _, [], _, _, _, hVal, _ => by cases hVal
+      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  intro vs; induction vs with
+  | nil =>
+    intro ds tasks rem tid cOff tid' st stEnd hVal hRun
+    cases ds with
+    | cons _ _ => unfold validateDagMatCConcatRest at hVal; cases hVal
+    | nil =>
+      simp only [validateDagMatCConcatRest, Except.ok.injEq, Prod.mk.injEq] at hVal
+      rcases hVal with ⟨rfl, rfl⟩; exact ⟨st, hRun, rfl⟩
+  | cons v vs ih =>
+    intro ds tasks rem tid cOff tid' st stEnd hVal hRun
+    cases ds with
+    | nil => unfold validateDagMatCConcatRest at hVal; cases hVal
+    | cons d ds =>
+      cases tasks with
+      | nil => unfold validateDagMatCConcatRest at hVal; cases hVal
+      | cons task tasks =>
+        unfold validateDagMatCConcatRest at hVal; revert hVal
+        refine ebind3_drop fun _ _ _ => ebind_cps fun ⟨dst, stages⟩ hp =>
+          eguard_cps fun hEq => ebind2_drop fun _ _ hNext => ?_
+        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+        have hOutEq : st1.outputs = st.outputs :=
+          (stepTask_validateDagViewCopy hSt1 hp).2.1 (fun sp => (memRegionEquiv_elim hEq).1 ▸ hNoOut sp)
+        rcases ih hNext hRun1 with ⟨st', hRun', hEq'⟩
+        exact ⟨st', hRun', hEq'.trans hOutEq⟩
+
+private theorem validateDagMatCConcat_forbidOut {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot tid nextTid : Nat} {loc : LiveLocMap}
+    {inIds : List ValueId} {inDims : List TensorDims} {outDims : TensorDims}
+    {tasks restTasks : List DecodedTask} {parentReg : MemRegion} {st stEnd : ProgState}
+    (hNoOut : ∀ sp, parentReg.target ≠ .outputSurf out0.sect.addr sp)
+    (hMat : validateDagMatCConcat info out0 loc inIds inDims outDims tid tasks = .ok (parentReg, nextTid, restTasks))
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd) :
+    ∃ st', runTasksFrom hwx info tot nextTid restTasks st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  unfold validateDagMatCConcat at hMat
+  cases inIds with
+  | nil => cases hMat
+  | cons v0 vs =>
+    cases inDims with
+    | nil => cases hMat
+    | cons d0 ds =>
+      cases tasks with
+      | nil => cases hMat
+      | cons task0 tasks0 =>
+        dsimp only at hMat; revert hMat
+        refine ebind3_drop fun _ _ _ => ebind_cps fun ⟨dst0, stages0⟩ hp0 =>
+          ebind4_drop fun _ _ _ _ => ebind_drop fun _ =>
+          ebind_cps fun ⟨nt, rt⟩ hRest hPure => ?_
+        cases hPure
+        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+        have hEq1 : st1.outputs = st.outputs := (stepTask_validateDagViewCopy hSt1 hp0).2.1 hNoOut
+        rcases validateDagMatCConcatRest_forbidOut hNoOut hRest hRun1 with ⟨st2, hRun2, hEq2⟩
+        exact ⟨st2, hRun2, hEq2.trans hEq1⟩
 
 private theorem validateDagMatHwConcatRest_forbidOut {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot : Nat} {loc : LiveLocMap} {outDims : TensorDims}
     {axis : Nat} {dstTgt : MemTarget} {dstBase : Nat}
     (hNoOut : ∀ sp, dstTgt ≠ .outputSurf out0.sect.addr sp) :
-    ∀ {tid axOff tid' : Nat} {vs : List ValueId} {ds : List TensorDims}
-      {tasks rem : List DecodedTask} {st stEnd : ProgState},
+    ∀ {vs : List ValueId} {ds : List TensorDims} {tasks rem : List DecodedTask}
+      {tid axOff tid' : Nat} {st stEnd : ProgState},
       validateDagMatHwConcatRest info out0 loc outDims axis dstTgt dstBase tid axOff vs ds tasks = .ok (tid', rem) →
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
-      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs
-  | tid, axOff, tid', [], [], tasks, rem, st, stEnd, hVal, hRun => by
-    simp only [validateDagMatHwConcatRest, Except.ok.injEq, Prod.mk.injEq] at hVal
-    rcases hVal with ⟨rfl, rfl⟩; exact ⟨st, hRun, rfl⟩
-  | tid, axOff, tid', v :: vs, d :: ds, task :: tasks, rem, st, stEnd, hVal, hRun => by
-    unfold validateDagMatHwConcatRest at hVal
-    (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hN, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-    (try dsimp only [] at hVal); have ⟨hEq, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-    unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls] at hSt1
-    have hOut := stepNeViewCopy_outWriteStep hSt1 hp
-    have hTgt := (memRegionEquiv_elim hEq).1
-    have hOutEq : st1.outputs = st.outputs := hOut.2.1 (fun sp => hTgt ▸ hNoOut sp)
-    rcases validateDagMatHwConcatRest_forbidOut hNoOut hVal hRun1 with ⟨st', hRun', hEq'⟩
-    exact ⟨st', hRun', hEq'.trans hOutEq⟩
-  | _, _, _, _ :: _, [], _, _, _, _, hVal, _ => by cases hVal
-  | _, _, _, [], _ :: _, _, _, _, _, hVal, _ => by cases hVal
-  | _, _, _, _ :: _, _ :: _, [], _, _, _, hVal, _ => by cases hVal
+      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  intro vs; induction vs with
+  | nil =>
+    intro ds tasks rem tid axOff tid' st stEnd hVal hRun
+    cases ds with
+    | cons _ _ => unfold validateDagMatHwConcatRest at hVal; cases hVal
+    | nil =>
+      simp only [validateDagMatHwConcatRest, Except.ok.injEq, Prod.mk.injEq] at hVal
+      rcases hVal with ⟨rfl, rfl⟩; exact ⟨st, hRun, rfl⟩
+  | cons v vs ih =>
+    intro ds tasks rem tid axOff tid' st stEnd hVal hRun
+    cases ds with
+    | nil => unfold validateDagMatHwConcatRest at hVal; cases hVal
+    | cons d ds =>
+      cases tasks with
+      | nil => unfold validateDagMatHwConcatRest at hVal; cases hVal
+      | cons task tasks =>
+        unfold validateDagMatHwConcatRest at hVal; revert hVal
+        refine ebind4_drop fun _ _ _ _ => eguard_cps fun hCls =>
+          ebind_cps fun ⟨dst, stages⟩ hp => eguard_cps fun hEq =>
+          ebind2_drop fun _ _ hNext => ?_
+        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+        have hOutEq : st1.outputs = st.outputs :=
+          (stepNeViewCopy_outWriteStep (stepTask_neView hSt1 hCls) hp).2.1
+            (fun sp => (memRegionEquiv_elim hEq).1 ▸ hNoOut sp)
+        rcases ih hNext hRun1 with ⟨st', hRun', hEq'⟩
+        exact ⟨st', hRun', hEq'.trans hOutEq⟩
+
+private theorem validateDagMatHwConcat_forbidOut {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot tid nextTid axis : Nat} {loc : LiveLocMap}
+    {inIds : List ValueId} {inDims : List TensorDims} {outDims : TensorDims}
+    {tasks restTasks : List DecodedTask} {parentReg : MemRegion} {st stEnd : ProgState}
+    (hNoOut : ∀ sp, parentReg.target ≠ .outputSurf out0.sect.addr sp)
+    (hMat : validateDagMatHwConcat info out0 loc inIds inDims outDims axis tid tasks = .ok (parentReg, nextTid, restTasks))
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd) :
+    ∃ st', runTasksFrom hwx info tot nextTid restTasks st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  unfold validateDagMatHwConcat at hMat
+  cases inIds with
+  | nil => cases hMat
+  | cons v0 vs =>
+    cases inDims with
+    | nil => cases hMat
+    | cons d0 ds =>
+      cases tasks with
+      | nil => cases hMat
+      | cons task0 tasks0 =>
+        dsimp only at hMat; revert hMat
+        refine ebind4_drop fun _ _ _ _ => eguard_cps fun hCls0 =>
+          ebind_cps fun ⟨dst0, stages0⟩ hp0 => ebind4_drop fun _ _ _ _ =>
+          ebind2_drop fun _ _ => ebind_cps fun ⟨nt, rt⟩ hRest hPure => ?_
+        cases hPure
+        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+        have hEq1 : st1.outputs = st.outputs :=
+          (stepNeViewCopy_outWriteStep (stepTask_neView hSt1 hCls0) hp0).2.1 hNoOut
+        rcases validateDagMatHwConcatRest_forbidOut hNoOut hRest hRun1 with ⟨st2, hRun2, hEq2⟩
+        exact ⟨st2, hRun2, hEq2.trans hEq1⟩
 
 private theorem collectSokConvSlices_forbidOut {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot : Nat} {inDims outDims : TensorDims}
@@ -165,31 +322,32 @@ private theorem collectSokConvSlices_forbidOut {hwx : ByteArray} {info : HwxInfo
       collectSokConvSlices hwx info out0 tot inDims outDims kh kw sy sx pt pl weights bias? act
         srcReg baseLoc cOff tid tasks acc sliceLoc true = .ok (slices, tid', rem) →
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
-      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs
-  | tasks, cOff, tid, tid', acc, slices, sliceLoc, rem, st, stEnd, hVal, hRun => by
+      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  intro tasks; induction tasks with
+  | nil =>
+    intro cOff tid tid' acc slices sliceLoc rem st stEnd hVal hRun
     unfold collectSokConvSlices at hVal
     by_cases hge : cOff ≥ outDims.c
-    · simp only [hge, ↓reduceIte] at hVal
-      split at hVal
-      · cases hVal; exact ⟨st, hRun, rfl⟩
-      · cases hVal
-    · simp only [hge, ↓reduceIte] at hVal
-      cases tasks with
-      | nil => cases hVal
-      | cons task rest =>
-        dsimp only at hVal
-        (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-        (try dsimp only [] at hVal); have ⟨dims, _hDims, hVal⟩ := except_bind_ok hVal; rcases dims with ⟨_, _, _, dc, _, _⟩
-        (try dsimp only [] at hVal); have ⟨_hDc, hVal⟩ := ex_guard_ok hVal
-        (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-        (try dsimp only [] at hVal); have ⟨hNoOut, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-        unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls] at hSt1
-        have hOutEq : st1.outputs = st.outputs :=
-          (stepNeConv_outWriteStep hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
-        rcases collectSokConvSlices_forbidOut hVal hRun1 with ⟨st', hRun', hEq'⟩
-        exact ⟨st', hRun', hEq'.trans hOutEq⟩
-termination_by tasks => tasks.length
+    · revert hVal; refine eite_prop_true_cps hge fun hVal => ?_
+      cases eite_ok_err hVal; exact ⟨st, hRun, rfl⟩
+    · revert hVal; refine eite_prop_false_cps hge fun hVal => ?_; cases hVal
+  | cons task rest ih =>
+    intro cOff tid tid' acc slices sliceLoc rem st stEnd hVal hRun
+    unfold collectSokConvSlices at hVal
+    by_cases hge : cOff ≥ outDims.c
+    · revert hVal; refine eite_prop_true_cps hge fun hVal => ?_
+      cases eite_ok_err hVal; exact ⟨st, hRun, rfl⟩
+    · revert hVal; refine eite_prop_false_cps hge ?_
+      dsimp only
+      refine ebind_drop fun _ => eguard_cps fun hCls =>
+        ebind2_drop fun _ _ => ebind_cps fun ⟨dst, stages⟩ hp =>
+        eguard_cps fun hNoOut => ebind2_drop fun _ _ hNext => ?_
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      have hOutEq : st1.outputs = st.outputs :=
+        (stepNeConv_outWriteStep (stepTask_neConv hSt1 hCls) hp).2.1
+          (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
+      rcases ih hNext hRun1 with ⟨st', hRun', hEq'⟩
+      exact ⟨st', hRun', hEq'.trans hOutEq⟩
 
 private theorem collectSokQuantConvSlices_forbidOut {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot : Nat} {inDims outDims : TensorDims}
@@ -201,101 +359,175 @@ private theorem collectSokQuantConvSlices_forbidOut {hwx : ByteArray} {info : Hw
       collectSokQuantConvSlices hwx info out0 tot inDims outDims kh kw pt pl qWeights bias? forcedBShift? act
         srcReg baseLoc cOff tid tasks acc sliceLoc true = .ok (slices, tid', rem) →
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
-      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs
-  | tasks, cOff, tid, tid', acc, slices, sliceLoc, rem, st, stEnd, hVal, hRun => by
+      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  intro tasks; induction tasks with
+  | nil =>
+    intro cOff tid tid' acc slices sliceLoc rem st stEnd hVal hRun
     unfold collectSokQuantConvSlices at hVal
     by_cases hge : cOff ≥ outDims.c
-    · simp only [hge, ↓reduceIte] at hVal
-      split at hVal
-      · cases hVal; exact ⟨st, hRun, rfl⟩
-      · cases hVal
-    · simp only [hge, ↓reduceIte] at hVal
-      cases tasks with
-      | nil => cases hVal
-      | cons task rest =>
-        dsimp only at hVal
-        (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-        (try dsimp only [] at hVal); have ⟨dims, _hDims, hVal⟩ := except_bind_ok hVal; rcases dims with ⟨_, _, _, dc, _, _⟩
-        (try dsimp only [] at hVal); have ⟨_hDc, hVal⟩ := ex_guard_ok hVal
-        (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-        (try dsimp only [] at hVal); have ⟨hNoOut, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-        unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls] at hSt1
-        have hOutEq : st1.outputs = st.outputs :=
-          (stepNeConvQuant_outWriteStep hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
-        rcases collectSokQuantConvSlices_forbidOut hVal hRun1 with ⟨st', hRun', hEq'⟩
-        exact ⟨st', hRun', hEq'.trans hOutEq⟩
-termination_by tasks => tasks.length
+    · revert hVal; refine eite_prop_true_cps hge fun hVal => ?_
+      cases eite_ok_err hVal; exact ⟨st, hRun, rfl⟩
+    · revert hVal; refine eite_prop_false_cps hge fun hVal => ?_; cases hVal
+  | cons task rest ih =>
+    intro cOff tid tid' acc slices sliceLoc rem st stEnd hVal hRun
+    unfold collectSokQuantConvSlices at hVal
+    by_cases hge : cOff ≥ outDims.c
+    · revert hVal; refine eite_prop_true_cps hge fun hVal => ?_
+      cases eite_ok_err hVal; exact ⟨st, hRun, rfl⟩
+    · revert hVal; refine eite_prop_false_cps hge ?_
+      dsimp only
+      refine ebind_drop fun _ => eguard_cps fun hCls =>
+        ebind2_drop fun _ _ => ebind_cps fun ⟨dst, stages⟩ hp =>
+        eguard_cps fun hNoOut => ebind2_drop fun _ _ hNext => ?_
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      have hOutEq : st1.outputs = st.outputs :=
+        (stepNeConvQuant_outWriteStep (stepTask_neConv hSt1 hCls) hp).2.1
+          (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
+      rcases ih hNext hRun1 with ⟨st', hRun', hEq'⟩
+      exact ⟨st', hRun', hEq'.trans hOutEq⟩
 
 private theorem validateSokMatCopiesRest_forbidOut {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot : Nat} {baseLoc : LiveLocMap} {outDims : TensorDims}
     {parentTgt : MemTarget} {parentBase : Nat} :
-    ∀ {tid tid' : Nat} {slices : List (MemRegion × TensorDims × Nat)}
-      {tasks rem : List DecodedTask} {st stEnd : ProgState},
+    ∀ {slices : List (MemRegion × TensorDims × Nat)} {tasks rem : List DecodedTask}
+      {tid tid' : Nat} {st stEnd : ProgState},
       validateSokMatCopiesRest info out0 baseLoc outDims parentTgt parentBase tid slices tasks true = .ok (tid', rem) →
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
-      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs
-  | tid, tid', [], tasks, rem, st, stEnd, hVal, hRun => by
+      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  intro slices; induction slices with
+  | nil =>
+    intro tasks rem tid tid' st stEnd hVal hRun
     simp only [validateSokMatCopiesRest, Except.ok.injEq, Prod.mk.injEq] at hVal
     rcases hVal with ⟨rfl, rfl⟩; exact ⟨st, hRun, rfl⟩
-  | tid, tid', (srcReg, d, c0) :: restSlices, task :: restTasks, rem, st, stEnd, hVal, hRun => by
-    unfold validateSokMatCopiesRest at hVal
-    (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-    simp only [↓reduceIte] at hVal
-    (try dsimp only [] at hVal); have ⟨hNoOut, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hEq, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-    have hOutEq : st1.outputs = st.outputs :=
-      (stepTask_validateDagViewCopy hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
-    rcases validateSokMatCopiesRest_forbidOut hVal hRun1 with ⟨st', hRun', hEq'⟩
-    exact ⟨st', hRun', hEq'.trans hOutEq⟩
-  | _, _, _ :: _, [], _, _, _, hVal, _ => by cases hVal
+  | cons sl restSlices ih =>
+    rcases sl with ⟨srcReg, d, c0⟩
+    intro tasks rem tid tid' st stEnd hVal hRun
+    cases tasks with
+    | nil => unfold validateSokMatCopiesRest at hVal; cases hVal
+    | cons task restTasks =>
+      unfold validateSokMatCopiesRest at hVal; revert hVal
+      refine ebind_cps fun ⟨dst, stages⟩ hp => eite_true_cps rfl
+        (eguard_cps fun hNoOut => ebind3_drop fun _ _ _ hNext => ?_)
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      have hOutEq : st1.outputs = st.outputs :=
+        (stepTask_validateDagViewCopy hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
+      rcases ih hNext hRun1 with ⟨st', hRun', hEq'⟩
+      exact ⟨st', hRun', hEq'.trans hOutEq⟩
+
+private theorem validateSokMatCopies_forbidOut {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot tid afterJoinId : Nat} {baseLoc : LiveLocMap} {outDims : TensorDims}
+    {slices : List (MemRegion × TensorDims × Nat)} {tasks afterJoinTasks : List DecodedTask}
+    {parentReg : MemRegion} {st stEnd : ProgState}
+    (hMat : validateSokMatCopies info out0 baseLoc outDims slices tid tasks true = .ok (parentReg, afterJoinId, afterJoinTasks))
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd) :
+    ∃ st', runTasksFrom hwx info tot afterJoinId afterJoinTasks st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  unfold validateSokMatCopies at hMat
+  cases slices with
+  | nil => cases hMat
+  | cons sl0 restSl =>
+    rcases sl0 with ⟨srcReg0, d0, c0⟩
+    cases tasks with
+    | nil => cases hMat
+    | cons t0 rt0 =>
+      dsimp only at hMat; revert hMat
+      refine ebind_drop fun _ => ebind_cps fun ⟨dst0, stages0⟩ hp0 =>
+        eite_true_cps rfl (eguard_cps fun hNoOut0 => ebind4_drop fun _ _ _ _ =>
+        ebind_drop fun _ => ebind_cps fun ⟨nt, rt⟩ hRest hPure => ?_)
+      cases hPure
+      rcases ex_stepTask_split hRun with ⟨st2, hSt2, hRun2⟩
+      have hEq2 : st2.outputs = st.outputs :=
+        (stepTask_validateDagViewCopy hSt2 hp0).2.1 (fun sp => noOut_of_guard hNoOut0 out0.sect.addr sp)
+      rcases validateSokMatCopiesRest_forbidOut hRest hRun2 with ⟨st3, hRun3, hEq3⟩
+      exact ⟨st3, hRun3, hEq3.trans hEq2⟩
 
 theorem validateDagNeMatmulRaw_base64 {info : HwxInfo} {out0 : ValidatedSurface}
     {tot tid heads mi k n m0 totalM : Nat} {ws : Array DecodedWrite} {scaleBits : UInt16}
     {aReg bReg : MemRegion} {dst : NeMatmulDstPort} {stages : List L2Range}
     (hVal : validateDagNeMatmulRaw info out0 tot tid ws heads mi k n m0 totalM scaleBits aReg bReg = .ok (dst, stages)) :
     dst.base % 64 = 0 := by
-  unfold validateDagNeMatmulRaw at hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hSc, hVal⟩ := ex_guard_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨src, _hSrc, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨dstV, hDst, hVal⟩ := except_bind_ok hVal
-  (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-  cases hL2 : src.isL2 <;> simp only [hL2, Bool.false_eq_true, ↓reduceIte] at hVal
-  · (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
-    exact (decodeNeMatmulDstPort_props hDst).1.1
-  · (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; cases hVal
-    exact (decodeNeMatmulDstPort_props hDst).1.1
+  unfold validateDagNeMatmulRaw at hVal; revert hVal
+  refine ebind4_drop fun _ _ _ _ => ebind4_drop fun _ _ _ _ =>
+    ebind_drop fun src => ebind_cps fun dstV hDst =>
+    ebind3_drop fun _ _ _ hTail => ?_
+  cases hL2 : src.isL2
+  · revert hTail; refine eite_false_cps hL2 (ebind4_drop fun _ _ _ _ => ebind4_drop fun _ _ _ _ hPure => ?_)
+    cases hPure; exact (decodeNeMatmulDstPort_props hDst).1.1
+  · revert hTail; refine eite_true_cps hL2 (ebind4_drop fun _ _ _ _ => ebind2_drop fun _ _ hPure => ?_)
+    cases hPure; exact (decodeNeMatmulDstPort_props hDst).1.1
 
 private theorem validateMatmulSlicesRest_forbidOut {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot heads k n totalM : Nat} {scaleBits : UInt16}
     {aReg bReg : MemRegion} {loc : LiveLocMap} {parentTgt : MemTarget} {parentBase : Nat}
     (hBase64 : parentBase % 64 = 0)
     (hNoOut : ∀ sp, parentTgt ≠ .outputSurf out0.sect.addr sp) :
-    ∀ {tid tid' : Nat} {slices : List (ValueId × Nat × Nat)}
-      {tasks rem : List DecodedTask} {st stEnd : ProgState},
+    ∀ {slices : List (ValueId × Nat × Nat)} {tasks rem : List DecodedTask}
+      {tid tid' : Nat} {st stEnd : ProgState},
       (∀ s ∈ slices, s.2.1 + s.2.2 ≤ totalM) →
       validateMatmulSlicesRest info out0 tot heads k n totalM scaleBits aReg bReg loc parentTgt
         parentBase (alignUp (2 * n) 64) tid slices tasks = .ok (tid', rem) →
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
-      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs
-  | tid, tid', [], tasks, rem, st, stEnd, _, hVal, hRun => by
+      ∃ st', runTasksFrom hwx info tot tid' rem st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  intro slices; induction slices with
+  | nil =>
+    intro tasks rem tid tid' st stEnd _ hVal hRun
     simp only [validateMatmulSlicesRest, Except.ok.injEq, Prod.mk.injEq] at hVal
     rcases hVal with ⟨rfl, rfl⟩; exact ⟨st, hRun, rfl⟩
-  | tid, tid', (sid, m0, mi) :: restSlices, task :: restTasks, rem, st, stEnd, hBnd, hVal, hRun => by
-    unfold validateMatmulSlicesRest at hVal
-    (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-    (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-    (try dsimp only [] at hVal); have ⟨hG, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hG
-    rcases hG with ⟨⟨⟨⟨hDma, hTgt⟩, hBase⟩, hmSt⟩, hnSt⟩
-    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-    unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls] at hSt1
-    have hSl := stepNeMatmul_slice_clean hSt1 hp (hBnd (sid, m0, mi) List.mem_cons_self)
-      hDma (memTarget_eq_of_beq hTgt) hBase hBase64 hmSt hnSt
-    have hOutEq : st1.outputs = st.outputs := hSl.2.2.2.1 hNoOut
-    rcases validateMatmulSlicesRest_forbidOut hBase64 hNoOut (fun s hs => hBnd s (List.mem_cons_of_mem _ hs))
-      hVal hRun1 with ⟨st', hRun', hEq'⟩
-    exact ⟨st', hRun', hEq'.trans hOutEq⟩
-  | _, _, _ :: _, [], _, _, _, _, hVal, _ => by cases hVal
+  | cons sl restSlices ih =>
+    rcases sl with ⟨sid, m0, mi⟩
+    intro tasks rem tid tid' st stEnd hBnd hVal hRun
+    cases tasks with
+    | nil => unfold validateMatmulSlicesRest at hVal; cases hVal
+    | cons task restTasks =>
+      unfold validateMatmulSlicesRest at hVal; revert hVal
+      refine ebind_drop fun _ => eguard_cps fun hCls =>
+        ebind_cps fun ⟨dst, stages⟩ hp => eguard_cps fun hG =>
+        ebind_drop fun _ hNext => ?_
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hG
+      rcases hG with ⟨⟨⟨⟨hDma, hTgt⟩, hBase⟩, hmSt⟩, hnSt⟩
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      have hSl := stepNeMatmul_slice_clean (stepTask_neMatmul hSt1 hCls) hp
+        (hBnd (sid, m0, mi) List.mem_cons_self)
+        hDma (memTarget_eq_of_beq hTgt) hBase hBase64 hmSt hnSt
+      have hOutEq : st1.outputs = st.outputs := hSl.2.2.2.1 hNoOut
+      rcases ih (fun s hs => hBnd s (List.mem_cons_of_mem _ hs)) hNext hRun1 with ⟨st', hRun', hEq'⟩
+      exact ⟨st', hRun', hEq'.trans hOutEq⟩
+
+private theorem validateMatmulSlices_forbidOut {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot heads k n totalM tid nextTid : Nat} {scaleBits : UInt16}
+    {aReg bReg : MemRegion} {loc : LiveLocMap}
+    {slices : List (ValueId × Nat × Nat)} {tasks remTasks : List DecodedTask}
+    {parentReg : MemRegion} {st stEnd : ProgState}
+    (hSlBnd : ∀ s ∈ slices, s.2.1 + s.2.2 ≤ totalM)
+    (hMs : validateMatmulSlices info out0 tot heads k n totalM scaleBits aReg bReg loc tid slices tasks true =
+      .ok (parentReg, nextTid, remTasks))
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd) :
+    ∃ st', runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd ∧ st'.outputs = st.outputs := by
+  unfold validateMatmulSlices at hMs
+  cases slices with
+  | nil => cases hMs
+  | cons sl0 restSl =>
+    rcases sl0 with ⟨s0Id, sm0, smi⟩
+    cases tasks with
+    | nil => cases hMs
+    | cons task0 restTasks =>
+      dsimp only at hMs; revert hMs
+      refine eguard_cps fun hm00 => ebind_drop fun _ => eguard_cps fun hCls =>
+        ebind_cps fun ⟨dst0, stages0⟩ hp0 => eguard_cps fun hDma0 =>
+        eite_true_cps rfl (eguard_cps fun hNoOut0 => eguard_cps fun hSt0 =>
+        ebind2_drop fun _ _ => ebind_cps fun ⟨nt, rt⟩ hRest hPure => ?_)
+      cases hPure
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hm00 hDma0 hSt0
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      have hBase64 := validateDagNeMatmulRaw_base64 hp0
+      have hNoOut' : ∀ sp, dst0.target ≠ .outputSurf out0.sect.addr sp :=
+        fun sp => noOut_of_guard hNoOut0 out0.sect.addr sp
+      have hSl0 := stepNeMatmul_slice_clean (stepTask_neMatmul hSt1 hCls) hp0
+        (by rw [← hm00]; exact hSlBnd (s0Id, sm0, smi) List.mem_cons_self)
+        hDma0.1 rfl (by simp) hBase64 hSt0.1 hSt0.2
+      have hEq1 : st1.outputs = st.outputs := hSl0.2.2.2.1 hNoOut'
+      rcases validateMatmulSlicesRest_forbidOut hBase64 hNoOut'
+        (fun s hs => hSlBnd s (List.mem_cons_of_mem _ hs)) hRest hRun1 with ⟨st2, hRun2, hEq2⟩
+      exact ⟨st2, hRun2, hEq2.trans hEq1⟩
 
 theorem splitMatmulSliceGroup_props {aId bId : ValueId} {heads k n totalM : Nat} {scaleBits : UInt16} :
     ∀ {expM0 : Nat} {acc : List (ValueId × Nat × Nat)} {nds remNds : List DagAneNode}
@@ -325,7 +557,7 @@ theorem splitMatmulSliceGroup_props {aId bId : ValueId} {heads k n totalM : Nat}
             by_cases hlt : x < expM0
             · rcases hAccCov x hlt with ⟨s, hs, h1, h2⟩
               exact ⟨s, List.mem_cons_of_mem _ hs, h1, h2⟩
-            · exact ⟨(sOutId, expM0, mi), List.mem_cons_self, by dsimp only; omega, by dsimp only; omega⟩)
+            · exact ⟨(sOutId, expM0, mi), List.mem_cons_self, Nat.le_of_not_lt hlt, hx⟩)
           hSplit with ⟨hB, hC, hV⟩
         exact ⟨hB, hC, fun env envEnd hNV => hV _ envEnd hNV.2⟩
       · cases hSplit
@@ -345,6 +577,335 @@ theorem splitMatmulSliceGroup_props {aId bId : ValueId} {heads k n totalM : Nat}
       · cases hSplit
     | _ => simp [splitMatmulSliceGroup] at hSplit
 
+-- ============================================================================
+-- 2. Per-Branch Helpers for `validateDagStepsWithCont_forbidOutputSurf`
+-- ============================================================================
+
+private theorem step_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {nd : DagAneNode} {restNds : List DagAneNode} {tasks : List DecodedTask}
+    {loc : LiveLocMap} {st stEnd : ProgState} {errMsg : String}
+    (hVal : (match tasks with
+      | task :: restTasks => do
+        let loc' ← validateDagStep hwx info out0 tot lastUse nodeIdx tid nd task loc true
+        validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) (tid + 1) restNds restTasks loc' true
+      | [] => .error errMsg) = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ loc' restTasks st1,
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) (tid + 1) restNds restTasks loc' true = .ok r →
+      runTasksFrom hwx info tot (tid + 1) restTasks st1 = .ok stEnd →
+      st1.outputs = st.outputs → P) : P := by
+  cases tasks with
+  | nil => cases hVal
+  | cons task restTasks =>
+    revert hVal; refine ebind_cps fun loc' hStepVal hNext => ?_
+    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+    exact hRec loc' restTasks st1 hNext hRun1 (validateDagStep_forbidOut hSt1 hStepVal)
+
+private theorem sokFinish_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid afterConvId : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {outId : ValueId} {outDims : TensorDims} {restNds : List DagAneNode}
+    {slices : List (MemRegion × TensorDims × Nat)} {afterConvTasks : List DecodedTask}
+    {loc : LiveLocMap} {st st1 stEnd : ProgState}
+    (hVal : (match (do
+        let parentReg ← checkSokZeroCopy outDims tid slices
+        validateDagStepsWithCont hwx info out0 tot lastUse finish
+          (nodeIdx + 1) afterConvId restNds afterConvTasks
+          ((outId, parentReg, outDims, true) :: loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx) true) with
+      | Except.ok r => Except.ok r
+      | Except.error _ => do
+        let (parentReg, afterJoinId, afterJoinTasks) ←
+          validateSokMatCopies info out0 (loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx)
+            outDims slices afterConvId afterConvTasks true
+        validateDagStepsWithCont hwx info out0 tot lastUse finish
+          (nodeIdx + 1) afterJoinId restNds afterJoinTasks
+          ((outId, parentReg, outDims, true) :: loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx) true) = .ok r)
+    (hRun1 : runTasksFrom hwx info tot afterConvId afterConvTasks st1 = .ok stEnd)
+    (hEq1 : st1.outputs = st.outputs)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  revert hVal; refine ematch_ok_or (ebind_drop fun parentReg hNext =>
+    hRec afterConvId afterConvTasks _ st1 hNext hRun1 hEq1)
+    (ebind_cps fun ⟨parentReg, afterJoinId, afterJoinTasks⟩ hMat hNext => ?_)
+  rcases validateSokMatCopies_forbidOut hMat hRun1 with ⟨st3, hRun3, hEq3⟩
+  exact hRec afterJoinId afterJoinTasks _ st3 hNext hRun3 (hEq3.trans hEq1)
+
+private theorem matHw_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid axis : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inIds : List ValueId} {outId : ValueId} {inDims : List TensorDims} {outDims : TensorDims}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hMV : (do
+      let (parentReg, nextTaskId, restTasks) ←
+        validateDagMatHwConcat info out0 loc inIds inDims outDims axis tid tasks
+      if true then
+        guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
+          s!"DAG validator (task {tid}): hwConcat output surface destination forbidden in this context"
+      let pruned := loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx
+      validateDagStepsWithCont hwx info out0 tot lastUse finish
+        (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned) true) = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  revert hMV; refine ebind_cps fun ⟨parentReg, nextTid, restTasks⟩ hMat =>
+    eite_true_cps rfl (eguard_cps fun hNoOut hNext => ?_)
+  rcases validateDagMatHwConcat_forbidOut (fun sp => noOut_of_guard hNoOut out0.sect.addr sp) hMat hRun with
+    ⟨st2, hRun2, hEq2⟩
+  exact hRec nextTid restTasks _ st2 hNext hRun2 hEq2
+
+private theorem branch_cSlice_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid cStart : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inId outId : ValueId} {inDims outDims : TensorDims}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.cSlice inId outId inDims outDims cStart :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal; revert hVal
+  refine ematch_ok_or (ebind2_drop fun _ _ hMat => ?_)
+    (ebind_drop fun _ hNext => hRec tid tasks _ st hNext hRun rfl)
+  cases tasks with
+  | nil => cases hMat
+  | cons task restTasks =>
+    revert hMat; refine ebind_cps fun ⟨dst, stages⟩ hp =>
+      eite_true_cps rfl (eguard_cps fun hNoOut => ebind2_drop fun _ _ hNext => ?_)
+    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+    exact hRec (tid + 1) restTasks _ st1 hNext hRun1
+      ((stepTask_validateDagViewCopy hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp))
+
+private theorem branch_cConcat_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inIds : List ValueId} {outId : ValueId} {inDims : List TensorDims} {outDims : TensorDims}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.cConcat inIds outId inDims outDims :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal; revert hVal
+  refine ematch_ok_or (ebind_drop fun _ hNext => hRec tid tasks _ st hNext hRun rfl)
+    (ebind_cps fun ⟨parentReg, nextTid, restTasks⟩ hMat =>
+      eite_true_cps rfl (eguard_cps fun hNoOut hNext => ?_))
+  rcases validateDagMatCConcat_forbidOut (fun sp => noOut_of_guard hNoOut out0.sect.addr sp) hMat hRun with
+    ⟨st2, hRun2, hEq2⟩
+  exact hRec nextTid restTasks _ st2 hNext hRun2 hEq2
+
+private theorem branch_hwConcat_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid axis : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inIds : List ValueId} {outId : ValueId} {inDims : List TensorDims} {outDims : TensorDims}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.hwConcat inIds outId inDims outDims axis :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+  cases hAx3 : (axis == 3)
+  · revert hVal; exact eite_false_cps hAx3 fun hMV => matHw_forbidOut hMV hRun hRec
+  · revert hVal; exact eite_true_cps hAx3 (ematch_ok_or
+      (ebind_drop fun _ hNext => hRec tid tasks _ st hNext hRun rfl)
+      (fun hMV => matHw_forbidOut hMV hRun hRec))
+
+private theorem branch_transpose_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inId outId : ValueId} {inDims outDims : TensorDims} {perm : Array Nat}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.transpose inId outId inDims outDims perm :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+  cases tasks with
+  | nil => cases hVal
+  | cons task restTasks =>
+    revert hVal; refine ebind4_drop fun _ _ _ _ => eguard_cps fun hCls =>
+      ebind_cps fun ⟨dst, stages⟩ hp => eite_true_cps rfl
+      (eguard_cps fun hNoOut => ebind2_drop fun _ _ hNext => ?_)
+    rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+    exact hRec (tid + 1) restTasks _ st1 hNext hRun1
+      ((stepTranspose_outWriteStep (stepTask_neView hSt1 hCls) hp).2.1
+        (fun sp => noOut_of_guard hNoOut out0.sect.addr sp))
+
+private theorem branch_neConv_dense_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid kh kw sy sx pt pl : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inId outId : ValueId} {inDims outDims : TensorDims}
+    {weights : Array UInt16} {bias? : Option (Array UInt16)} {act : ConvActDesc}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.neConv inId outId inDims outDims kh kw sy sx pt pl false weights bias? act 1 1 false :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+  cases tasks with
+  | nil => cases hVal
+  | cons task0 rest0 =>
+    dsimp only at hVal; revert hVal
+    refine ebind_drop fun _ => ebind_drop fun ⟨_, _, _, dc0, _, _⟩ hBranch => ?_
+    cases hdc : (dc0 == outDims.c)
+    · revert hBranch; refine eite_false_cps hdc (ebind2_drop fun _ _ =>
+        ebind_cps fun ⟨slices, afterConvId, afterConvTasks⟩ hSok hTail => ?_)
+      dsimp only at hTail
+      rcases collectSokConvSlices_forbidOut hSok hRun with ⟨st1, hRun1, hEq1⟩
+      exact sokFinish_forbidOut hTail hRun1 hEq1 hRec
+    · revert hBranch; refine eite_true_cps hdc (ebind_cps fun loc' hStepVal hNext => ?_)
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      exact hRec (tid + 1) rest0 loc' st1 hNext hRun1 (validateDagStep_forbidOut hSt1 hStepVal)
+
+private theorem sokQuantTail_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid kh kw pt pl : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {outId : ValueId} {inDims outDims : TensorDims}
+    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {forcedBShift? : Option Nat}
+    {act : ConvActDesc} {srcReg : MemRegion}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : (do
+      let cs ←
+        collectSokQuantConvSlices hwx info out0 tot inDims outDims kh kw pt pl
+          qWeights bias? forcedBShift? act srcReg loc 0 tid tasks [] [] true
+      match (do
+          let parentReg ← checkSokZeroCopy outDims tid cs.1
+          validateDagStepsWithCont hwx info out0 tot lastUse finish
+            (nodeIdx + 1) cs.2.1 restNds cs.2.2
+            ((outId, parentReg, outDims, true) :: loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx) true) with
+      | Except.ok r => Except.ok r
+      | Except.error _ => do
+        let mj ←
+          validateSokMatCopies info out0 (loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx)
+            outDims cs.1 cs.2.1 cs.2.2 true
+        validateDagStepsWithCont hwx info out0 tot lastUse finish
+          (nodeIdx + 1) mj.2.1 restNds mj.2.2
+          ((outId, mj.1, outDims, true) :: loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx) true) = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  revert hVal; refine ebind_cps fun ⟨slices, afterConvId, afterConvTasks⟩ hSok hTail => ?_
+  dsimp only at hTail
+  rcases collectSokQuantConvSlices_forbidOut hSok hRun with ⟨st1, hRun1, hEq1⟩
+  exact sokFinish_forbidOut hTail hRun1 hEq1 hRec
+
+private theorem branch_neConvQuant_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid kh kw pt pl : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inId outId : ValueId} {inDims outDims : TensorDims}
+    {qWeights : QuantConvWeights} {bias? : Option (Array UInt16)} {act : ConvActDesc}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+  cases tasks with
+  | nil => cases hVal
+  | cons task0 rest0 =>
+    dsimp only at hVal; revert hVal
+    refine ebind_drop fun _ => ebind_drop fun ⟨_, _, _, dc0, _, _⟩ hBranch => ?_
+    cases hdc : (dc0 == outDims.c)
+    · revert hBranch; refine eite_false_cps hdc (ebind2_drop fun pSrc _ hQ => ?_)
+      cases qWeights with
+      | pal _ _ _ => dsimp only at hQ; exact ebind_drop (fun _ hT => sokQuantTail_forbidOut hT hRun hRec) hQ
+      | int _ _ _ _ _ _ =>
+        cases bias? with
+        | none => dsimp only at hQ; exact ebind_drop (fun _ hT => sokQuantTail_forbidOut hT hRun hRec) hQ
+        | some _ => dsimp only at hQ; exact ebind2_drop (fun _ _ hT => sokQuantTail_forbidOut hT hRun hRec) hQ
+    · revert hBranch; refine eite_true_cps hdc (ebind_cps fun loc' hStepVal hNext => ?_)
+      rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
+      exact hRec (tid + 1) rest0 loc' st1 hNext hRun1 (validateDagStep_forbidOut hSt1 hStepVal)
+
+private theorem branch_neMatmul_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid heads m k n m0 totalM : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {aId bId outId : ValueId} {scaleBits : UInt16}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.neMatmul aId bId outId heads m k n m0 totalM scaleBits :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextNodeIdx nextTid remNds remTasks loc' st',
+      remNds.length < (DagAneNode.neMatmul aId bId outId heads m k n m0 totalM scaleBits :: restNds).length →
+      validateDagStepsWithCont hwx info out0 tot lastUse finish nextNodeIdx nextTid remNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+  cases hSgl : (m == totalM && m0 == 0)
+  · revert hVal; refine eite_false_cps hSgl fun hVal => ?_
+    cases hSplit : splitMatmulSliceGroup aId bId heads k n totalM scaleBits 0 []
+        (.neMatmul aId bId outId heads m k n m0 totalM scaleBits :: restNds) with
+    | none => rw [hSplit] at hVal; cases hVal
+    | some grp =>
+      rcases grp with ⟨slices, joinOutId, remNds⟩
+      rw [hSplit] at hVal; dsimp only at hVal
+      have hlt : remNds.length < (DagAneNode.neMatmul aId bId outId heads m k n m0 totalM scaleBits :: restNds).length :=
+        splitMatmulSliceGroup_lt aId bId heads k n totalM scaleBits hSplit
+      revert hVal; refine ebind4_drop fun _ _ _ _ =>
+        ebind_cps fun ⟨parentReg, nextTid, remTasks⟩ hMs hNext => ?_
+      have hSlBnd : ∀ s ∈ slices, s.2.1 + s.2.2 ≤ totalM :=
+        (splitMatmulSliceGroup_props (fun _ h => by cases h) (fun _ h => by omega) hSplit).1
+      rcases validateMatmulSlices_forbidOut hSlBnd hMs hRun with ⟨st2, hRun2, hEq2⟩
+      exact hRec (nodeIdx + slices.length + 1) nextTid remNds remTasks _ st2 hlt hNext hRun2 hEq2
+  · revert hVal; refine eite_true_cps hSgl fun hVal => ?_
+    exact step_forbidOut hVal hRun fun loc' restTasks st1 hNext hRun1 hEq1 =>
+      hRec (nodeIdx + 1) (tid + 1) restNds restTasks loc' st1 (Nat.lt_succ_self _) hNext hRun1 hEq1
+
+private theorem branch_reshape_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inId outId : ValueId} {inDims outDims : TensorDims} {applyNorm : Bool}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.reshape inId outId inDims outDims applyNorm :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal; revert hVal
+  exact ematch_ok_or (ebind_drop fun _ hNext => hRec tid tasks _ st hNext hRun rfl)
+    (fun hSt => step_forbidOut hSt hRun fun loc' rt st1 hN hR hE => hRec (tid + 1) rt loc' st1 hN hR hE)
+
+private theorem branch_slice4D_forbidOut {α : Type} {hwx : ByteArray} {info : HwxInfo}
+    {out0 : ValidatedSurface} {tot nodeIdx tid c0 h0 w0 cStep hStep' : Nat} {lastUse : ValueId → Nat}
+    {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop}
+    {inId outId : ValueId} {inDims outDims : TensorDims}
+    {restNds : List DagAneNode} {tasks : List DecodedTask} {loc : LiveLocMap} {st stEnd : ProgState}
+    (hVal : validateDagStepsWithCont hwx info out0 tot lastUse finish nodeIdx tid
+      (.slice4D inId outId inDims outDims c0 h0 w0 cStep hStep' :: restNds) tasks loc true = .ok r)
+    (hRun : runTasksFrom hwx info tot tid tasks st = .ok stEnd)
+    (hRec : ∀ nextTid remTasks loc' st',
+      validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+      runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+      st'.outputs = st.outputs → P) : P := by
+  unfold validateDagStepsWithCont at hVal; dsimp only at hVal; revert hVal
+  exact ematch_ok_or (ebind_drop fun _ hNext => hRec tid tasks _ st hNext hRun rfl)
+    (fun hSt => step_forbidOut hSt hRun fun loc' rt st1 hN hR hE => hRec (tid + 1) rt loc' st1 hN hR hE)
+
 theorem validateDagStepsWithCont_forbidOutputSurf {α : Type} {hwx : ByteArray} {info : HwxInfo}
     {out0 : ValidatedSurface} {tot : Nat} {lastUse : ValueId → Nat}
     {finish : Nat → List DecodedTask → LiveLocMap → Except String α} {r : α} {P : Prop} :
@@ -354,357 +915,53 @@ theorem validateDagStepsWithCont_forbidOutputSurf {α : Type} {hwx : ByteArray} 
       runTasksFrom hwx info tot tid tasks st = .ok stEnd →
       (∀ tid' rem' loc' st', finish tid' rem' loc' = .ok r →
         runTasksFrom hwx info tot tid' rem' st' = .ok stEnd → st'.outputs = st.outputs → P) →
-      P
-  | [], nodeIdx, tid, tasks, loc, st, stEnd, hVal, hRun, hFin => by
+      P := by
+  intro nds
+  induction hLen : nds.length using Nat.strongRecOn generalizing nds with
+  | _ n ih =>
+  intro nodeIdx tid tasks loc st stEnd hVal hRun hFin
+  cases nds with
+  | nil =>
     unfold validateDagStepsWithCont at hVal
     exact hFin tid tasks loc st hVal hRun rfl
-  | nd :: restNds, nodeIdx, tid, tasks, loc, st, stEnd, hVal, hRun, hFin => by
-    unfold validateDagStepsWithCont at hVal
-    cases nd with
-    | cSlice inId outId inDims outDims cStart =>
-      dsimp only at hVal
-      split at hVal
-      · rename_i r' hMat
-        cases hVal
-        (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_hN, hMat⟩ := ex_guard_ok hMat
-        cases tasks with
-        | nil => cases hMat
-        | cons task restTasks =>
-          dsimp only at hMat
-          (try dsimp only [] at hMat); have ⟨p, hp, hMat⟩ := except_bind_ok hMat; rcases p with ⟨dst, stages⟩
-          simp only [↓reduceIte] at hMat
-          (try dsimp only [] at hMat); have ⟨hNoOut, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat
-          rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-          have hEq1 : st1.outputs = st.outputs :=
-            (stepTask_validateDagViewCopy hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
-          exact validateDagStepsWithCont_forbidOutputSurf hMat hRun1
-            (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-      · (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        exact validateDagStepsWithCont_forbidOutputSurf hVal hRun hFin
-    | cConcat inIds outId inDims outDims =>
-      dsimp only at hVal
-      split at hVal
-      · rename_i r' hZc
-        cases hVal; (try dsimp only [] at hZc); have ⟨_, _, hZc⟩ := except_bind_ok hZc
-        exact validateDagStepsWithCont_forbidOutputSurf hZc hRun hFin
-      · (try dsimp only [] at hVal); have ⟨tr, hMat, hVal⟩ := except_bind_ok hVal; rcases tr with ⟨parentReg, nextTid, restTasks⟩
-        simp only [↓reduceIte] at hVal
-        (try dsimp only [] at hVal); have ⟨hNoOut, hVal⟩ := ex_guard_ok hVal
-        unfold validateDagMatCConcat at hMat
-        cases inIds with
-        | nil => cases hMat
-        | cons v0 vs =>
-          cases inDims with
-          | nil => cases hMat
-          | cons d0 ds =>
-            cases tasks with
-            | nil => cases hMat
-            | cons task0 tasks0 =>
-              dsimp only at hMat
-              (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_hD0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hN0, hMat⟩ := ex_guard_ok hMat
-              (try dsimp only [] at hMat); have ⟨p0, hp0, hMat⟩ := except_bind_ok hMat; rcases p0 with ⟨dst0, stages0⟩
-              (try dsimp only [] at hMat); have ⟨_hLay, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hL2, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hEq0, hMat⟩ := ex_guard_ok hMat
-              (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨pr, hRest, hMat⟩ := except_bind_ok hMat; rcases pr with ⟨nt, rt⟩; cases hMat
-              rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-              have hNoOut' : ∀ sp, dst0.target ≠ .outputSurf out0.sect.addr sp :=
-                fun sp => noOut_of_guard hNoOut out0.sect.addr sp
-              have hEq1 : st1.outputs = st.outputs :=
-                (stepTask_validateDagViewCopy hSt1 hp0).2.1 hNoOut'
-              rcases validateDagMatCConcatRest_forbidOut hNoOut' hRest hRun1 with ⟨st2, hRun2, hEq2⟩
-              exact validateDagStepsWithCont_forbidOutputSurf hVal hRun2
-                (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans (hEq2.trans hEq1)))
-    | hwConcat inIds outId inDims outDims axis =>
-      dsimp only at hVal
-      have hMatHw : ∀ (hMatVal : (do
-          let (parentReg, nextTaskId, restTasks) ←
-            validateDagMatHwConcat info out0 loc inIds inDims outDims axis tid tasks
-          if true then
-            guardOk (match parentReg.target with | .outputSurf _ _ => false | _ => true)
-              s!"DAG validator (task {tid}): hwConcat output surface destination forbidden in this context"
-          let pruned := loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx
-          validateDagStepsWithCont hwx info out0 tot lastUse finish
-            (nodeIdx + 1) nextTaskId restNds restTasks ((outId, parentReg, outDims, true) :: pruned) true) = .ok r), P := by
-        intro hMV
-        (try dsimp only [] at hMV); have ⟨tr, hMat, hMV⟩ := except_bind_ok hMV; rcases tr with ⟨parentReg, nextTid, restTasks⟩
-        simp only [↓reduceIte] at hMV; (try dsimp only [] at hMV); have ⟨hNoOut, hMV⟩ := ex_guard_ok hMV
-        unfold validateDagMatHwConcat at hMat
-        cases inIds with
-        | nil => cases hMat
-        | cons v0 vs =>
-          cases inDims with
-          | nil => cases hMat
-          | cons d0 ds =>
-            cases tasks with
-            | nil => cases hMat
-            | cons task0 tasks0 =>
-              dsimp only at hMat
-              (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_hD0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hN0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hNd0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨hCls0, hMat⟩ := ex_guard_ok hMat
-              (try dsimp only [] at hMat); have ⟨p0, hp0, hMat⟩ := except_bind_ok hMat; rcases p0 with ⟨dst0, stages0⟩
-              (try dsimp only [] at hMat); have ⟨_hLay, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hL2, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hEq0, hMat⟩ := ex_guard_ok hMat
-              (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨pr, hRest, hMat⟩ := except_bind_ok hMat; rcases pr with ⟨nt, rt⟩; cases hMat
-              rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-              unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls0] at hSt1
-              have hNoOut' : ∀ sp, dst0.target ≠ .outputSurf out0.sect.addr sp :=
-                fun sp => noOut_of_guard hNoOut out0.sect.addr sp
-              have hEq1 : st1.outputs = st.outputs :=
-                (stepNeViewCopy_outWriteStep hSt1 hp0).2.1 hNoOut'
-              rcases validateDagMatHwConcatRest_forbidOut hNoOut' hRest hRun1 with ⟨st2, hRun2, hEq2⟩
-              exact validateDagStepsWithCont_forbidOutputSurf hMV hRun2
-                (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans (hEq2.trans hEq1)))
-      by_cases hAx3 : axis == 3
-      · simp only [hAx3, ↓reduceIte] at hVal
-        split at hVal
-        · rename_i r' hZc; cases hVal; (try dsimp only [] at hZc); have ⟨_, _, hZc⟩ := except_bind_ok hZc
-          exact validateDagStepsWithCont_forbidOutputSurf hZc hRun hFin
-        · exact hMatHw hVal
-      · simp only [hAx3, Bool.false_eq_true, ↓reduceIte] at hVal
-        exact hMatHw hVal
-    | reshape inId outId inDims outDims applyNorm =>
-      dsimp only at hVal
-      split at hVal
-      · rename_i r' hZc; cases hVal; (try dsimp only [] at hZc); have ⟨_, _, hZc⟩ := except_bind_ok hZc
-        exact validateDagStepsWithCont_forbidOutputSurf hZc hRun hFin
-      · cases tasks with
-        | nil => cases hVal
-        | cons task restTasks =>
-          (try dsimp only [] at hVal); have ⟨loc', hStepVal, hVal⟩ := except_bind_ok hVal
-          rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-          have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-          exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-            (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-    | transpose inId outId inDims outDims perm =>
-      dsimp only at hVal
-      cases tasks with
-      | nil => cases hVal
-      | cons task restTasks =>
-        (try dsimp only [] at hVal); have ⟨_hNd, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_hN, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨hCls, hVal⟩ := ex_guard_ok hVal
-        (try dsimp only [] at hVal); have ⟨p, hp, hVal⟩ := except_bind_ok hVal; rcases p with ⟨dst, stages⟩
-        simp only [↓reduceIte] at hVal
-        (try dsimp only [] at hVal); have ⟨hNoOut, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal
-        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-        unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls] at hSt1
-        have hEq1 : st1.outputs = st.outputs :=
-          (stepTranspose_outWriteStep hSt1 hp).2.1 (fun sp => noOut_of_guard hNoOut out0.sect.addr sp)
-        exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-          (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-    | slice4D inId outId inDims outDims c0 h0 w0 cStep hStep' =>
-      dsimp only at hVal
-      split at hVal
-      · rename_i r' hZc; cases hVal; (try dsimp only [] at hZc); have ⟨_, _, hZc⟩ := except_bind_ok hZc
-        exact validateDagStepsWithCont_forbidOutputSurf hZc hRun hFin
-      · cases tasks with
-        | nil => cases hVal
-        | cons task restTasks =>
-          (try dsimp only [] at hVal); have ⟨loc', hStepVal, hVal⟩ := except_bind_ok hVal
-          rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-          have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-          exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-            (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-    | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
-      dsimp only at hVal
-      by_cases hDense : isDw = false ∧ hx = 1 ∧ vy = 1 ∧ edgePad = false
-      · rcases hDense with ⟨rfl, rfl, rfl, rfl⟩
-        cases tasks with
-        | nil => cases hVal
-        | cons task0 rest0 =>
-          dsimp only at hVal
-          (try dsimp only [] at hVal); have ⟨_hCls, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨cd, _hCd, hVal⟩ := except_bind_ok hVal; rcases cd with ⟨_, _, _, dc0, _, _⟩
-          by_cases hdc : dc0 == outDims.c
-          · simp only [hdc, ↓reduceIte] at hVal
-            (try dsimp only [] at hVal); have ⟨loc', hStepVal, hVal⟩ := except_bind_ok hVal
-            rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-            have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-            exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-              (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-          · simp only [hdc, Bool.false_eq_true, ↓reduceIte] at hVal
-            (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal
-            (try dsimp only [] at hVal); have ⟨cs, hSok, hVal⟩ := except_bind_ok hVal; rcases cs with ⟨slices, afterConvId, afterConvTasks⟩
-            rcases collectSokConvSlices_forbidOut hSok hRun with ⟨st1, hRun1, hEq1⟩
-            split at hVal
-            · rename_i r' h1A; cases hVal; (try dsimp only [] at h1A); have ⟨_, _, h1A⟩ := except_bind_ok h1A
-              exact validateDagStepsWithCont_forbidOutputSurf h1A hRun1
-                (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-            · (try dsimp only [] at hVal); have ⟨mj, hMat, hVal⟩ := except_bind_ok hVal; rcases mj with ⟨parentReg, afterJoinId, afterJoinTasks⟩
-              unfold validateSokMatCopies at hMat
-              cases slices with
-              | nil => cases hMat
-              | cons sl0 restSl =>
-                rcases sl0 with ⟨srcReg0, d0, c0⟩
-                cases afterConvTasks with
-                | nil => cases hMat
-                | cons t0 rt0 =>
-                  dsimp only at hMat
-                  (try dsimp only [] at hMat); have ⟨_hc0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨p0, hp0, hMat⟩ := except_bind_ok hMat; rcases p0 with ⟨dst0, stages0⟩
-                  simp only [↓reduceIte] at hMat
-                  (try dsimp only [] at hMat); have ⟨hNoOut0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hL, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hL2, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hEq0, hMat⟩ := ex_guard_ok hMat
-                  (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨pr, hRest, hMat⟩ := except_bind_ok hMat; rcases pr with ⟨nt, rt⟩; cases hMat
-                  rcases ex_stepTask_split hRun1 with ⟨st2, hSt2, hRun2⟩
-                  have hEq2 : st2.outputs = st1.outputs :=
-                    (stepTask_validateDagViewCopy hSt2 hp0).2.1 (fun sp => noOut_of_guard hNoOut0 out0.sect.addr sp)
-                  rcases validateSokMatCopiesRest_forbidOut hRest hRun2 with ⟨st3, hRun3, hEq3⟩
-                  exact validateDagStepsWithCont_forbidOutputSurf hVal hRun3
-                    (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans (hEq3.trans (hEq2.trans hEq1))))
-      · have hWild : ∀ (hW : (match tasks with
-            | task :: restTasks => do
-              let loc' ← validateDagStep hwx info out0 tot lastUse nodeIdx tid
-                (.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad) task loc true
-              validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) (tid + 1) restNds restTasks loc' true
-            | [] => .error s!"DAG validator (task {tid}): ran out of decoded tasks at node {nodeIdx}") = .ok r), P := by
-          intro hW
-          cases tasks with
-          | nil => cases hW
-          | cons task restTasks =>
-            (try dsimp only [] at hW); have ⟨loc', hStepVal, hW⟩ := except_bind_ok hW
-            rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-            have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-            exact validateDagStepsWithCont_forbidOutputSurf hW hRun1
-              (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-        cases isDw with
-        | true => exact hWild hVal
-        | false =>
-          cases hx with
-          | zero => exact hWild hVal
-          | succ hx' =>
-            cases hx' with
-            | succ _ => exact hWild hVal
-            | zero =>
-              cases vy with
-              | zero => exact hWild hVal
-              | succ vy' =>
-                cases vy' with
-                | succ _ => exact hWild hVal
-                | zero =>
-                  cases edgePad with
-                  | true => exact hWild hVal
-                  | false => exact absurd ⟨rfl, rfl, rfl, rfl⟩ hDense
-    | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
-      dsimp only at hVal
-      cases tasks with
-      | nil => cases hVal
-      | cons task0 rest0 =>
-        dsimp only at hVal
-        (try dsimp only [] at hVal); have ⟨_hCls, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨cd, _hCd, hVal⟩ := except_bind_ok hVal; rcases cd with ⟨_, _, _, dc0, _, _⟩
-        by_cases hdc : dc0 == outDims.c
-        · simp only [hdc, ↓reduceIte] at hVal
-          (try dsimp only [] at hVal); have ⟨loc', hStepVal, hVal⟩ := except_bind_ok hVal
-          rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-          have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-          exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-            (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-        · simp only [hdc, Bool.false_eq_true, ↓reduceIte] at hVal
-          (try dsimp only [] at hVal); have ⟨pSrc, _hSrc, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hD, hVal⟩ := ex_guard_ok hVal
-          have hSokTail : ∀ (forcedBShift? : Option Nat),
-              (do
-                let (slices, afterConvId, afterConvTasks) ←
-                  collectSokQuantConvSlices hwx info out0 tot inDims outDims kh kw pt pl
-                    qWeights bias? forcedBShift? act pSrc.1 loc 0 tid (task0 :: rest0) [] [] true
-                let pruned := loc.filter fun (e : ValueId × MemRegion × TensorDims × Bool) => lastUse e.1 > nodeIdx
-                let pat1ARes : Except String α := do
-                  let parentReg ← checkSokZeroCopy outDims tid slices
-                  validateDagStepsWithCont hwx info out0 tot lastUse finish
-                    (nodeIdx + 1) afterConvId restNds afterConvTasks ((outId, parentReg, outDims, true) :: pruned) true
-                match pat1ARes with
-                | .ok r => .ok r
-                | .error _ => do
-                  let (parentReg, afterJoinId, afterJoinTasks) ←
-                    validateSokMatCopies info out0 pruned outDims slices afterConvId afterConvTasks true
-                  validateDagStepsWithCont hwx info out0 tot lastUse finish
-                    (nodeIdx + 1) afterJoinId restNds afterJoinTasks ((outId, parentReg, outDims, true) :: pruned) true) = .ok r → P := by
-            intro fbs hV
-            (try dsimp only [] at hV); have ⟨cs, hSok, hV⟩ := except_bind_ok hV; rcases cs with ⟨slices, afterConvId, afterConvTasks⟩
-            rcases collectSokQuantConvSlices_forbidOut hSok hRun with ⟨st1, hRun1, hEq1⟩
-            split at hV
-            · rename_i r' h1A; cases hV; (try dsimp only [] at h1A); have ⟨_, _, h1A⟩ := except_bind_ok h1A
-              exact validateDagStepsWithCont_forbidOutputSurf h1A hRun1
-                (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-            · (try dsimp only [] at hV); have ⟨mj, hMat, hV⟩ := except_bind_ok hV; rcases mj with ⟨parentReg, afterJoinId, afterJoinTasks⟩
-              unfold validateSokMatCopies at hMat
-              cases slices with
-              | nil => cases hMat
-              | cons sl0 restSl =>
-                rcases sl0 with ⟨srcReg0, d0, c0⟩
-                cases afterConvTasks with
-                | nil => cases hMat
-                | cons t0 rt0 =>
-                  dsimp only at hMat
-                  (try dsimp only [] at hMat); have ⟨_hc0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨p0, hp0, hMat⟩ := except_bind_ok hMat; rcases p0 with ⟨dst0, stages0⟩
-                  simp only [↓reduceIte] at hMat
-                  (try dsimp only [] at hMat); have ⟨hNoOut0, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hL, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hL2, hMat⟩ := ex_guard_ok hMat; (try dsimp only [] at hMat); have ⟨_hEq0, hMat⟩ := ex_guard_ok hMat
-                  (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨_, _, hMat⟩ := except_bind_ok hMat; (try dsimp only [] at hMat); have ⟨pr, hRest, hMat⟩ := except_bind_ok hMat; rcases pr with ⟨nt, rt⟩; cases hMat
-                  rcases ex_stepTask_split hRun1 with ⟨st2, hSt2, hRun2⟩
-                  have hEq2 : st2.outputs = st1.outputs :=
-                    (stepTask_validateDagViewCopy hSt2 hp0).2.1 (fun sp => noOut_of_guard hNoOut0 out0.sect.addr sp)
-                  rcases validateSokMatCopiesRest_forbidOut hRest hRun2 with ⟨st3, hRun3, hEq3⟩
-                  exact validateDagStepsWithCont_forbidOutputSurf hV hRun3
-                    (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans (hEq3.trans (hEq2.trans hEq1))))
-          cases qWeights with
-          | pal _ _ _ => dsimp only at hVal; (try dsimp only [] at hVal); have ⟨fbs, _hFbs, hVal⟩ := except_bind_ok hVal; exact hSokTail fbs hVal
-          | int _ _ _ _ _ _ =>
-            cases bias? with
-            | none => dsimp only at hVal; (try dsimp only [] at hVal); have ⟨fbs, _hFbs, hVal⟩ := except_bind_ok hVal; exact hSokTail fbs hVal
-            | some _ => dsimp only at hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨fbs, _hFbs, hVal⟩ := except_bind_ok hVal; exact hSokTail fbs hVal
-    | neMatmul aId bId outId heads m k n m0 totalM scaleBits =>
-      dsimp only at hVal
-      by_cases hSgl : (m == totalM && m0 == 0) = true
-      · simp only [hSgl, ↓reduceIte] at hVal
-        cases tasks with
-        | nil => cases hVal
-        | cons task restTasks =>
-          (try dsimp only [] at hVal); have ⟨loc', hStepVal, hVal⟩ := except_bind_ok hVal
-          rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-          have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-          exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-            (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-      · simp only [hSgl, Bool.false_eq_true, ↓reduceIte] at hVal
-        cases hSplit : splitMatmulSliceGroup aId bId heads k n totalM scaleBits 0 []
-            (.neMatmul aId bId outId heads m k n m0 totalM scaleBits :: restNds) with
-        | none => rw [hSplit] at hVal; cases hVal
-        | some grp =>
-          rcases grp with ⟨slices, joinOutId, remNds⟩
-          rw [hSplit] at hVal; dsimp only at hVal
-          have _hlt : remNds.length < (DagAneNode.neMatmul aId bId outId heads m k n m0 totalM scaleBits :: restNds).length :=
-            splitMatmulSliceGroup_lt aId bId heads k n totalM scaleBits hSplit
-          (try dsimp only [] at hVal); have ⟨_hEsc, hVal⟩ := ex_guard_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_, _, hVal⟩ := except_bind_ok hVal; (try dsimp only [] at hVal); have ⟨_hInD, hVal⟩ := ex_guard_ok hVal
-          (try dsimp only [] at hVal); have ⟨ms, hMs, hVal⟩ := except_bind_ok hVal; rcases ms with ⟨parentReg, nextTid, remTasks⟩
-          have hSlBnd : ∀ s ∈ slices, s.2.1 + s.2.2 ≤ totalM :=
-            (splitMatmulSliceGroup_props (fun _ h => by cases h) (fun _ h => by omega) hSplit).1
-          unfold validateMatmulSlices at hMs
-          cases slices with
-          | nil => cases hMs
-          | cons sl0 restSl =>
-            rcases sl0 with ⟨s0Id, sm0, smi⟩
-            cases tasks with
-            | nil => cases hMs
-            | cons task0 restTasks =>
-              dsimp only at hMs
-              (try dsimp only [] at hMs); have ⟨hm00, hMs⟩ := ex_guard_ok hMs; (try dsimp only [] at hMs); have ⟨_hNd, hMs⟩ := ex_guard_ok hMs; (try dsimp only [] at hMs); have ⟨hCls, hMs⟩ := ex_guard_ok hMs
-              (try dsimp only [] at hMs); have ⟨p0, hp0, hMs⟩ := except_bind_ok hMs; rcases p0 with ⟨dst0, stages0⟩
-              (try dsimp only [] at hMs); have ⟨hDma0, hMs⟩ := ex_guard_ok hMs; simp only [↓reduceIte] at hMs; (try dsimp only [] at hMs); have ⟨hNoOut0, hMs⟩ := ex_guard_ok hMs
-              (try dsimp only [] at hMs); have ⟨hSt0, hMs⟩ := ex_guard_ok hMs; (try dsimp only [] at hMs); have ⟨_, _, hMs⟩ := except_bind_ok hMs; (try dsimp only [] at hMs); have ⟨_, _, hMs⟩ := except_bind_ok hMs
-              (try dsimp only [] at hMs); have ⟨pr, hRest, hMs⟩ := except_bind_ok hMs; rcases pr with ⟨nt, rt⟩; cases hMs
-              simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true'] at hm00 hDma0 hSt0
-              rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-              unfold stepTask at hSt1; (try dsimp only [] at hSt1); have ⟨_, hSt1⟩ := except_ite_throw_ok hSt1; rw [taskKind_eq_of_beq hCls] at hSt1
-              have hBase64 := validateDagNeMatmulRaw_base64 hp0
-              have hNoOut' : ∀ sp, dst0.target ≠ .outputSurf out0.sect.addr sp :=
-                fun sp => noOut_of_guard hNoOut0 out0.sect.addr sp
-              have hSl0 := stepNeMatmul_slice_clean hSt1 hp0 (by rw [← hm00]; exact hSlBnd (s0Id, sm0, smi) List.mem_cons_self)
-                hDma0.1 rfl (by simp) hBase64 hSt0.1 hSt0.2
-              have hEq1 : st1.outputs = st.outputs := hSl0.2.2.2.1 hNoOut'
-              rcases validateMatmulSlicesRest_forbidOut hBase64 hNoOut'
-                (fun s hs => hSlBnd s (List.mem_cons_of_mem _ hs)) hRest hRun1 with ⟨st2, hRun2, hEq2⟩
-              exact validateDagStepsWithCont_forbidOutputSurf hVal hRun2
-                (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans (hEq2.trans hEq1)))
-    | matmulJoin _ _ _ _ _ _ => cases hVal
-    | _ =>
-      cases tasks with
-      | nil => cases hVal
-      | cons task restTasks =>
-        (try dsimp only [] at hVal); have ⟨loc', hStepVal, hVal⟩ := except_bind_ok hVal
-        rcases ex_stepTask_split hRun with ⟨st1, hSt1, hRun1⟩
-        have hEq1 := validateDagStep_forbidOut hSt1 hStepVal
-        exact validateDagStepsWithCont_forbidOutputSurf hVal hRun1
-          (fun tid' rem' loc' st' hf hr hEq => hFin tid' rem' loc' st' hf hr (hEq.trans hEq1))
-termination_by nds => nds.length
+  | cons nd restNds =>
+    have hRec1 : ∀ nextTid remTasks loc' st',
+        validateDagStepsWithCont hwx info out0 tot lastUse finish (nodeIdx + 1) nextTid restNds remTasks loc' true = .ok r →
+        runTasksFrom hwx info tot nextTid remTasks st' = .ok stEnd →
+        st'.outputs = st.outputs → P :=
+      fun _ _ _ _ hNext hRun' hEq =>
+        ih restNds.length (hLen ▸ Nat.lt_succ_self _) rfl hNext hRun'
+          (fun tid' rem' loc' st' hf hr hEq' => hFin tid' rem' loc' st' hf hr (hEq'.trans hEq))
+    match nd, hVal with
+    | .cSlice .., hVal => exact branch_cSlice_forbidOut hVal hRun hRec1
+    | .cConcat .., hVal => exact branch_cConcat_forbidOut hVal hRun hRec1
+    | .hwConcat .., hVal => exact branch_hwConcat_forbidOut hVal hRun hRec1
+    | .reshape .., hVal => exact branch_reshape_forbidOut hVal hRun hRec1
+    | .transpose .., hVal => exact branch_transpose_forbidOut hVal hRun hRec1
+    | .slice4D .., hVal => exact branch_slice4D_forbidOut hVal hRun hRec1
+    | .neConv _ _ _ _ _ _ _ _ _ _ false _ _ _ 1 1 false, hVal =>
+      exact branch_neConv_dense_forbidOut hVal hRun hRec1
+    | .neConvQuant .., hVal => exact branch_neConvQuant_forbidOut hVal hRun hRec1
+    | .neMatmul .., hVal =>
+      exact branch_neMatmul_forbidOut hVal hRun fun _ _ remNds _ _ _ hlt hNext hRun' hEq =>
+        ih remNds.length (hLen ▸ hlt) rfl hNext hRun'
+          (fun tid' rem' loc' st' hf hr hEq' => hFin tid' rem' loc' st' hf hr (hEq'.trans hEq))
+    | .matmulJoin .., hVal => unfold validateDagStepsWithCont at hVal; cases hVal
+    | .unary .., hVal
+    | .binary .., hVal
+    | .pePool .., hVal
+    | .nePool .., hVal
+    | .peReduce .., hVal
+    | .neChannelReduce .., hVal
+    | .matmulTr .., hVal
+    | .constAnchor .., hVal
+    | .neConv _ _ _ _ _ _ _ _ _ _ true _ _ _ _ _ _, hVal
+    | .neConv _ _ _ _ _ _ _ _ _ _ false _ _ _ 0 _ _, hVal
+    | .neConv _ _ _ _ _ _ _ _ _ _ false _ _ _ (_ + 2) _ _, hVal
+    | .neConv _ _ _ _ _ _ _ _ _ _ false _ _ _ 1 0 _, hVal
+    | .neConv _ _ _ _ _ _ _ _ _ _ false _ _ _ 1 (_ + 2) _, hVal
+    | .neConv _ _ _ _ _ _ _ _ _ _ false _ _ _ 1 1 true, hVal =>
+      unfold validateDagStepsWithCont at hVal; dsimp only at hVal
+      exact step_forbidOut hVal hRun fun loc' rt st1 hN hR hE => hRec1 (tid + 1) rt loc' st1 hN hR hE
 
 end Vane.Proofs.Elf.OutputPadding
