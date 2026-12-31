@@ -1,7 +1,7 @@
 module
 
 public import Vane.Proofs.Elf.Server.Inv
-import Vane.Proofs.Elf.Server.Syscalls
+import Vane.Proofs.Elf.Core.IoComb
 import Vane.Proofs.Elf.ServerStepComb
 import all Vane.Proofs.Elf.Server.Layout
 
@@ -10,7 +10,8 @@ public section
 /-!
 # Persistent `VaneServer` Relational Pipe I/O Loop Proofs (`Vane.Proofs.Elf.ServerIoLoops`)
 
-Proves relational partial pipe I/O + finite demonic `-EINTR` loops by strong induction:
+Proves relational partial pipe I/O + finite demonic `-EINTR` loops by delegating the shared
+`read_exact` / `write_exact` strong-induction machinery to `Vane.Proofs.Elf.Core.IoComb`:
 - `read_hdr_loop_full` (16-byte header → `pcAt 81` (`hdr_read_done`))
 - `read_hdr_loop_eof` (clean EOF with `got = 0` → `pcAt 256` (`shutdown_eof`))
 - `read_hdr_loop_trunc` (truncated header → `pcAt 258` (`shutdown_trunc`))
@@ -37,11 +38,168 @@ open Vane.Elf
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
+open Vane.Proofs.Elf.Core.LeafMem
+open Vane.Proofs.Elf.Core.IoComb
 open Vane.Proofs.Elf.ServerLayout
 open Vane.Proofs.Elf.ServerLoader
 open Vane.Proofs.Elf.ServerStepComb
-open Vane.Proofs.Elf.ServerSyscalls
 open Vane.Proofs.Elf.ServerInv
+
+private theorem serverMemOk_of_frame {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {m m' : Arm64.Memory}
+    (hmem : ServerMemOk P ctx m) (hf : MemFramePreserved m m') :
+    ServerMemOk P ctx m' :=
+  ⟨keepsFrozen_trans hmem.keepsFrozen hf.1,
+   fun off hoff => by rw [hf.2.1]; exact hmem.bssPerm off hoff,
+   fun off hoff => hf.2.2 _ (hmem.bssMeta off hoff)⟩
+
+private theorem srvReadHdrFetches {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {m : Arm64.Memory} (hmem : ServerMemOk P ctx m) :
+    ReadLoopFetches m 64 0x44#64 0x2e0#64 :=
+  { fCbzDone := fetch_serverStart_eq hmem (idx := 64) (by decide) rfl
+    fMovFd   := fetch_serverStart_eq hmem (idx := 65) (by decide) rfl
+    fMovBuf  := fetch_serverStart_eq hmem (idx := 66) (by decide) rfl
+    fMovCnt  := fetch_serverStart_eq hmem (idx := 67) (by decide) rfl
+    fMovNr   := fetch_serverStart_eq hmem (idx := 68) (by decide) rfl
+    fSvc     := fetch_serverStart_eq hmem (idx := 69) (by decide) rfl
+    fCmpEin  := fetch_serverStart_eq hmem (idx := 70) (by decide) rfl
+    fBeqEin  := fetch_serverStart_eq hmem (idx := 71) (by decide) rfl
+    fCbzEof  := fetch_serverStart_eq hmem (idx := 72) (by decide) rfl
+    fCmpZero := fetch_serverStart_eq hmem (idx := 73) (by decide) rfl
+    fBltErr  := fetch_serverStart_eq hmem (idx := 74) (by decide) rfl
+    fAddPtr  := fetch_serverStart_eq hmem (idx := 75) (by decide) rfl
+    fAddGot  := fetch_serverStart_eq hmem (idx := 76) (by decide) rfl
+    fSubRem  := fetch_serverStart_eq hmem (idx := 77) (by decide) rfl
+    fBack    := fetch_serverStart_eq hmem (idx := 78) (by decide) rfl }
+
+private theorem srvReadPayloadFetches {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {m : Arm64.Memory} (hmem : ServerMemOk P ctx m) :
+    ReadNoGotLoopFetches m 87 0x34#64 0x288#64 :=
+  { fCbzDone := fetch_serverStart_eq hmem (idx := 87) (by decide) rfl
+    fMovFd   := fetch_serverStart_eq hmem (idx := 88) (by decide) rfl
+    fMovBuf  := fetch_serverStart_eq hmem (idx := 89) (by decide) rfl
+    fMovCnt  := fetch_serverStart_eq hmem (idx := 90) (by decide) rfl
+    fMovNr   := fetch_serverStart_eq hmem (idx := 91) (by decide) rfl
+    fSvc     := fetch_serverStart_eq hmem (idx := 92) (by decide) rfl
+    fCmpEin  := fetch_serverStart_eq hmem (idx := 93) (by decide) rfl
+    fBeqEin  := fetch_serverStart_eq hmem (idx := 94) (by decide) rfl
+    fCmpZero := fetch_serverStart_eq hmem (idx := 95) (by decide) rfl
+    fBleErr  := fetch_serverStart_eq hmem (idx := 96) (by decide) rfl
+    fAddPtr  := fetch_serverStart_eq hmem (idx := 97) (by decide) rfl
+    fSubRem  := fetch_serverStart_eq hmem (idx := 98) (by decide) rfl
+    fBack    := fetch_serverStart_eq hmem (idx := 99) (by decide) rfl }
+
+private theorem srvWriteRespFetches {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {m : Arm64.Memory} (hmem : ServerMemOk P ctx m) :
+    WriteLoopFetches m 243 0xfffffffffffffd20#64 0x20#64 :=
+  { fCbzDone := fetch_serverStart_eq hmem (idx := 243) (by decide) rfl
+    fMovFd   := fetch_serverStart_eq hmem (idx := 244) (by decide) rfl
+    fMovBuf  := fetch_serverStart_eq hmem (idx := 245) (by decide) rfl
+    fMovCnt  := fetch_serverStart_eq hmem (idx := 246) (by decide) rfl
+    fMovNr   := fetch_serverStart_eq hmem (idx := 247) (by decide) rfl
+    fSvc     := fetch_serverStart_eq hmem (idx := 248) (by decide) rfl
+    fCmpEin  := fetch_serverStart_eq hmem (idx := 249) (by decide) rfl
+    fBeqEin  := fetch_serverStart_eq hmem (idx := 250) (by decide) rfl
+    fCmpZero := fetch_serverStart_eq hmem (idx := 251) (by decide) rfl
+    fBleErr  := fetch_serverStart_eq hmem (idx := 252) (by decide) rfl
+    fAddPtr  := fetch_serverStart_eq hmem (idx := 253) (by decide) rfl
+    fSubRem  := fetch_serverStart_eq hmem (idx := 254) (by decide) rfl
+    fBack    := fetch_serverStart_eq hmem (idx := 255) (by decide) rfl }
+
+private theorem srvExecInv_after_pipe_read {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {s s' : VaneState} {loaded : Nat} {shmBase : BitVec 64}
+    {off rem : Nat} (hfit : off + rem ≤ 64)
+    (hinv : ServerExecInv P ctx s loaded shmBase)
+    (hrun' : s'.cpu.status = .Running)
+    (hf : MemFramePreserved s.cpu.mem s'.cpu.mem)
+    (hout : ∀ a, (∀ j < rem, a ≠ srvBssAddr P.L (P.L.reqBufBssOff + off) + BitVec.ofNat 64 j) →
+      s'.cpu.mem.read8 a = s.cpu.mem.read8 a)
+    (hq' : s'.cpu.os.fs.stdinQueue = [])
+    (hcl' : s'.cpu.os.fs.stdioClosed = s.cpu.os.fs.stdioClosed)
+    (hfd0' : ∃ d0', s'.cpu.os.fs.fds 0#64 = some d0' ∧ d0'.kind = .stdio ∧ d0'.accMode.canRead = true)
+    (hfdn' : ∀ fd : BitVec 64, fd ≠ 0#64 → s'.cpu.os.fs.fds fd = s.cpu.os.fs.fds fd)
+    (hane' : s'.dev.ane = s.dev.ane)
+    (hregs : ∀ r : BitVec 5,
+      r = 19#5 ∨ r = 20#5 ∨ r = 21#5 ∨ r = 23#5 ∨ r = 24#5 ∨ r = 25#5 ∨ r = 28#5 →
+      s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) :
+    ServerExecInv P ctx s' loaded shmBase := by
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hMaxFds : AsmCore.FsState.maxOpenFds = 1024 := rfl
+  have hSlotFds : ∀ j < loaded, s'.cpu.mem.read64 (srvBssAddr P.L (P.L.slotFdsBssOff + 8 * j)) = BitVec.ofNat 64 (4 + j) := by
+    intro j hj
+    have hld := hinv.loadedLe
+    have hbytes : ∀ b < 8, s'.cpu.mem.read8 (srvBssAddr P.L (P.L.slotFdsBssOff + 8 * j) + BitVec.ofNat 64 b) =
+        s.cpu.mem.read8 (srvBssAddr P.L (P.L.slotFdsBssOff + 8 * j) + BitVec.ofNat 64 b) := by
+      intro b hb
+      apply hout _ fun k hk heq => ?_
+      rw [srvBssAddr_add, srvBssAddr_add] at heq
+      have hnat := congrArg BitVec.toNat heq
+      unfold srvBssAddr at hnat
+      rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+      omega
+    have h64 : s'.cpu.mem.read64 (srvBssAddr P.L (P.L.slotFdsBssOff + 8 * j)) =
+        s.cpu.mem.read64 (srvBssAddr P.L (P.L.slotFdsBssOff + 8 * j)) := by
+      simp only [Mem.read64]
+      rw [hbytes 0 (by omega), hbytes 1 (by omega), hbytes 2 (by omega), hbytes 3 (by omega),
+          hbytes 4 (by omega), hbytes 5 (by omega), hbytes 6 (by omega), hbytes 7 (by omega)]
+    rw [h64]; exact hinv.slotFdsMem j hj
+  exact {
+    running := hrun'
+    memOk := serverMemOk_of_frame hinv.memOk hf
+    shmMapped := { hinv.shmMapped with
+      shmPerm := fun o ho => by rw [hf.2.1]; exact hinv.shmMapped.shmPerm o ho
+      shmMeta := fun o ho => hf.2.2 _ (hinv.shmMapped.shmMeta o ho) }
+    shmState := by rw [hane']; exact hinv.shmState
+    loadedLe := hinv.loadedLe
+    x19_eq := by rw [hregs 19#5 (by simp), hinv.x19_eq]
+    x20_eq := by rw [hregs 20#5 (by simp), hinv.x20_eq]
+    x21_eq := by rw [hregs 21#5 (by simp), hinv.x21_eq]
+    x23_eq := by rw [hregs 23#5 (by simp), hinv.x23_eq]
+    x24_eq := by rw [hregs 24#5 (by simp), hinv.x24_eq]
+    x25_eq := by rw [hregs 25#5 (by simp), hinv.x25_eq]
+    x28_eq := by rw [hregs 28#5 (by simp), hinv.x28_eq]
+    stdioClosed0 := by rw [hcl']; exact hinv.stdioClosed0
+    stdinQueueNil := hq'
+    fd0 := hfd0'
+    fd1 := by rw [hfdn' 1#64 (by decide)]; exact hinv.fd1
+    fd3 := by rw [hfdn' 3#64 (by decide)]; exact hinv.fd3
+    aneOpen := fun j hj => by
+      have hld := hinv.loadedLe
+      have hne : BitVec.ofNat 64 (4 + j) ≠ 0#64 :=
+        bss_addr_ne_of_disjoint (a := 4 + j) (b := 0) (by omega) (by omega) (by decide)
+      unfold isAneFd; rw [hfdn' _ hne]; exact hinv.aneOpen j hj
+    fdsFree := fun n h1 h2 => by
+      have hne : BitVec.ofNat 64 n ≠ 0#64 :=
+        bss_addr_ne_of_disjoint (a := n) (b := 0) (by omega) (by omega) (by decide)
+      rw [hfdn' _ hne]; exact hinv.fdsFree n h1 h2
+    slotFdsMem := hSlotFds
+    aneSlots := by rw [hane']; exact hinv.aneSlots
+    dmabufsNone := by rw [hane']; exact hinv.dmabufsNone
+    fencesNone := by rw [hane']; exact hinv.fencesNone
+    weightsNone := by rw [hane']; exact hinv.weightsNone
+    deviceFaultNone := by rw [hane']; exact hinv.deviceFaultNone
+    loadsTotalEq := by rw [hane']; exact hinv.loadsTotalEq
+  }
+
+private theorem shm_preserved_of_reqBuf_hout {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {m m' : Arm64.Memory} {shmBase : BitVec 64} {off rem : Nat}
+    (hshm : ShmMappedOk P m shmBase P.L.shmLayout.totalSize) (hfit : off + rem ≤ 64)
+    (hout : ∀ a, (∀ j < rem, a ≠ srvBssAddr P.L (P.L.reqBufBssOff + off) + BitVec.ofNat 64 j) →
+      m'.read8 a = m.read8 a) :
+    ∀ sOff < P.L.shmLayout.totalSize,
+      m'.read8 (shmBase + BitVec.ofNat 64 sOff) = m.read8 (shmBase + BitVec.ofNat 64 sOff) := by
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  have hVa := hshm.vaLimit; have hDisj := hshm.disjBss
+  intro sOff hsOff
+  apply hout _ fun j hj heq => ?_
+  rw [srvBssAddr_add] at heq
+  have hnat := congrArg BitVec.toNat heq
+  unfold srvBssAddr at hnat
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at hnat
+  omega
 
 -- ============================================================================
 -- 3. `read_hdr_loop` (`pcAt 64`): Complete 16B, Clean EOF, Truncated Header
@@ -76,168 +234,25 @@ theorem read_hdr_loop_full {target : TaskStream.Target} {chain buf srv}
         (∃ ev, s'.cpu.os.trace = s.cpu.os.trace ++ ev ∧ stdoutBytesOfTrace ev = [] ∧ stderrBytesOfTrace ev = []) →
         VaneServerStepReachesTrace target done s' tr) →
       VaneServerStepReachesTrace target done s tr := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    intro s tr got rem chunk rest hmeas hsum hclen hinv hpc hx15 hx9 hx10 hx11 hx14 hdrop hcont
-    cases rem with
-    | zero =>
-      have hcnil : chunk = [] := List.eq_nil_of_length_eq_zero hclen; subst hcnil
-      refine ss_cbz_true 64 81 .x10 0x44#64 hinv.running hpc hinv.memOk hx10 ?_
-      exact hcont _ (serverExecInv_of_unchanged hinv hinv.running rfl rfl rfl (fun _ _ => rfl)) rfl hx15 rfl (fun _ _ => rfl) (by simpa using hdrop) rfl ⟨[], by simp, rfl, rfl⟩
-    | succ rem' =>
-      have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-      refine ss_cbz_false 64 .x10 0x44#64 hinv.running hpc hinv.memOk
-        (by rw [hx10]; exact bss_addr_ne_of_disjoint (a := rem' + 1) (b := 0) (by omega) (by omega) (by decide)) ?_
-      refine ss_movz 65 .x0 0#16 0 0#64 hinv.running rfl hinv.memOk ?_
-      refine ss_movReg 66 .x1 .x9 (srvBssAddr P.L (P.L.reqBufBssOff + got)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx9]) ?_
-      refine ss_movReg 67 .x2 .x10 (BitVec.ofNat 64 (rem' + 1)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx10]) ?_
-      refine ss_movz 68 .x8 63#16 0 SYS_READ hinv.running rfl hinv.memOk ?_
-      apply srv_with_state; intro sPre hsPre
-      have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; simp [hinv.running]
-      have hPre_pc : sPre.cpu.pc = pcAt 69 := by rw [hsPre]; simp
-      have hPre_memEq : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; simp
-      have hPre_mem : ServerMemOk P ctx sPre.cpu.mem := by rw [hPre_memEq]; exact hinv.memOk
-      have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; simp
-      have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-      have hPre_x1 : sPre.cpu.readReg64 Reg.x1 = srvBssAddr P.L (P.L.reqBufBssOff + got) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-      have hPre_x2 : sPre.cpu.readReg64 Reg.x2 = BitVec.ofNat 64 (rem' + 1) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-      rcases hinv.fd0 with ⟨d0, hd0, hdk0, hdr0⟩
-      have hNonEmpty : (sPre.cpu.os.fs.stdin.drop sPre.cpu.os.fs.stdinPos).isEmpty = false := by
-        rw [hPre_os, hdrop]; cases hc : chunk with | nil => simp [hc] at hclen | cons _ _ => rfl
-      refine step_srv_read_pipe_avail (idx := 69) (desc := d0) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 69) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd0) hdk0 hdr0
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; exact Nat.lt_min.mpr ⟨Nat.succ_pos _, by decide⟩)
-        hNonEmpty
-        (fun k hk1 hk2 => by
-          rw [hPre_x1, hPre_memEq]
-          have hkle : k ≤ rem' + 1 := by
-            rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hk2
-            exact Nat.le_trans hk2 (Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _))
-          exact hinv.memOk.canWrite_bss (by omega)) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 70 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 71 64 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        have hL_inv : ServerExecInv P ctx sL loaded shmBase :=
-          serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg])
-        refine ih (sL.dev.eintrBudget + (rem' + 1))
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; omega)
-          (got := got) (rem := rem' + 1) (chunk := chunk) (rest := rest)
-          (Nat.le_refl _) hsum hclen hL_inv (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 15#5 (by decide) (by decide) (by decide) (by decide), hx15])
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          (by rw [hL_os]; exact hdrop) ?_
-        intro s' hinv' hpc' hx15' hrb' hdisj' hdrop' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' hx15' hrb' (fun a ha => (hdisj' a ha).trans (by rw [hL_mem]))
-          hdrop' (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro k hk1 hk2 sve' _
-        have hkle : k ≤ rem' + 1 := by
-          rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hk2
-          exact Nat.le_trans hk2 (Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _))
-        have htakeEq : (sPre.cpu.os.fs.stdin.drop sPre.cpu.os.fs.stdinPos).take k = chunk.take k := by
-          rw [hPre_os, hdrop, List.take_append_of_le_length (by omega)]
-        have htkLen : (chunk.take k).length = k := List.length_take_of_le (by omega)
-        apply srv_with_state; intro sR hsR
-        have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-        have hR_memEq : sR.cpu.mem = s.cpu.mem.writeBytes (srvBssAddr P.L (P.L.reqBufBssOff + got)) (chunk.take k) := by
-          rw [hsR]; simp [hPre_memEq, hPre_x1, htakeEq]
-        have hR_mem : ServerMemOk P ctx sR.cpu.mem := by
-          rw [hR_memEq]; exact hinv.memOk.writeBytes (chunk.take k) (by rw [htkLen]; exact hinv.memOk.canWrite_bss (by omega))
-        have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hR_x0 : sR.cpu.readReg64 .x0 = BitVec.ofNat 64 k := by rw [hsR]; simp [syscallRetState_readReg64]
-        have hkNeEintr : (BitVec.ofNat 64 k == -EINTR) = false := beq_false_of_ne fun heq => by
-          have := congrArg BitVec.toNat heq; have hE : (-EINTR : BitVec 64).toNat = 2 ^ 64 - 4 := by decide
-          rw [hE, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this; omega
-        have hkNe0 : BitVec.ofNat 64 k ≠ 0#64 := bss_addr_ne_of_disjoint (a := k) (b := 0) (by omega) (by omega) (by decide)
-        refine ss_cmpReg 70 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-        refine ss_bCond_false 71 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14, hkNeEintr]) ?_
-        refine ss_cbz_false 72 .x0 0x1c#64 (by simp [hR_run]) rfl (by simpa using hR_mem) (by simp [hR_x0, hkNe0]) ?_
-        refine ss_cmpImm 73 .x0 0#12 false (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        refine ss_bCond_false 74 .LT 0x2e0#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simpa [hR_x0] using condHolds_lt_of_lt_2_63 (v := BitVec.ofNat 64 k) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)) ?_
-        refine ss_addRegLsl 75 .x9 .x9 .x0 0 (srvBssAddr P.L (P.L.reqBufBssOff + (got + k)))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [hR_x0, hR_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9, srvBssAddr_add, Nat.add_assoc]) ?_
-        refine ss_addRegLsl 76 .x11 .x11 .x0 0 (BitVec.ofNat 64 (got + k))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [readReg64_writeReg64_gpr, hR_x0, hR_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11, bv64_add_ofNat]) ?_
-        refine ss_subReg 77 .x10 .x10 .x0 (BitVec.ofNat 64 (rem' + 1 - k))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [readReg64_writeReg64_gpr, hR_x0, hR_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10, bv64_sub_ofNat hkle (by omega)]) ?_
-        refine ss_b 78 64 0xffffffffffffffc8#64 (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        apply srv_with_state; intro sNext hsNext
-        have hNext_os : sNext.cpu.os = (s.cpu.os.setFs ({ s.cpu.os.fs with stdinPos := s.cpu.os.fs.stdinPos + k }.setFd 0#64 (some { d0 with offset := s.cpu.os.fs.stdinPos + k }))).appendTrace (TraceEvent.ofStdinBytes (chunk.take k)) := by
-          rw [hsNext, hsR]; simp only [setPC_os, writeReg64_os, setPState_os, syscallRetState_os]; rw [htakeEq, hPre_os]
-        have hNext_inv : ServerExecInv P ctx sNext loaded shmBase :=
-          serverExecInv_after_reqBuf_write hinv (off := got) (chunk := chunk.take k) (desc := d0)
-            (newPos := s.cpu.os.fs.stdinPos + k) (by omega)
-            (by rw [hsNext]; simp [hR_run]) (by rw [hsNext]; simpa using hR_memEq) hNext_os (by rw [hsNext, hsR, hPre_dev]) hdk0 hdr0
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsNext, readReg64_writeReg64_gpr, hR_reg])
-        have hNext_drop : sNext.cpu.os.fs.stdin.drop sNext.cpu.os.fs.stdinPos = chunk.drop k ++ rest := by
-          rw [hNext_os]; simp only [appendTrace_fs, setFs_fs, FsState.setFd]
-          rw [← List.drop_drop, hdrop, List.drop_append_of_le_length (by omega)]
-        have hNext_outErr := traceBytes_ofStdinBytes (chunk.take k)
-        refine ih (sNext.dev.eintrBudget + (rem' + 1 - k))
-          (by rw [hsNext, hsR, hPre_dev]; omega)
-          (got := got + k) (rem := rem' + 1 - k) (chunk := chunk.drop k) (rest := rest)
-          (Nat.le_refl _) (by omega) (by simp [hclen]) hNext_inv (by rw [hsNext]; simp)
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hR_reg 15#5 (by decide) (by decide) (by decide) (by decide), hx15])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          hNext_drop ?_
-        intro s' hinv' hpc' hx15' hrb' hdisj' hdrop' hane' ⟨ev, htr', ho', he'⟩
-        have hrbFull : s'.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + got)) (rem' + 1) = chunk := by
-          have hsp : rem' + 1 = k + (rem' + 1 - k) := by omega
-          rw [hsp, readBytes_append_split, srvBssAddr_add, show P.L.reqBufBssOff + got + k = P.L.reqBufBssOff + (got + k) by omega, hrb']
-          have hfirst : s'.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + got)) k = chunk.take k := by
-            have hrb0 : sNext.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + got)) k = chunk.take k := by
-              rw [hsNext]; simp only [setPC_mem, writeReg64_mem, setPState_mem, hR_memEq]
-              simpa [htkLen] using writeBytes_readBytes_eq s.cpu.mem (srvBssAddr P.L (P.L.reqBufBssOff + got)) (chunk.take k) (by omega)
-            rw [← hrb0]; apply List.ext_getElem (by rw [readBytes_len, readBytes_len])
-            intro i hi1 _; have hi : i < k := by rw [readBytes_len] at hi1; exact hi1
-            rw [readBytes_getElem _ _ _ i hi, readBytes_getElem _ _ _ i hi, srvBssAddr_add]
-            exact hdisj' _ (fun j hj heq => by
-              have := congrArg BitVec.toNat heq; unfold srvBssAddr at this
-              rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this; omega)
-          rw [hfirst, List.take_append_drop]
-        refine hcont s' hinv' hpc' hx15' hrbFull ?_ hdrop'
-          (hane'.trans (by rw [hsNext, hsR, hPre_dev]))
-          ⟨TraceEvent.ofStdinBytes (chunk.take k) ++ ev, by rw [htr', hNext_os]; simp [List.append_assoc],
-            by rw [stdoutBytesOfTrace_append, hNext_outErr.1, ho']; rfl,
-            by rw [stderrBytesOfTrace_append, hNext_outErr.2, he']; rfl⟩
-        intro a ha
-        rw [hdisj' a (fun j hj => ha (k + j) (by omega) ∘ fun h => by rw [h]; congr 1; omega), hsNext]
-        simp only [setPC_mem, writeReg64_mem, setPState_mem, hR_memEq]
-        exact writeBytes_read8_disjoint s.cpu.mem _ fun j hj heq =>
-          ha j (by rw [htkLen] at hj; omega) (by rw [heq, srvBssAddr_add])
+  intro s tr got rem chunk rest hmeas hsum hclen hinv hpc hx15 hx9 hx10 hx11 hx14 hdrop hcont
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  rcases hinv.fd0 with ⟨d0, hfd0, hdk0, hdr0⟩
+  have hva : (srvBssAddr P.L (P.L.reqBufBssOff + got)).toNat + rem ≤ USER_VA_LIMIT := by
+    unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+  refine pipe_read_loop_full (pcLoop := 64) (pcDone := 81) (offDone := 0x44#64) (offErr := 0x2e0#64)
+    (by decide) n hmeas hva hclen hinv.running hpc
+    (fun m' hf => srvReadHdrFetches (serverMemOk_of_frame hinv.memOk hf))
+    hx9 hx10 hx11 hx14 (hinv.memOk.canWrite_bss (by omega)) hfd0 hdk0 hdr0 hdrop ?_
+  intro s' hrun' hpc' hf' hrb' hout' hdrop' hq' hcl' hfd0' hfdn' hane' htr' hreg'
+  have hinv' := srvExecInv_after_pipe_read (off := got) (rem := rem) (by omega) hinv hrun' hf' hout'
+    (hq'.trans hinv.stdinQueueNil) hcl' hfd0' hfdn' hane'
+    (fun r hr => by
+      rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        exact hreg' _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))
+  exact hcont s' hinv' hpc'
+    (by rw [hreg' 15#5 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), hx15])
+    hrb' (fun a ha => hout' a fun j hj heq => ha j hj (by rw [heq, srvBssAddr_add])) hdrop' hane' htr'
 
 /-- Clean EOF at `read_hdr_loop` (`pcAt 64`) when `got = 0`, `rem = 16`, and `unreadStdin = []`:
     reaches `shutdown_eof` (`pcAt 256`) preserving `ServerExecInv`, `mem`, and `os`. -/
@@ -262,87 +277,23 @@ theorem read_hdr_loop_eof {target : TaskStream.Target} {chain buf srv}
         s'.dev.ane = s.dev.ane →
         VaneServerStepReachesTrace target done s' tr) →
       VaneServerStepReachesTrace target done s tr := by
-  induction budget using Nat.strongRecOn with
-  | ind budget ih =>
-    intro s tr hbud hinv hpc hx9 hx10 hx11 hx14 hdrop hcont
-    have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-    refine ss_cbz_false 64 .x10 0x44#64 hinv.running hpc hinv.memOk (by rw [hx10]; decide) ?_
-    refine ss_movz 65 .x0 0#16 0 0#64 hinv.running rfl hinv.memOk ?_
-    refine ss_movReg 66 .x1 .x9 (srvBssAddr P.L P.L.reqBufBssOff) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx9]) ?_
-    refine ss_movReg 67 .x2 .x10 16#64 hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx10]) ?_
-    refine ss_movz 68 .x8 63#16 0 SYS_READ hinv.running rfl hinv.memOk ?_
-    apply srv_with_state; intro sPre hsPre
-    have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; simp [hinv.running]
-    have hPre_pc : sPre.cpu.pc = pcAt 69 := by rw [hsPre]; simp
-    have hPre_memEq : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; simp
-    have hPre_mem : ServerMemOk P ctx sPre.cpu.mem := by rw [hPre_memEq]; exact hinv.memOk
-    have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; simp
-    have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-    rcases hinv.fd0 with ⟨d0, hd0, hdk0, hdr0⟩
-    refine step_srv_read_pipe_eof (idx := 69) (desc := d0) hPre_run hPre_pc
-      (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 69) (by decide) rfl)
-      (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-      (by rw [hPre_os]; exact hd0) hdk0 hdr0
-      (by have hx1' : sPre.cpu.readReg64 Reg.x1 = srvBssAddr P.L P.L.reqBufBssOff := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-          have hx2' : sPre.cpu.readReg64 Reg.x2 = 16#64 := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-          rw [hx1', hx2']; unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; simp; omega)
-      (by have hx2' : sPre.cpu.readReg64 Reg.x2 = 16#64 := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-          rw [hx2']; unfold MAX_RW_COUNT; decide)
-      (by rw [hPre_os, hdrop]; rfl) (by rw [hPre_os]; exact hinv.stdinQueueNil) ?_ ?_
-    · intro hpos sve' _
-      apply srv_with_state; intro sE hsE
-      have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-      have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-      have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-          sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-        rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-        · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-            beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-      have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-      refine ss_cmpReg 70 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-      refine ss_bCond_true 71 64 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-        (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-      apply srv_with_state; intro sL hsL
-      have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-      have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-      have hL_inv : ServerExecInv P ctx sL loaded shmBase :=
-        serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-          (by rw [hsL, hsE, hPre_dev]; rfl)
-          (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg])
-      refine ih sL.dev.eintrBudget
-        (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hpos; simp [VaneDeviceState.consumeEintr]; omega)
-        (Nat.le_refl _) hL_inv (by rw [hsL]; simp)
-        (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-        (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-        (by rw [hsL]; simp [hE_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11])
-        (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-        (by rw [hL_os]; exact hdrop) ?_
-      intro s' hinv' hpc' hmem' hos' hane'
-      exact hcont s' hinv' hpc' (hmem'.trans hL_mem) (hos'.trans hL_os) (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl))
-    · intro sve' _
-      apply srv_with_state; intro sR hsR
-      have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-      have hR_mem : ServerMemOk P ctx sR.cpu.mem := by rw [hsR]; simp [hPre_memEq, hinv.memOk]
-      have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-          sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-        rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-        · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-            beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-      have hR_x0 : sR.cpu.readReg64 .x0 = 0#64 := by rw [hsR]; simp [syscallRetState_readReg64]
-      refine ss_cmpReg 70 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-      refine ss_bCond_false 71 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-        (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]; decide) ?_
-      refine ss_cbz_true 72 79 .x0 0x1c#64 (by simp [hR_run]) rfl (by simpa using hR_mem) (by simp [hR_x0]) ?_
-      refine ss_cbz_true 79 256 .x11 0x2c4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-        (by simp [hR_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11]) ?_
-      apply srv_with_state; intro sEnd hsEnd
-      have hEnd_mem : sEnd.cpu.mem = s.cpu.mem := by rw [hsEnd, hsR]; simp [hPre_memEq]
-      have hEnd_os : sEnd.cpu.os = s.cpu.os := by rw [hsEnd, hsR]; simp [hPre_os]
-      have hEnd_inv : ServerExecInv P ctx sEnd loaded shmBase :=
-        serverExecInv_of_unchanged hinv (by rw [hsEnd]; simp [hR_run]) hEnd_mem (by rw [hEnd_os])
-          (by rw [hsEnd, hsR, hPre_dev])
-          (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsEnd, hR_reg])
-      exact hcont sEnd hEnd_inv (by rw [hsEnd]; simp) hEnd_mem hEnd_os (by rw [hsEnd, hsR, hPre_dev])
+  intro s tr hbud hinv hpc hx9 hx10 hx11 hx14 hdrop hcont
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  rcases hinv.fd0 with ⟨d0, hfd0, hdk0, hdr0⟩
+  have hva : (srvBssAddr P.L P.L.reqBufBssOff).toNat + 16 ≤ USER_VA_LIMIT := by
+    unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+  refine pipe_read_loop_eof (pcLoop := 64) (offDone := 0x44#64) (offErr := 0x2e0#64) budget
+    (rem := 16) hbud (by omega) hva hinv.running hpc (srvReadHdrFetches hinv.memOk)
+    hx9 hx10 hx14 hfd0 hdk0 hdr0 hdrop hinv.stdinQueueNil ?_
+  intro s' hrun' hpc' hmem' hos' hane' hreg'
+  refine ss_cbz_true 79 256 .x11 0x2c4#64 hrun' hpc' (hmem' ▸ hinv.memOk)
+    (by rw [hreg' 11#5 (by decide) (by decide) (by decide) (by decide), hx11]) ?_
+  exact hcont _ (serverExecInv_of_unchanged hinv (by simp [hrun']) (by simpa using hmem')
+    (by simp [hos']) hane' (fun r hr => by
+      rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        exact hreg' _ (by decide) (by decide) (by decide) (by decide)))
+    rfl (by simpa using hmem') (by simpa using hos') hane'
 
 /-- Truncated header at `read_hdr_loop` (`pcAt 64`) when `0 < got + avail.length` and
     `avail.length < rem` (`got + rem = 16`): reaches `shutdown_trunc` (`pcAt 258`), preserving
@@ -371,210 +322,28 @@ theorem read_hdr_loop_trunc {target : TaskStream.Target} {chain buf srv}
         (∃ ev, s'.cpu.os.trace = s.cpu.os.trace ++ ev ∧ stdoutBytesOfTrace ev = [] ∧ stderrBytesOfTrace ev = []) →
         VaneServerStepReachesTrace target done s' tr) →
       VaneServerStepReachesTrace target done s tr := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    intro s tr got rem avail hmeas hsum hpos hlt hinv hpc hx9 hx10 hx11 hx14 hdrop hcont
-    have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-    refine ss_cbz_false 64 .x10 0x44#64 hinv.running hpc hinv.memOk
-      (by rw [hx10]; exact bss_addr_ne_of_disjoint (a := rem) (b := 0) (by omega) (by omega) (by decide)) ?_
-    refine ss_movz 65 .x0 0#16 0 0#64 hinv.running rfl hinv.memOk ?_
-    refine ss_movReg 66 .x1 .x9 (srvBssAddr P.L (P.L.reqBufBssOff + got)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx9]) ?_
-    refine ss_movReg 67 .x2 .x10 (BitVec.ofNat 64 rem) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx10]) ?_
-    refine ss_movz 68 .x8 63#16 0 SYS_READ hinv.running rfl hinv.memOk ?_
-    apply srv_with_state; intro sPre hsPre
-    have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; simp [hinv.running]
-    have hPre_pc : sPre.cpu.pc = pcAt 69 := by rw [hsPre]; simp
-    have hPre_memEq : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; simp
-    have hPre_mem : ServerMemOk P ctx sPre.cpu.mem := by rw [hPre_memEq]; exact hinv.memOk
-    have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; simp
-    have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-    have hPre_x1 : sPre.cpu.readReg64 Reg.x1 = srvBssAddr P.L (P.L.reqBufBssOff + got) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-    have hPre_x2 : sPre.cpu.readReg64 Reg.x2 = BitVec.ofNat 64 rem := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-    rcases hinv.fd0 with ⟨d0, hd0, hdk0, hdr0⟩
-    cases hav : avail with
-    | nil =>
-      have hgotPos : 0 < got := by rw [hav] at hpos; simp at hpos; omega
-      have hremPos : 0 < rem := by rw [hav] at hlt; simp at hlt; omega
-      refine step_srv_read_pipe_eof (idx := 69) (desc := d0) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 69) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd0) hdk0 hdr0
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; unfold MAX_RW_COUNT; omega)
-        (by rw [hPre_os, hdrop, hav]; rfl) (by rw [hPre_os]; exact hinv.stdinQueueNil) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 70 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 71 64 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        refine ih (sL.dev.eintrBudget + 0)
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; simp [hav] at hmeas; omega)
-          (got := got) (rem := rem) (avail := []) (Nat.le_refl _) hsum (by omega) (by omega)
-          (serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg]))
-          (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          (by rw [hL_os, hdrop, hav]) ?_
-        intro s' hinv' hpc' hshm' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' (fun off hoff => (hshm' off hoff).trans (by rw [hL_mem]))
-          (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro sve' _
-        apply srv_with_state; intro sR hsR
-        have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-        have hR_mem : ServerMemOk P ctx sR.cpu.mem := by rw [hsR]; simp [hPre_memEq, hinv.memOk]
-        have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hR_x0 : sR.cpu.readReg64 .x0 = 0#64 := by rw [hsR]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 70 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-        refine ss_bCond_false 71 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]; decide) ?_
-        refine ss_cbz_true 72 79 .x0 0x1c#64 (by simp [hR_run]) rfl (by simpa using hR_mem) (by simp [hR_x0]) ?_
-        refine ss_cbz_false 79 .x11 0x2c4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [hR_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11]
-              exact bss_addr_ne_of_disjoint (a := got) (b := 0) (by omega) (by omega) (by decide)) ?_
-        refine ss_b 80 258 0x2c8#64 (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        apply srv_with_state; intro sEnd hsEnd
-        have hEnd_mem : sEnd.cpu.mem = s.cpu.mem := by rw [hsEnd, hsR]; simp [hPre_memEq]
-        have hEnd_os : sEnd.cpu.os = s.cpu.os := by rw [hsEnd, hsR]; simp [hPre_os]
-        exact hcont sEnd
-          (serverExecInv_of_unchanged hinv (by rw [hsEnd]; simp [hR_run]) hEnd_mem (by rw [hEnd_os])
-            (by rw [hsEnd, hsR, hPre_dev])
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsEnd, hR_reg]))
-          (by rw [hsEnd]; simp) (fun _ _ => by rw [hEnd_mem]) (by rw [hsEnd, hsR, hPre_dev])
-          ⟨[], by rw [hEnd_os]; simp, rfl, rfl⟩
-    | cons b bs =>
-      refine step_srv_read_pipe_avail (idx := 69) (desc := d0) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 69) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd0) hdk0 hdr0
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; unfold MAX_RW_COUNT; omega)
-        (by rw [hPre_os, hdrop, hav]; rfl)
-        (fun k hk1 hk2 => by
-          rw [hPre_x1, hPre_memEq]
-          have hkle : k ≤ rem := by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hk2; omega
-          exact hinv.memOk.canWrite_bss (by omega)) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 70 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 71 64 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        refine ih (sL.dev.eintrBudget + (b :: bs).length)
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; simp [hav] at hmeas; omega)
-          (got := got) (rem := rem) (avail := b :: bs) (Nat.le_refl _) hsum (by simp [hav] at hpos; omega) (by simp [hav] at hlt; omega)
-          (serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg]))
-          (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          (by rw [hL_os, hdrop, hav]) ?_
-        intro s' hinv' hpc' hshm' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' (fun off hoff => (hshm' off hoff).trans (by rw [hL_mem]))
-          (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro k hk1 hk2 sve' _
-        have hkleAv : k ≤ (b :: bs).length := by rw [hPre_os, hdrop, hav] at hk2; omega
-        have hkle : k ≤ rem := by rw [hav] at hlt; omega
-        have htakeEq : (sPre.cpu.os.fs.stdin.drop sPre.cpu.os.fs.stdinPos).take k = (b :: bs).take k := by
-          rw [hPre_os, hdrop, hav]
-        have htkLen : ((b :: bs).take k).length = k := List.length_take_of_le hkleAv
-        apply srv_with_state; intro sR hsR
-        have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-        have hR_memEq : sR.cpu.mem = s.cpu.mem.writeBytes (srvBssAddr P.L (P.L.reqBufBssOff + got)) ((b :: bs).take k) := by
-          rw [hsR]; simp [hPre_memEq, hPre_x1, htakeEq]
-        have hR_mem : ServerMemOk P ctx sR.cpu.mem := by
-          rw [hR_memEq]; exact hinv.memOk.writeBytes ((b :: bs).take k) (by rw [htkLen]; exact hinv.memOk.canWrite_bss (by omega))
-        have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hR_x0 : sR.cpu.readReg64 .x0 = BitVec.ofNat 64 k := by rw [hsR]; simp [syscallRetState_readReg64]
-        have hkNeEintr : (BitVec.ofNat 64 k == -EINTR) = false := beq_false_of_ne fun heq => by
-          have := congrArg BitVec.toNat heq; have hE : (-EINTR : BitVec 64).toNat = 2 ^ 64 - 4 := by decide
-          rw [hE, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this; omega
-        have hkNe0 : BitVec.ofNat 64 k ≠ 0#64 := bss_addr_ne_of_disjoint (a := k) (b := 0) (by omega) (by omega) (by decide)
-        refine ss_cmpReg 70 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-        refine ss_bCond_false 71 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14, hkNeEintr]) ?_
-        refine ss_cbz_false 72 .x0 0x1c#64 (by simp [hR_run]) rfl (by simpa using hR_mem) (by simp [hR_x0, hkNe0]) ?_
-        refine ss_cmpImm 73 .x0 0#12 false (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        refine ss_bCond_false 74 .LT 0x2e0#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simpa [hR_x0] using condHolds_lt_of_lt_2_63 (v := BitVec.ofNat 64 k) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)) ?_
-        refine ss_addRegLsl 75 .x9 .x9 .x0 0 (srvBssAddr P.L (P.L.reqBufBssOff + (got + k)))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [hR_x0, hR_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9, srvBssAddr_add, Nat.add_assoc]) ?_
-        refine ss_addRegLsl 76 .x11 .x11 .x0 0 (BitVec.ofNat 64 (got + k))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [readReg64_writeReg64_gpr, hR_x0, hR_reg 11#5 (by decide) (by decide) (by decide) (by decide), hx11, bv64_add_ofNat]) ?_
-        refine ss_subReg 77 .x10 .x10 .x0 (BitVec.ofNat 64 (rem - k))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [readReg64_writeReg64_gpr, hR_x0, hR_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10, bv64_sub_ofNat hkle (by omega)]) ?_
-        refine ss_b 78 64 0xffffffffffffffc8#64 (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        apply srv_with_state; intro sNext hsNext
-        have hNext_os : sNext.cpu.os = (s.cpu.os.setFs ({ s.cpu.os.fs with stdinPos := s.cpu.os.fs.stdinPos + k }.setFd 0#64 (some { d0 with offset := s.cpu.os.fs.stdinPos + k }))).appendTrace (TraceEvent.ofStdinBytes ((b :: bs).take k)) := by
-          rw [hsNext, hsR]; simp only [setPC_os, writeReg64_os, setPState_os, syscallRetState_os]; rw [htakeEq, hPre_os]
-        have hNext_inv : ServerExecInv P ctx sNext loaded shmBase :=
-          serverExecInv_after_reqBuf_write hinv (off := got) (chunk := (b :: bs).take k) (desc := d0)
-            (newPos := s.cpu.os.fs.stdinPos + k) (by omega)
-            (by rw [hsNext]; simp [hR_run]) (by rw [hsNext]; simpa using hR_memEq) hNext_os (by rw [hsNext, hsR, hPre_dev]) hdk0 hdr0
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsNext, readReg64_writeReg64_gpr, hR_reg])
-        have hNext_drop : sNext.cpu.os.fs.stdin.drop sNext.cpu.os.fs.stdinPos = (b :: bs).drop k := by
-          rw [hNext_os]; simp only [appendTrace_fs, setFs_fs, FsState.setFd]
-          rw [← List.drop_drop, hdrop, hav]
-        have hNext_outErr := traceBytes_ofStdinBytes ((b :: bs).take k)
-        refine ih (sNext.dev.eintrBudget + ((b :: bs).drop k).length)
-          (by rw [hsNext, hsR, hPre_dev]; simp [hav] at hmeas; simp; omega)
-          (got := got + k) (rem := rem - k) (avail := (b :: bs).drop k)
-          (Nat.le_refl _) (by omega) (by omega) (by rw [hav] at hlt; simp only [List.length_drop, List.length_cons] at hlt hkleAv ⊢; omega)
-          hNext_inv (by rw [hsNext]; simp)
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          hNext_drop ?_
-        intro s' hinv' hpc' hshm' hane' ⟨ev, htr', ho', he'⟩
-        refine hcont s' hinv' hpc' ?_
-          (hane'.trans (by rw [hsNext, hsR, hPre_dev]))
-          ⟨TraceEvent.ofStdinBytes ((b :: bs).take k) ++ ev, by rw [htr', hNext_os]; simp [List.append_assoc],
-            by rw [stdoutBytesOfTrace_append, hNext_outErr.1, ho']; rfl,
-            by rw [stderrBytesOfTrace_append, hNext_outErr.2, he']; rfl⟩
-        intro off hoff
-        rw [hshm' off hoff, hsNext]; simp only [setPC_mem, writeReg64_mem, setPState_mem, hR_memEq]
-        exact writeBytes_bss_shm_unchanged hinv.shmMapped (by rw [htkLen]; omega) hoff
+  intro s tr got rem avail hmeas hsum hpos hlt hinv hpc hx9 hx10 hx11 hx14 hdrop hcont
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  rcases hinv.fd0 with ⟨d0, hfd0, hdk0, hdr0⟩
+  have hva : (srvBssAddr P.L (P.L.reqBufBssOff + got)).toNat + rem ≤ USER_VA_LIMIT := by
+    unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+  refine pipe_read_loop_trunc (pcLoop := 64) (offDone := 0x44#64) (offErr := 0x2e0#64) n
+    hmeas hlt hva hinv.running hpc
+    (fun m' hf => srvReadHdrFetches (serverMemOk_of_frame hinv.memOk hf))
+    hx9 hx10 hx11 hx14 (hinv.memOk.canWrite_bss (by omega)) hfd0 hdk0 hdr0 hdrop hinv.stdinQueueNil ?_
+  intro s' hrun' hpc' hx11' hf' hout' hq' hcl' hfd0' hfdn' hane' htr' hreg'
+  have hinv' := srvExecInv_after_pipe_read (off := got) (rem := rem) (by omega) hinv hrun' hf' hout'
+    hq' hcl' hfd0' hfdn' hane'
+    (fun r hr => by
+      rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        exact hreg' _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))
+  have hx11Ne : s'.cpu.readReg64 .x11 ≠ 0#64 := by
+    rw [hx11']; exact bss_addr_ne_of_disjoint (a := got + avail.length) (b := 0) (by omega) (by omega) (by decide)
+  refine ss_cbz_false 79 .x11 0x2c4#64 hrun' hpc' hinv'.memOk hx11Ne ?_
+  refine ss_b 80 258 0x2c8#64 (by simp [hrun']) rfl (by simpa using hinv'.memOk) ?_
+  exact hcont _ (serverExecInv_of_unchanged hinv' (by simp [hrun']) rfl rfl rfl (fun _ _ => rfl))
+    rfl (shm_preserved_of_reqBuf_hout hinv.shmMapped (by omega) hout') hane' htr'
 
 -- ============================================================================
 -- 4. `read_payload_loop` (`pcAt 87`): Complete 4B vs Truncated Payload
@@ -608,160 +377,25 @@ theorem read_payload_loop_full {target : TaskStream.Target} {chain buf srv}
         (∃ ev, s'.cpu.os.trace = s.cpu.os.trace ++ ev ∧ stdoutBytesOfTrace ev = [] ∧ stderrBytesOfTrace ev = []) →
         VaneServerStepReachesTrace target done s' tr) →
       VaneServerStepReachesTrace target done s tr := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    intro s tr got rem chunk rest hmeas hsum hclen hinv hpc hx15 hx9 hx10 hx14 hdrop hcont
-    cases rem with
-    | zero =>
-      have hcnil : chunk = [] := List.eq_nil_of_length_eq_zero hclen; subst hcnil
-      refine ss_cbz_true 87 100 .x10 0x34#64 hinv.running hpc hinv.memOk hx10 ?_
-      exact hcont _ (serverExecInv_of_unchanged hinv hinv.running rfl rfl rfl (fun _ _ => rfl)) rfl hx15 rfl (fun _ _ => rfl) (by simpa using hdrop) rfl ⟨[], by simp, rfl, rfl⟩
-    | succ rem' =>
-      have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-      refine ss_cbz_false 87 .x10 0x34#64 hinv.running hpc hinv.memOk
-        (by rw [hx10]; exact bss_addr_ne_of_disjoint (a := rem' + 1) (b := 0) (by omega) (by omega) (by decide)) ?_
-      refine ss_movz 88 .x0 0#16 0 0#64 hinv.running rfl hinv.memOk ?_
-      refine ss_movReg 89 .x1 .x9 (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx9]) ?_
-      refine ss_movReg 90 .x2 .x10 (BitVec.ofNat 64 (rem' + 1)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx10]) ?_
-      refine ss_movz 91 .x8 63#16 0 SYS_READ hinv.running rfl hinv.memOk ?_
-      apply srv_with_state; intro sPre hsPre
-      have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; simp [hinv.running]
-      have hPre_pc : sPre.cpu.pc = pcAt 92 := by rw [hsPre]; simp
-      have hPre_memEq : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; simp
-      have hPre_mem : ServerMemOk P ctx sPre.cpu.mem := by rw [hPre_memEq]; exact hinv.memOk
-      have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; simp
-      have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-      have hPre_x1 : sPre.cpu.readReg64 Reg.x1 = srvBssAddr P.L (P.L.reqBufBssOff + 16 + got) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-      have hPre_x2 : sPre.cpu.readReg64 Reg.x2 = BitVec.ofNat 64 (rem' + 1) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-      rcases hinv.fd0 with ⟨d0, hd0, hdk0, hdr0⟩
-      have hNonEmpty : (sPre.cpu.os.fs.stdin.drop sPre.cpu.os.fs.stdinPos).isEmpty = false := by
-        rw [hPre_os, hdrop]; cases hc : chunk with | nil => simp [hc] at hclen | cons _ _ => rfl
-      refine step_srv_read_pipe_avail (idx := 92) (desc := d0) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 92) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd0) hdk0 hdr0
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; exact Nat.lt_min.mpr ⟨Nat.succ_pos _, by decide⟩)
-        hNonEmpty
-        (fun k hk1 hk2 => by
-          rw [hPre_x1, hPre_memEq]
-          have hkle : k ≤ rem' + 1 := by
-            rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hk2
-            exact Nat.le_trans hk2 (Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _))
-          exact hinv.memOk.canWrite_bss (by omega)) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 93 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 94 87 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        refine ih (sL.dev.eintrBudget + (rem' + 1))
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; omega)
-          (got := got) (rem := rem' + 1) (chunk := chunk) (rest := rest) (Nat.le_refl _) hsum hclen
-          (serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg]))
-          (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 15#5 (by decide) (by decide) (by decide) (by decide), hx15])
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          (by rw [hL_os]; exact hdrop) ?_
-        intro s' hinv' hpc' hx15' hrb' hdisj' hdrop' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' hx15' hrb' (fun a ha => (hdisj' a ha).trans (by rw [hL_mem]))
-          hdrop' (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro k hk1 hk2 sve' _
-        have hkle : k ≤ rem' + 1 := by
-          rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hk2
-          exact Nat.le_trans hk2 (Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _))
-        have htakeEq : (sPre.cpu.os.fs.stdin.drop sPre.cpu.os.fs.stdinPos).take k = chunk.take k := by
-          rw [hPre_os, hdrop, List.take_append_of_le_length (by omega)]
-        have htkLen : (chunk.take k).length = k := List.length_take_of_le (by omega)
-        apply srv_with_state; intro sR hsR
-        have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-        have hR_memEq : sR.cpu.mem = s.cpu.mem.writeBytes (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) (chunk.take k) := by
-          rw [hsR]; simp [hPre_memEq, hPre_x1, htakeEq]
-        have hR_mem : ServerMemOk P ctx sR.cpu.mem := by
-          rw [hR_memEq]; exact hinv.memOk.writeBytes (chunk.take k) (by rw [htkLen]; exact hinv.memOk.canWrite_bss (by omega))
-        have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hR_x0 : sR.cpu.readReg64 .x0 = BitVec.ofNat 64 k := by rw [hsR]; simp [syscallRetState_readReg64]
-        have hkNeEintr : (BitVec.ofNat 64 k == -EINTR) = false := beq_false_of_ne fun heq => by
-          have := congrArg BitVec.toNat heq; have hE : (-EINTR : BitVec 64).toNat = 2 ^ 64 - 4 := by decide
-          rw [hE, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this; omega
-        refine ss_cmpReg 93 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-        refine ss_bCond_false 94 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14, hkNeEintr]) ?_
-        refine ss_cmpImm 95 .x0 0#12 false (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        refine ss_bCond_false 96 .LE 0x288#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simpa [hR_x0] using condHolds_le_zero_of_pos (v := BitVec.ofNat 64 k) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)) ?_
-        refine ss_addRegLsl 97 .x9 .x9 .x0 0 (srvBssAddr P.L (P.L.reqBufBssOff + 16 + (got + k)))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [hR_x0, hR_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9, srvBssAddr_add, Nat.add_assoc]) ?_
-        refine ss_subReg 98 .x10 .x10 .x0 (BitVec.ofNat 64 (rem' + 1 - k))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [readReg64_writeReg64_gpr, hR_x0, hR_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10, bv64_sub_ofNat hkle (by omega)]) ?_
-        refine ss_b 99 87 0xffffffffffffffd0#64 (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        apply srv_with_state; intro sNext hsNext
-        have hNext_os : sNext.cpu.os = (s.cpu.os.setFs ({ s.cpu.os.fs with stdinPos := s.cpu.os.fs.stdinPos + k }.setFd 0#64 (some { d0 with offset := s.cpu.os.fs.stdinPos + k }))).appendTrace (TraceEvent.ofStdinBytes (chunk.take k)) := by
-          rw [hsNext, hsR]; simp only [setPC_os, writeReg64_os, setPState_os, syscallRetState_os]; rw [htakeEq, hPre_os]
-        have hNext_inv : ServerExecInv P ctx sNext loaded shmBase :=
-          serverExecInv_after_reqBuf_write hinv (off := 16 + got) (chunk := chunk.take k) (desc := d0)
-            (newPos := s.cpu.os.fs.stdinPos + k) (by omega)
-            (by rw [hsNext]; simp [hR_run]) (by rw [hsNext]; simpa [Nat.add_assoc] using hR_memEq) hNext_os (by rw [hsNext, hsR, hPre_dev]) hdk0 hdr0
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsNext, readReg64_writeReg64_gpr, hR_reg])
-        have hNext_drop : sNext.cpu.os.fs.stdin.drop sNext.cpu.os.fs.stdinPos = chunk.drop k ++ rest := by
-          rw [hNext_os]; simp only [appendTrace_fs, setFs_fs, FsState.setFd]
-          rw [← List.drop_drop, hdrop, List.drop_append_of_le_length (by omega)]
-        have hNext_outErr := traceBytes_ofStdinBytes (chunk.take k)
-        refine ih (sNext.dev.eintrBudget + (rem' + 1 - k))
-          (by rw [hsNext, hsR, hPre_dev]; omega)
-          (got := got + k) (rem := rem' + 1 - k) (chunk := chunk.drop k) (rest := rest)
-          (Nat.le_refl _) (by omega) (by simp [hclen]) hNext_inv (by rw [hsNext]; simp)
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hR_reg 15#5 (by decide) (by decide) (by decide) (by decide), hx15])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          hNext_drop ?_
-        intro s' hinv' hpc' hx15' hrb' hdisj' hdrop' hane' ⟨ev, htr', ho', he'⟩
-        have hrbFull : s'.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) (rem' + 1) = chunk := by
-          have hsp : rem' + 1 = k + (rem' + 1 - k) := by omega
-          rw [hsp, readBytes_append_split, srvBssAddr_add, show P.L.reqBufBssOff + 16 + got + k = P.L.reqBufBssOff + 16 + (got + k) by omega, hrb']
-          have hfirst : s'.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) k = chunk.take k := by
-            have hrb0 : sNext.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) k = chunk.take k := by
-              rw [hsNext]; simp only [setPC_mem, writeReg64_mem, setPState_mem, hR_memEq]
-              simpa [htkLen] using writeBytes_readBytes_eq s.cpu.mem (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) (chunk.take k) (by omega)
-            rw [← hrb0]; apply List.ext_getElem (by rw [readBytes_len, readBytes_len])
-            intro i hi1 _; have hi : i < k := by rw [readBytes_len] at hi1; exact hi1
-            rw [readBytes_getElem _ _ _ i hi, readBytes_getElem _ _ _ i hi, srvBssAddr_add]
-            exact hdisj' _ (fun j hj heq => by
-              have := congrArg BitVec.toNat heq; unfold srvBssAddr at this
-              rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this; omega)
-          rw [hfirst, List.take_append_drop]
-        refine hcont s' hinv' hpc' hx15' hrbFull ?_ hdrop'
-          (hane'.trans (by rw [hsNext, hsR, hPre_dev]))
-          ⟨TraceEvent.ofStdinBytes (chunk.take k) ++ ev, by rw [htr', hNext_os]; simp [List.append_assoc],
-            by rw [stdoutBytesOfTrace_append, hNext_outErr.1, ho']; rfl,
-            by rw [stderrBytesOfTrace_append, hNext_outErr.2, he']; rfl⟩
-        intro a ha
-        rw [hdisj' a (fun j hj => ha (k + j) (by omega) ∘ fun h => by rw [h]; congr 1; omega), hsNext]
-        simp only [setPC_mem, writeReg64_mem, setPState_mem, hR_memEq]
-        exact writeBytes_read8_disjoint s.cpu.mem _ fun j hj heq =>
-          ha j (by rw [htkLen] at hj; omega) (by rw [heq, srvBssAddr_add])
+  intro s tr got rem chunk rest hmeas hsum hclen hinv hpc hx15 hx9 hx10 hx14 hdrop hcont
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  rcases hinv.fd0 with ⟨d0, hfd0, hdk0, hdr0⟩
+  have hva : (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)).toNat + rem ≤ USER_VA_LIMIT := by
+    unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+  refine pipe_read_nogot_loop_full (pcLoop := 87) (pcDone := 100) (offDone := 0x34#64) (offErr := 0x288#64)
+    (by decide) n hmeas hva hclen hinv.running hpc
+    (fun m' hf => srvReadPayloadFetches (serverMemOk_of_frame hinv.memOk hf))
+    hx9 hx10 hx14 (hinv.memOk.canWrite_bss (by omega)) hfd0 hdk0 hdr0 hdrop ?_
+  intro s' hrun' hpc' hf' hrb' hout' hdrop' hq' hcl' hfd0' hfdn' hane' htr' hreg'
+  have hinv' := srvExecInv_after_pipe_read (off := 16 + got) (rem := rem) (by omega) hinv hrun' hf'
+    (by simpa [Nat.add_assoc] using hout') (hq'.trans hinv.stdinQueueNil) hcl' hfd0' hfdn' hane'
+    (fun r hr => by
+      rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        exact hreg' _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))
+  exact hcont s' hinv' hpc'
+    (by rw [hreg' 15#5 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide), hx15])
+    hrb' (fun a ha => hout' a fun j hj heq => ha j hj (by rw [heq, srvBssAddr_add])) hdrop' hane' htr'
 
 /-- Truncated payload at `read_payload_loop` (`pcAt 87`) when `avail.length < rem` (`got + rem = 4`):
     reaches `shutdown_trunc` (`pcAt 258`), preserving `ServerExecInv`, `SHM_SLOT`, `stdoutBytes`, `stderrBytes`. -/
@@ -787,199 +421,25 @@ theorem read_payload_loop_trunc {target : TaskStream.Target} {chain buf srv}
         (∃ ev, s'.cpu.os.trace = s.cpu.os.trace ++ ev ∧ stdoutBytesOfTrace ev = [] ∧ stderrBytesOfTrace ev = []) →
         VaneServerStepReachesTrace target done s' tr) →
       VaneServerStepReachesTrace target done s tr := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    intro s tr got rem avail hmeas hsum hlt hinv hpc hx9 hx10 hx14 hdrop hcont
-    have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-    refine ss_cbz_false 87 .x10 0x34#64 hinv.running hpc hinv.memOk
-      (by rw [hx10]; exact bss_addr_ne_of_disjoint (a := rem) (b := 0) (by omega) (by omega) (by decide)) ?_
-    refine ss_movz 88 .x0 0#16 0 0#64 hinv.running rfl hinv.memOk ?_
-    refine ss_movReg 89 .x1 .x9 (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx9]) ?_
-    refine ss_movReg 90 .x2 .x10 (BitVec.ofNat 64 rem) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx10]) ?_
-    refine ss_movz 91 .x8 63#16 0 SYS_READ hinv.running rfl hinv.memOk ?_
-    apply srv_with_state; intro sPre hsPre
-    have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; simp [hinv.running]
-    have hPre_pc : sPre.cpu.pc = pcAt 92 := by rw [hsPre]; simp
-    have hPre_memEq : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; simp
-    have hPre_mem : ServerMemOk P ctx sPre.cpu.mem := by rw [hPre_memEq]; exact hinv.memOk
-    have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; simp
-    have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-    have hPre_x1 : sPre.cpu.readReg64 Reg.x1 = srvBssAddr P.L (P.L.reqBufBssOff + 16 + got) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-    have hPre_x2 : sPre.cpu.readReg64 Reg.x2 = BitVec.ofNat 64 rem := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-    rcases hinv.fd0 with ⟨d0, hd0, hdk0, hdr0⟩
-    cases hav : avail with
-    | nil =>
-      have hremPos : 0 < rem := by rw [hav] at hlt; simp at hlt; omega
-      refine step_srv_read_pipe_eof (idx := 92) (desc := d0) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 92) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd0) hdk0 hdr0
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; unfold MAX_RW_COUNT; omega)
-        (by rw [hPre_os, hdrop, hav]; rfl) (by rw [hPre_os]; exact hinv.stdinQueueNil) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 93 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 94 87 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        refine ih (sL.dev.eintrBudget + 0)
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; simp [hav] at hmeas; omega)
-          (got := got) (rem := rem) (avail := []) (Nat.le_refl _) hsum (by omega)
-          (serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg]))
-          (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          (by rw [hL_os, hdrop, hav]) ?_
-        intro s' hinv' hpc' hshm' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' (fun off hoff => (hshm' off hoff).trans (by rw [hL_mem]))
-          (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro sve' _
-        apply srv_with_state; intro sR hsR
-        have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-        have hR_mem : ServerMemOk P ctx sR.cpu.mem := by rw [hsR]; simp [hPre_memEq, hinv.memOk]
-        have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hR_x0 : sR.cpu.readReg64 .x0 = 0#64 := by rw [hsR]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 93 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-        refine ss_bCond_false 94 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]; decide) ?_
-        refine ss_cmpImm 95 .x0 0#12 false (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        refine ss_bCond_true 96 258 .LE 0x288#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simpa [hR_x0] using condHolds_le_zero_of_zero) ?_
-        apply srv_with_state; intro sEnd hsEnd
-        have hEnd_mem : sEnd.cpu.mem = s.cpu.mem := by rw [hsEnd, hsR]; simp [hPre_memEq]
-        have hEnd_os : sEnd.cpu.os = s.cpu.os := by rw [hsEnd, hsR]; simp [hPre_os]
-        exact hcont sEnd
-          (serverExecInv_of_unchanged hinv (by rw [hsEnd]; simp [hR_run]) hEnd_mem (by rw [hEnd_os])
-            (by rw [hsEnd, hsR, hPre_dev])
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsEnd, hR_reg]))
-          (by rw [hsEnd]; simp) (fun _ _ => by rw [hEnd_mem]) (by rw [hsEnd, hsR, hPre_dev])
-          ⟨[], by rw [hEnd_os]; simp, rfl, rfl⟩
-    | cons b bs =>
-      refine step_srv_read_pipe_avail (idx := 92) (desc := d0) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 92) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd0) hdk0 hdr0
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; unfold MAX_RW_COUNT; omega)
-        (by rw [hPre_os, hdrop, hav]; rfl)
-        (fun k hk1 hk2 => by
-          rw [hPre_x1, hPre_memEq]
-          have hkle : k ≤ rem := by rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at hk2; omega
-          exact hinv.memOk.canWrite_bss (by omega)) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 93 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 94 87 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        refine ih (sL.dev.eintrBudget + (b :: bs).length)
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; simp [hav] at hmeas; omega)
-          (got := got) (rem := rem) (avail := b :: bs) (Nat.le_refl _) hsum (by simp [hav] at hlt; omega)
-          (serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg]))
-          (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          (by rw [hL_os, hdrop, hav]) ?_
-        intro s' hinv' hpc' hshm' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' (fun off hoff => (hshm' off hoff).trans (by rw [hL_mem]))
-          (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro k hk1 hk2 sve' _
-        have hkleAv : k ≤ (b :: bs).length := by rw [hPre_os, hdrop, hav] at hk2; omega
-        have hkle : k ≤ rem := by rw [hav] at hlt; omega
-        have htakeEq : (sPre.cpu.os.fs.stdin.drop sPre.cpu.os.fs.stdinPos).take k = (b :: bs).take k := by
-          rw [hPre_os, hdrop, hav]
-        have htkLen : ((b :: bs).take k).length = k := List.length_take_of_le hkleAv
-        apply srv_with_state; intro sR hsR
-        have hR_run : sR.cpu.status = .Running := by rw [hsR]; simp [hPre_run]
-        have hR_memEq : sR.cpu.mem = s.cpu.mem.writeBytes (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)) ((b :: bs).take k) := by
-          rw [hsR]; simp [hPre_memEq, hPre_x1, htakeEq]
-        have hR_mem : ServerMemOk P ctx sR.cpu.mem := by
-          rw [hR_memEq]; exact hinv.memOk.writeBytes ((b :: bs).take k) (by rw [htkLen]; exact hinv.memOk.canWrite_bss (by omega))
-        have hR_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sR.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsR, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hR_x0 : sR.cpu.readReg64 .x0 = BitVec.ofNat 64 k := by rw [hsR]; simp [syscallRetState_readReg64]
-        have hkNeEintr : (BitVec.ofNat 64 k == -EINTR) = false := beq_false_of_ne fun heq => by
-          have := congrArg BitVec.toNat heq; have hE : (-EINTR : BitVec 64).toNat = 2 ^ 64 - 4 := by decide
-          rw [hE, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this; omega
-        refine ss_cmpReg 93 .x0 .x14 hR_run (by rw [hsR]; rfl) hR_mem ?_
-        refine ss_bCond_false 94 .EQ 0xffffffffffffffe4#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hR_x0, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14, hkNeEintr]) ?_
-        refine ss_cmpImm 95 .x0 0#12 false (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        refine ss_bCond_false 96 .LE 0x288#64 (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simpa [hR_x0] using condHolds_le_zero_of_pos (v := BitVec.ofNat 64 k) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)) ?_
-        refine ss_addRegLsl 97 .x9 .x9 .x0 0 (srvBssAddr P.L (P.L.reqBufBssOff + 16 + (got + k)))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [hR_x0, hR_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9, srvBssAddr_add, Nat.add_assoc]) ?_
-        refine ss_subReg 98 .x10 .x10 .x0 (BitVec.ofNat 64 (rem - k))
-          (by simp [hR_run]) rfl (by simpa using hR_mem)
-          (by simp [readReg64_writeReg64_gpr, hR_x0, hR_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10, bv64_sub_ofNat hkle (by omega)]) ?_
-        refine ss_b 99 87 0xffffffffffffffd0#64 (by simp [hR_run]) rfl (by simpa using hR_mem) ?_
-        apply srv_with_state; intro sNext hsNext
-        have hNext_os : sNext.cpu.os = (s.cpu.os.setFs ({ s.cpu.os.fs with stdinPos := s.cpu.os.fs.stdinPos + k }.setFd 0#64 (some { d0 with offset := s.cpu.os.fs.stdinPos + k }))).appendTrace (TraceEvent.ofStdinBytes ((b :: bs).take k)) := by
-          rw [hsNext, hsR]; simp only [setPC_os, writeReg64_os, setPState_os, syscallRetState_os]; rw [htakeEq, hPre_os]
-        have hNext_inv : ServerExecInv P ctx sNext loaded shmBase :=
-          serverExecInv_after_reqBuf_write hinv (off := 16 + got) (chunk := (b :: bs).take k) (desc := d0)
-            (newPos := s.cpu.os.fs.stdinPos + k) (by omega)
-            (by rw [hsNext]; simp [hR_run]) (by rw [hsNext]; simpa [Nat.add_assoc] using hR_memEq) hNext_os (by rw [hsNext, hsR, hPre_dev]) hdk0 hdr0
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsNext, readReg64_writeReg64_gpr, hR_reg])
-        have hNext_drop : sNext.cpu.os.fs.stdin.drop sNext.cpu.os.fs.stdinPos = (b :: bs).drop k := by
-          rw [hNext_os]; simp only [appendTrace_fs, setFs_fs, FsState.setFd]
-          rw [← List.drop_drop, hdrop, hav]
-        have hNext_outErr := traceBytes_ofStdinBytes ((b :: bs).take k)
-        refine ih (sNext.dev.eintrBudget + ((b :: bs).drop k).length)
-          (by rw [hsNext, hsR, hPre_dev]; simp [hav] at hmeas; simp; omega)
-          (got := got + k) (rem := rem - k) (avail := (b :: bs).drop k)
-          (Nat.le_refl _) (by omega) (by rw [hav] at hlt; simp only [List.length_drop, List.length_cons] at hlt hkleAv ⊢; omega)
-          hNext_inv (by rw [hsNext]; simp)
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hR_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14])
-          hNext_drop ?_
-        intro s' hinv' hpc' hshm' hane' ⟨ev, htr', ho', he'⟩
-        refine hcont s' hinv' hpc' ?_
-          (hane'.trans (by rw [hsNext, hsR, hPre_dev]))
-          ⟨TraceEvent.ofStdinBytes ((b :: bs).take k) ++ ev, by rw [htr', hNext_os]; simp [List.append_assoc],
-            by rw [stdoutBytesOfTrace_append, hNext_outErr.1, ho']; rfl,
-            by rw [stderrBytesOfTrace_append, hNext_outErr.2, he']; rfl⟩
-        intro off hoff
-        rw [hshm' off hoff, hsNext]; simp only [setPC_mem, writeReg64_mem, setPState_mem, hR_memEq]
-        exact writeBytes_bss_shm_unchanged hinv.shmMapped (by rw [htkLen]; omega) hoff
+  intro s tr got rem avail hmeas hsum hlt hinv hpc hx9 hx10 hx14 hdrop hcont
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  rcases hinv.fd0 with ⟨d0, hfd0, hdk0, hdr0⟩
+  have hva : (srvBssAddr P.L (P.L.reqBufBssOff + 16 + got)).toNat + rem ≤ USER_VA_LIMIT := by
+    unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+  refine pipe_read_nogot_loop_trunc (pcLoop := 87) (pcErr := 258) (offDone := 0x34#64) (offErr := 0x288#64)
+    (by decide) n hmeas hlt hva hinv.running hpc
+    (fun m' hf => srvReadPayloadFetches (serverMemOk_of_frame hinv.memOk hf))
+    hx9 hx10 hx14 (hinv.memOk.canWrite_bss (by omega)) hfd0 hdk0 hdr0 hdrop hinv.stdinQueueNil ?_
+  intro s' hrun' hpc' hf' hout' hq' hcl' hfd0' hfdn' hane' htr' hreg'
+  have houtAssoc : ∀ a, (∀ j < rem, a ≠ srvBssAddr P.L (P.L.reqBufBssOff + (16 + got)) + BitVec.ofNat 64 j) →
+      s'.cpu.mem.read8 a = s.cpu.mem.read8 a := by simpa [Nat.add_assoc] using hout'
+  have hinv' := srvExecInv_after_pipe_read (off := 16 + got) (rem := rem) (by omega) hinv hrun' hf' houtAssoc
+    hq' hcl' hfd0' hfdn' hane'
+    (fun r hr => by
+      rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+        exact hreg' _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))
+  exact hcont s' hinv' hpc' (shm_preserved_of_reqBuf_hout hinv.shmMapped (by omega) houtAssoc) hane' htr'
 
 -- ============================================================================
 -- 5. `write_resp_loop` (`pcAt 243`): 20-Byte Atomic Response Write
@@ -1010,134 +470,21 @@ theorem write_resp_loop_run {target : TaskStream.Target} {chain buf srv}
         (∃ ev, s'.cpu.os.trace = s.cpu.os.trace ++ ev ∧ stdoutBytesOfTrace ev = tail ∧ stderrBytesOfTrace ev = []) →
         VaneServerStepReachesTrace target done s' tr) →
       VaneServerStepReachesTrace target done s tr := by
-  induction n using Nat.strongRecOn with
-  | ind n ih =>
-    intro s tr written rem tail hmeas hsum hrb hinv hpc hx9 hx10 hx14 hcont
-    cases rem with
-    | zero =>
-      have htnil : tail = [] := by simpa [Mem.readBytes] using hrb.symm
-      subst htnil
-      refine ss_cbz_true 243 59 .x10 0xfffffffffffffd20#64 hinv.running hpc hinv.memOk hx10 ?_
-      exact hcont _ (serverExecInv_of_unchanged hinv hinv.running rfl rfl rfl (fun _ _ => rfl)) rfl rfl rfl rfl ⟨[], by simp, rfl, rfl⟩
-    | succ rem' =>
-      have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-      refine ss_cbz_false 243 .x10 0xfffffffffffffd20#64 hinv.running hpc hinv.memOk
-        (by rw [hx10]; exact bss_addr_ne_of_disjoint (a := rem' + 1) (b := 0) (by omega) (by omega) (by decide)) ?_
-      refine ss_movz 244 .x0 1#16 0 1#64 hinv.running rfl hinv.memOk ?_
-      refine ss_movReg 245 .x1 .x9 (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx9]) ?_
-      refine ss_movReg 246 .x2 .x10 (BitVec.ofNat 64 (rem' + 1)) hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx10]) ?_
-      refine ss_movz 247 .x8 64#16 0 SYS_WRITE hinv.running rfl hinv.memOk ?_
-      apply srv_with_state; intro sPre hsPre
-      have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; simp [hinv.running]
-      have hPre_pc : sPre.cpu.pc = pcAt 248 := by rw [hsPre]; simp
-      have hPre_memEq : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; simp
-      have hPre_mem : ServerMemOk P ctx sPre.cpu.mem := by rw [hPre_memEq]; exact hinv.memOk
-      have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; simp
-      have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-      have hPre_x1 : sPre.cpu.readReg64 Reg.x1 = srvBssAddr P.L (P.L.reqBufBssOff + 32 + written) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-      have hPre_x2 : sPre.cpu.readReg64 Reg.x2 = BitVec.ofNat 64 (rem' + 1) := by rw [hsPre]; simp [readReg64_writeReg64_gpr]
-      rcases hinv.fd1 with ⟨d1, hd1, hdk1, hdw1⟩
-      have hOpen1 : sPre.cpu.os.fs.isStdioClosed 1#64 = false := by
-        rw [hPre_os]; unfold FsState.isStdioClosed; simp [hinv.stdioClosed0]
-      have hMinEq : min (sPre.cpu.readReg64 Reg.x2).toNat MAX_RW_COUNT = rem' + 1 := by
-        rw [hPre_x2, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-        exact Nat.min_eq_left (Nat.le_trans (by omega : rem' + 1 ≤ 20) (by decide))
-      refine step_srv_write_pipe (idx := 248) (desc := d1) hPre_run hPre_pc
-        (hPre_pc ▸ fetch_serverStart_eq hPre_mem (idx := 248) (by decide) rfl)
-        (by rw [hsPre]; simp [readReg64_writeReg64_gpr]) (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-        (by rw [hPre_os]; exact hd1) hdk1 hdw1 hOpen1
-        (by rw [hPre_x1, hPre_x2]; unfold srvBssAddr; rw [BitVec.toNat_ofNat, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega)
-        (by omega) (by rw [hPre_x1, hPre_memEq, hMinEq]; exact hinv.memOk.canRead_bss (by omega)) ?_ ?_
-      · intro hbud sve' _
-        apply srv_with_state; intro sE hsE
-        have hE_run : sE.cpu.status = .Running := by rw [hsE]; simp [hPre_run]
-        have hE_mem : ServerMemOk P ctx sE.cpu.mem := by rw [hsE]; simp [hPre_memEq, hinv.memOk]
-        have hE_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sE.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsE, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hE_x0 : sE.cpu.readReg64 .x0 = -EINTR := by rw [hsE]; simp [syscallRetState_readReg64]
-        refine ss_cmpReg 249 .x0 .x14 hE_run (by rw [hsE]; rfl) hE_mem ?_
-        refine ss_bCond_true 250 243 .EQ 0xffffffffffffffe4#64 (by simp [hE_run]) rfl (by simpa using hE_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hE_x0, hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        apply srv_with_state; intro sL hsL
-        have hL_mem : sL.cpu.mem = s.cpu.mem := by rw [hsL, hsE]; simp [hPre_memEq]
-        have hL_os : sL.cpu.os = s.cpu.os := by rw [hsL, hsE]; simp [hPre_os]
-        refine ih (sL.dev.eintrBudget + (rem' + 1))
-          (by rw [hsL, hsE, hPre_dev]; rw [hPre_dev] at hbud; simp [VaneDeviceState.consumeEintr]; omega)
-          (written := written) (rem := rem' + 1) (tail := tail) (Nat.le_refl _) hsum (by rw [hL_mem]; exact hrb)
-          (serverExecInv_of_unchanged hinv (by rw [hsL]; simp [hE_run]) hL_mem (by rw [hL_os])
-            (by rw [hsL, hsE, hPre_dev]; rfl)
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, hE_reg]))
-          (by rw [hsL]; simp)
-          (by rw [hsL]; simp [hE_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9])
-          (by rw [hsL]; simp [hE_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10])
-          (by rw [hsL]; simp [hE_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        intro s' hinv' hpc' hmem' hfs' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' (hmem'.trans hL_mem) (by rw [hfs', hL_os])
-          (hane'.trans (by rw [hsL, hsE, hPre_dev]; rfl)) ⟨ev, by rw [htr', hL_os], ho', he'⟩
-      · intro k hk1 hk2 sve' _
-        have hkle : k ≤ rem' + 1 := by omega
-        apply srv_with_state; intro sW hsW
-        have hW_run : sW.cpu.status = .Running := by rw [hsW]; simp [hPre_run]
-        have hW_memEq : sW.cpu.mem = s.cpu.mem := by rw [hsW]; simp [hPre_memEq]
-        have hW_mem : ServerMemOk P ctx sW.cpu.mem := by rw [hW_memEq]; exact hinv.memOk
-        have hW_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 →
-            sW.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h2 h8 => by
-          rw [hsW, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-          · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-              beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8]
-        have hW_x0 : sW.cpu.readReg64 .x0 = BitVec.ofNat 64 k := by rw [hsW]; simp [syscallRetState_readReg64]
-        have hkNeEintr : (BitVec.ofNat 64 k == -EINTR) = false := beq_false_of_ne fun heq => by
-          have := congrArg BitVec.toNat heq; have hE : (-EINTR : BitVec 64).toNat = 2 ^ 64 - 4 := by decide
-          rw [hE, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at this; omega
-        refine ss_cmpReg 249 .x0 .x14 hW_run (by rw [hsW]; rfl) hW_mem ?_
-        refine ss_bCond_false 250 .EQ 0xffffffffffffffe4#64 (by simp [hW_run]) rfl (by simpa using hW_mem)
-          (by simp [(condHolds_after_cmp64 _ _).1, hW_x0, hW_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14, hkNeEintr]) ?_
-        refine ss_cmpImm 251 .x0 0#12 false (by simp [hW_run]) rfl (by simpa using hW_mem) ?_
-        refine ss_bCond_false 252 .LE 0x20#64 (by simp [hW_run]) rfl (by simpa using hW_mem)
-          (by simpa [hW_x0] using condHolds_le_zero_of_pos (v := BitVec.ofNat 64 k) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega) (by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)) ?_
-        refine ss_addRegLsl 253 .x9 .x9 .x0 0 (srvBssAddr P.L (P.L.reqBufBssOff + 32 + (written + k)))
-          (by simp [hW_run]) rfl (by simpa using hW_mem)
-          (by simp [hW_x0, hW_reg 9#5 (by decide) (by decide) (by decide) (by decide), hx9, srvBssAddr_add, Nat.add_assoc]) ?_
-        refine ss_subReg 254 .x10 .x10 .x0 (BitVec.ofNat 64 (rem' + 1 - k))
-          (by simp [hW_run]) rfl (by simpa using hW_mem)
-          (by simp [readReg64_writeReg64_gpr, hW_x0, hW_reg 10#5 (by decide) (by decide) (by decide) (by decide), hx10, bv64_sub_ofNat hkle (by omega)]) ?_
-        refine ss_b 255 243 0xffffffffffffffd0#64 (by simp [hW_run]) rfl (by simpa using hW_mem) ?_
-        apply srv_with_state; intro sNext hsNext
-        have hNext_mem : sNext.cpu.mem = s.cpu.mem := by rw [hsNext]; simp [hW_memEq]
-        have hNext_os : sNext.cpu.os = s.cpu.os.appendTrace (TraceEvent.ofBytes .stdout (s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) k)) := by
-          rw [hsNext, hsW]; simp [hPre_os, hPre_memEq, hPre_x1]
-        have hNext_fs : sNext.cpu.os.fs = s.cpu.os.fs := by rw [hNext_os]; rfl
-        have hOutErr := traceBytes_ofStdoutBytes
-          (s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) k)
-        have hSplit : tail = s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) k ++
-            s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + (written + k))) (rem' + 1 - k) := by
-          have hsp : rem' + 1 = k + (rem' + 1 - k) := by omega
-          rw [← hrb, show s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) (rem' + 1) =
-            s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) (k + (rem' + 1 - k)) from congrArg _ hsp,
-            readBytes_append_split, srvBssAddr_add,
-            show P.L.reqBufBssOff + 32 + written + k = P.L.reqBufBssOff + 32 + (written + k) by omega]
-        refine ih (sNext.dev.eintrBudget + (rem' + 1 - k))
-          (by rw [hsNext, hsW, hPre_dev]; omega)
-          (written := written + k) (rem := rem' + 1 - k)
-          (tail := s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + (written + k))) (rem' + 1 - k))
-          (Nat.le_refl _) (by omega) (by rw [hNext_mem])
-          (serverExecInv_of_unchanged hinv (by rw [hsNext]; simp [hW_run]) hNext_mem hNext_fs
-            (by rw [hsNext, hsW, hPre_dev])
-            (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsNext, readReg64_writeReg64_gpr, hW_reg]))
-          (by rw [hsNext]; simp)
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-          (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hW_reg 14#5 (by decide) (by decide) (by decide) (by decide), hx14]) ?_
-        intro s' hinv' hpc' hmem' hfs' hane' ⟨ev, htr', ho', he'⟩
-        exact hcont s' hinv' hpc' (hmem'.trans hNext_mem) (hfs'.trans hNext_fs)
-          (hane'.trans (by rw [hsNext, hsW, hPre_dev]))
-          ⟨TraceEvent.ofBytes .stdout (s.cpu.mem.readBytes (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)) k) ++ ev,
-            by rw [htr', hNext_os]; simp [List.append_assoc],
-            by rw [stdoutBytesOfTrace_append, hOutErr.1, ho', ← hSplit],
-            by rw [stderrBytesOfTrace_append, hOutErr.2, he']; rfl⟩
+  intro s tr written rem tail hmeas hsum hrb hinv hpc hx9 hx10 hx14 hcont
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le
+  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  rcases hinv.fd1 with ⟨d1, hfd1, hdk1, hdw1⟩
+  have hva : (srvBssAddr P.L (P.L.reqBufBssOff + 32 + written)).toNat + rem ≤ USER_VA_LIMIT := by
+    unfold srvBssAddr; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
+  have hopen : s.cpu.os.fs.isStdioClosed 1#64 = false := by
+    unfold FsState.isStdioClosed; simp [hinv.stdioClosed0]
+  refine pipe_write_loop_full (pcLoop := 243) (pcDone := 59) (offDone := 0xfffffffffffffd20#64) (offErr := 0x20#64)
+    (by decide) n hmeas hva hinv.running hpc (srvWriteRespFetches hinv.memOk)
+    hx9 hx10 hx14 (hinv.memOk.canRead_bss (by omega)) hfd1 hdk1 hdw1 hopen ?_
+  intro s' hrun' hpc' hmem' hfs' hane' ⟨ev, htr', ho', he'⟩ hreg'
+  have hinv' := serverExecInv_of_unchanged hinv hrun' hmem' hfs' hane' (fun r hr => by
+    rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+      exact hreg' _ (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))
+  exact hcont s' hinv' hpc' hmem' hfs' hane' ⟨ev, htr', by rw [ho', hrb], he'⟩
 
 end Vane.Proofs.Elf.ServerIoLoops

@@ -10,9 +10,10 @@ import Vane.Proofs.E2E.SimHelpers.LookupConcat
 public section
 
 /-!
-# Split submodule of `SimExtendedBase`/`SimDenseConvT1D` (Vane/Proofs/E2E/SimExtendedBaseImplies.lean)
+# Split submodule of `SimExtendedBase`/`SimDenseConvT1D` (`Vane/Proofs/E2E/SimExtendedBase/Implies.lean`)
 
-Content moved verbatim from the original monolithic module.
+Proves `evalOnnxGraph_of_extended`: any successful `evalOnnxGraphExtended` evaluation (opset `≥ 7`)
+agrees with `evalOnnxGraph`, using root-only CPS `Except` peelers and per-op branch helpers.
 -/
 
 namespace Vane.Proofs.E2E
@@ -23,175 +24,965 @@ open Vane.Frontend.Onnx
 open Vane.Spec
 open Vane.Proofs.ProofHelpers
 
-private theorem evalOnnxSingleEnvOp_out_aux
-    (opset : Int) (fp16 : List OnnxInitSpec) (i64 : OnnxInt64InitMap)
-    {env env' : OnnxValEnv} {nd : OnnxNode}
-    (h : evalOnnxReduceMean opset i64 env nd = .ok env' ∨
-         evalOnnxSoftmax opset env nd = .ok env' ∨
-         evalOnnxLayerNorm opset env nd = .ok env' ∨
-         evalOnnxRmsNorm opset env nd = .ok env' ∨
-         evalOnnxGroupNorm opset fp16 env nd = .ok env' ∨
-         evalOnnxBatchNorm opset fp16 env nd = .ok env' ∨
-         evalOnnxPool "MaxPool" .max env nd = .ok env' ∨
-         evalOnnxPool "AveragePool" .avg env nd = .ok env' ∨
-         evalOnnxTranspose env nd = .ok env' ∨
-         evalOnnxPad opset fp16 i64 env nd = .ok env' ∨
-         evalOnnxMatMul env nd = .ok env') :
-    nd.outputs.size = 1 ∧ nd.outputs[0]!.isEmpty = false ∧
-    (onnxValEnvLookup env nd.outputs[0]!).isSome = false ∧
-    ∃ y, env' = (nd.outputs[0]!, y) :: env := by
-  rcases h with h | h | h | h | h | h | h | h | h | h | h
-  · exact evalOnnxReduceMean_out h
-  · unfold evalOnnxSoftmax at h
-    ((try dsimp only at h); obtain ⟨_, h1⟩ := except_ite_prop_throw_any h); ((try dsimp only at h1); obtain ⟨hIO, h2⟩ := except_ite_throw_any h1)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    ((try dsimp only at h2); obtain ⟨_, _, h3⟩ := except_bind_ok h2); ((try dsimp only at h3); obtain ⟨hNe, h4⟩ := except_ite_throw_any h3); ((try dsimp only at h4); obtain ⟨hND, h5⟩ := except_ite_throw_any h4)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h5 | some _ =>
-    simp only [hX] at h5
-    ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5)
-    ((try dsimp only at h6); obtain ⟨_, _, h7⟩ := except_bind_ok h6); ((try dsimp only at h7); obtain ⟨_, _, h8⟩ := except_bind_ok h7); ((try dsimp only at h8); obtain ⟨_, _, h9⟩ := except_bind_ok h8)
-    ((try dsimp only at h9); obtain ⟨_, _, h10⟩ := except_bind_ok h9); ((try dsimp only at h10); obtain ⟨y, _, hP⟩ := except_map_ok h10)
-    exact ⟨hOut, hNe, hND, y, hP.symm⟩
-  · unfold evalOnnxLayerNorm at h
-    ((try dsimp only at h); obtain ⟨_, h1⟩ := except_ite_prop_throw_any h); ((try dsimp only at h1); obtain ⟨hIO, h2⟩ := except_ite_throw_any h1)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    ((try dsimp only at h2); obtain ⟨_, _, h3⟩ := except_bind_ok h2); ((try dsimp only at h3); obtain ⟨_, h3b⟩ := except_ite_throw_any h3); ((try dsimp only at h3b); obtain ⟨_, h3c⟩ := except_ite_throw_any h3b)
-    ((try dsimp only at h3c); obtain ⟨hNe, h4⟩ := except_ite_throw_any h3c); ((try dsimp only at h4); obtain ⟨hND, h5⟩ := except_ite_throw_any h4)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h5 | some x =>
-    simp only [hX] at h5
-    cases hS : onnxValEnvLookup env nd.inputs[1]! with | none => simp [hS] at h5 | some s =>
-    simp only [hS] at h5
-    split at h5
-    · simp only [except_bind_pure] at h5
-      ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨_, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨_, h8⟩ := except_ite_throw_any h7)
-      ((try dsimp only at h8); obtain ⟨_, _, h9⟩ := except_bind_ok h8); ((try dsimp only at h9); obtain ⟨_, _, h10⟩ := except_bind_ok h9); ((try dsimp only at h10); obtain ⟨_, _, h11⟩ := except_bind_ok h10)
-      ((try dsimp only at h11); obtain ⟨_, _, h12⟩ := except_bind_ok h11); ((try dsimp only at h12); obtain ⟨_, _, h13⟩ := except_bind_ok h12); ((try dsimp only at h13); obtain ⟨_, _, h14⟩ := except_bind_ok h13)
-      ((try dsimp only at h14); obtain ⟨_, _, h15⟩ := except_bind_ok h14); ((try dsimp only at h15); obtain ⟨y, _, hP⟩ := except_map_ok h15)
-      exact ⟨hOut, hNe, hND, y, hP.symm⟩
-    · split at h5
-      · simp only [except_bind_pure] at h5
-        ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨_, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨_, h7b⟩ := except_ite_throw_any h7); ((try dsimp only at h7b); obtain ⟨_, h8⟩ := except_ite_throw_any h7b)
-        ((try dsimp only at h8); obtain ⟨_, _, h9⟩ := except_bind_ok h8); ((try dsimp only at h9); obtain ⟨_, _, h10⟩ := except_bind_ok h9); ((try dsimp only at h10); obtain ⟨_, _, h11⟩ := except_bind_ok h10)
-        ((try dsimp only at h11); obtain ⟨_, _, h12⟩ := except_bind_ok h11); ((try dsimp only at h12); obtain ⟨_, _, h13⟩ := except_bind_ok h12); ((try dsimp only at h13); obtain ⟨_, _, h14⟩ := except_bind_ok h13)
-        ((try dsimp only at h14); obtain ⟨_, _, h15⟩ := except_bind_ok h14); ((try dsimp only at h15); obtain ⟨_, _, h16⟩ := except_bind_ok h15); ((try dsimp only at h16); obtain ⟨y, _, hP⟩ := except_map_ok h16)
-        exact ⟨hOut, hNe, hND, y, hP.symm⟩
-      · simp only [throw, MonadExcept.throw, bind, Except.bind] at h5; cases h5
-  · unfold evalOnnxRmsNorm at h
-    ((try dsimp only at h); obtain ⟨_, h1⟩ := except_ite_prop_throw_any h); ((try dsimp only at h1); obtain ⟨hIO, h2⟩ := except_ite_throw_any h1)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    ((try dsimp only at h2); obtain ⟨_, _, h3⟩ := except_bind_ok h2); ((try dsimp only at h3); obtain ⟨_, h3b⟩ := except_ite_throw_any h3); ((try dsimp only at h3b); obtain ⟨_, h3c⟩ := except_ite_throw_any h3b)
-    ((try dsimp only at h3c); obtain ⟨hNe, h4⟩ := except_ite_throw_any h3c); ((try dsimp only at h4); obtain ⟨hND, h5⟩ := except_ite_throw_any h4)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h5 | some _ =>
-    simp only [hX] at h5
-    cases hS : onnxValEnvLookup env nd.inputs[1]! with | none => simp [hS] at h5 | some _ =>
-    simp only [hS] at h5
-    ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨_, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨_, h8⟩ := except_ite_throw_any h7)
-    ((try dsimp only at h8); obtain ⟨_, _, h9⟩ := except_bind_ok h8); ((try dsimp only at h9); obtain ⟨_, _, h10⟩ := except_bind_ok h9); ((try dsimp only at h10); obtain ⟨_, _, h11⟩ := except_bind_ok h10)
-    ((try dsimp only at h11); obtain ⟨_, _, h12⟩ := except_bind_ok h11); ((try dsimp only at h12); obtain ⟨_, _, h13⟩ := except_bind_ok h12); ((try dsimp only at h13); obtain ⟨y, _, hP⟩ := except_map_ok h13)
-    exact ⟨hOut, hNe, hND, y, hP.symm⟩
-  · exact evalOnnxGroupNorm_out h
-  · exact evalOnnxBatchNorm_out h
-  · unfold evalOnnxPool at h
-    ((try dsimp only at h); obtain ⟨hIO, h1⟩ := except_ite_throw_any h)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    ((try dsimp only at h1); obtain ⟨hNe, h2⟩ := except_ite_throw_any h1); ((try dsimp only at h2); obtain ⟨hND, h3⟩ := except_ite_throw_any h2)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h3 | some _ =>
-    simp only [hX] at h3
-    ((try dsimp only at h3); obtain ⟨_, _, h4⟩ := except_bind_ok h3); ((try dsimp only at h4); obtain ⟨_, _, h5⟩ := except_bind_ok h4)
-    split at h5
-    · rename_i y _; cases h5; exact ⟨hOut, hNe, hND, y, rfl⟩
-    · cases h5
-  · unfold evalOnnxPool at h
-    ((try dsimp only at h); obtain ⟨hIO, h1⟩ := except_ite_throw_any h)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    ((try dsimp only at h1); obtain ⟨hNe, h2⟩ := except_ite_throw_any h1); ((try dsimp only at h2); obtain ⟨hND, h3⟩ := except_ite_throw_any h2)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h3 | some _ =>
-    simp only [hX] at h3
-    ((try dsimp only at h3); obtain ⟨_, _, h4⟩ := except_bind_ok h3); ((try dsimp only at h4); obtain ⟨_, _, h5⟩ := except_bind_ok h4)
-    split at h5
-    · rename_i y _; cases h5; exact ⟨hOut, hNe, hND, y, rfl⟩
-    · cases h5
-  · unfold evalOnnxTranspose at h
-    ((try dsimp only at h); obtain ⟨hIO, h1⟩ := except_ite_throw_any h)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    ((try dsimp only at h1); obtain ⟨_, _, h2⟩ := except_bind_ok h1); ((try dsimp only at h2); obtain ⟨hNe, h3⟩ := except_ite_throw_any h2); ((try dsimp only at h3); obtain ⟨hND, h4⟩ := except_ite_throw_any h3)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h4 | some _ =>
-    simp only [hX] at h4
-    ((try dsimp only at h4); obtain ⟨_, _, h5⟩ := except_bind_ok h4)
-    split at h5
-    · rename_i y _; cases h5; exact ⟨hOut, hNe, hND, y, rfl⟩
-    · cases h5
-  · exact evalOnnxPad_out h
-  · exact evalOnnxMatMul_out h
+-- ============================================================================
+-- 1. Lightweight root-only `Except` / `have` / `ite` peelers
+-- ============================================================================
 
-private theorem evalOnnxUnary_out_aux (opset : Int) {env env' : OnnxValEnv} {nd : OnnxNode}
-    (h : evalOnnxSigmoid env nd = .ok env' ∨
-         evalOnnxTanh opset env nd = .ok env' ∨
-         evalOnnxHardSigmoid env nd = .ok env' ∨
-         evalOnnxHardSwish env nd = .ok env' ∨
-         evalOnnxGelu opset env nd = .ok env' ∨
-         evalOnnxReciprocal env nd = .ok env' ∨
-         evalOnnxSqrt env nd = .ok env' ∨
-         evalOnnxNeg opset env nd = .ok env') :
-    nd.outputs.size = 1 ∧ nd.outputs[0]!.isEmpty = false ∧
-    (onnxValEnvLookup env nd.outputs[0]!).isSome = false ∧
-    ∃ y, env' = (nd.outputs[0]!, y) :: env := by
-  rcases h with hU | hU | hU | hU | hU | hU | hU | hU
-  · unfold evalOnnxSigmoid at hU
-    ((try dsimp only at hU); obtain ⟨hIO, h5⟩ := except_ite_throw_any hU); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
+private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
+    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
+
+private theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
+    (throw e >>= k) = .ok r → P :=
+  fun h => nomatch h
+
+private theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
+    {k : Unit → Except ε β} {r : β} {P : Prop}
+    (hk : c = false → k () = .ok r → P) :
+    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
+  cases c with | true => exact except_throw_cps | false => exact hk rfl
+
+private theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
+    {k : Unit → Except ε β} {r : β} {P : Prop}
+    (hk : ¬p → k () = .ok r → P) :
+    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
+  intro h
+  by_cases hp : p
+  · rw [ite_eq_left hp] at h; cases h
+  · rw [ite_eq_right hp] at h; exact hk hp h
+
+private theorem except_bind_cps {ε α β : Type} {m : Except ε α}
+    {k : α → Except ε β} {r : β} {P : Prop}
+    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
+    (m >>= k) = .ok r → P := by
+  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
+
+private theorem except_map_cps {ε α β : Type} {m : Except ε α} {f : α → β} {r : β} {P : Prop}
+    (hk : ∀ a, m = .ok a → f a = r → P) :
+    (f <$> m) = .ok r → P := by
+  cases m with
+  | error _ => exact fun h => nomatch h
+  | ok a => intro h; cases h; exact hk a rfl rfl
+
+private theorem bool_or_bne_out1 {c : Bool} {n : Nat}
+    (h : (c || n != 1) = false) : n = 1 := by
+  simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at h; exact h.2
+
+private abbrev SingleOutPost (env env' : OnnxValEnv) (nd : OnnxNode) : Prop :=
+  nd.outputs.size = 1 ∧ nd.outputs[0]!.isEmpty = false ∧
+  (onnxValEnvLookup env nd.outputs[0]!).isSome = false ∧
+  ∃ y, env' = (nd.outputs[0]!, y) :: env
+
+-- ============================================================================
+-- 2. Individual single-output extraction lemmas (no monolithic disjunctions)
+-- ============================================================================
+
+private theorem evalOnnxSoftmax_out {opset : Int} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxSoftmax opset env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxSoftmax at h; revert h
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h5 => ?_; try dsimp -zetaHave only at h5
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h5
+  | some _ =>
+    simp only [hX] at h5; revert h5
+    refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+    refine except_bind_cps fun _ _ => except_bind_cps fun _ _ =>
+      except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_map_cps fun y _ hP => ?_
+    exact ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxLayerNorm_out {opset : Int} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxLayerNorm opset env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxLayerNorm at h; revert h
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h5 => ?_; try dsimp -zetaHave only at h5
+  have hOut := bool_or_bne_out1 hIO
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h5
+  | some _ =>
+    simp only [hX] at h5
+    cases hS : onnxValEnvLookup env nd.inputs[1]! with
+    | none => simp [hS] at h5
+    | some _ =>
+      simp only [hS] at h5
+      split at h5
+      · simp only [except_bind_pure] at h5; revert h5
+        refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+        refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+        refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+        refine except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_bind_cps fun _ _ =>
+          except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_bind_cps fun _ _ =>
+          except_bind_cps fun _ _ => except_map_cps fun y _ hP => ?_
+        exact ⟨hOut, hNe, hND, y, hP.symm⟩
+      · split at h5
+        · simp only [except_bind_pure] at h5; revert h5
+          refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+          refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+          refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+          refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+          refine except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_bind_cps fun _ _ =>
+            except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_bind_cps fun _ _ =>
+            except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_map_cps fun y _ hP => ?_
+          exact ⟨hOut, hNe, hND, y, hP.symm⟩
+        · simp only [throw, MonadExcept.throw, bind, Except.bind] at h5; cases h5
+
+private theorem evalOnnxRmsNorm_out {opset : Int} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxRmsNorm opset env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxRmsNorm at h; revert h
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h5 => ?_; try dsimp -zetaHave only at h5
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h5
+  | some _ =>
+    simp only [hX] at h5
+    cases hS : onnxValEnvLookup env nd.inputs[1]! with
+    | none => simp [hS] at h5
+    | some _ =>
+      simp only [hS] at h5; revert h5
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_bind_cps fun _ _ =>
+        except_bind_cps fun _ _ => except_bind_cps fun _ _ => except_map_cps fun y _ hP => ?_
+      exact ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxPool_out {name : String} {kind : Pool.PoolKind} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxPool name kind env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxPool at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h3 => ?_; try dsimp -zetaHave only at h3
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h3
+  | some _ =>
+    simp only [hX] at h3; revert h3
+    refine except_bind_cps fun _ _ => except_bind_cps fun _ _ h5 => ?_
+    split at h5
+    · rename_i y _; cases h5; exact ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩
+    · cases h5
+
+private theorem evalOnnxTranspose_out {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxTranspose env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxTranspose at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h4 => ?_; try dsimp -zetaHave only at h4
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h4
+  | some _ =>
+    simp only [hX] at h4; revert h4
+    refine except_bind_cps fun _ _ h5 => ?_
+    split at h5
+    · rename_i y _; cases h5; exact ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩
+    · cases h5
+
+private theorem evalOnnxSigmoid_out {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxSigmoid env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxSigmoid at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  have hOut := bool_or_bne_out1 hIO
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
     simp only [hX, except_bind_pure] at h8
     split at h8
     · split at h8
       · rename_i y _; cases h8; exact ⟨hOut, hNe, hND, y, rfl⟩
       · cases h8
-    · ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8); exact ⟨hOut, hNe, hND, y, hP.symm⟩
-  · unfold evalOnnxTanh at hU
-    ((try dsimp only at hU); obtain ⟨_, h4b⟩ := except_ite_prop_throw_any hU); ((try dsimp only at h4b); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4b); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8; ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8)
-    exact ⟨by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2, hNe, hND, y, hP.symm⟩
-  · unfold evalOnnxHardSigmoid at hU
-    ((try dsimp only at hU); obtain ⟨hIO, h5⟩ := except_ite_throw_any hU); ((try dsimp only at h5); obtain ⟨_, _, h6⟩ := except_bind_ok h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8
-    ((try dsimp only at h8); obtain ⟨_, _, h8b⟩ := except_bind_ok h8)
+    · revert h8; exact except_map_cps fun y _ hP => ⟨hOut, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxTanh_out {opset : Int} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxTanh opset env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxTanh at h; revert h
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    exact except_map_cps fun y _ hP => ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxHardSigmoid_out {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxHardSigmoid env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxHardSigmoid at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    refine except_bind_cps fun _ _ h8b => ?_
     split at h8b
-    · rename_i y _; cases h8b; exact ⟨hOut, hNe, hND, y, rfl⟩
+    · rename_i y _; cases h8b; exact ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩
     · cases h8b
-  · unfold evalOnnxHardSwish at hU
-    ((try dsimp only at hU); obtain ⟨hIO, h5⟩ := except_ite_throw_any hU); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8
-    ((try dsimp only at h8); obtain ⟨_, _, h8b⟩ := except_bind_ok h8)
+
+private theorem evalOnnxHardSwish_out {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxHardSwish env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxHardSwish at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    refine except_bind_cps fun _ _ h8b => ?_
     split at h8b
     · split at h8b
-      · rename_i y _; cases h8b; exact ⟨hOut, hNe, hND, y, rfl⟩
+      · rename_i y _; cases h8b; exact ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩
       · cases h8b
     · cases h8b
-  · unfold evalOnnxGelu at hU
-    ((try dsimp only at hU); obtain ⟨_, h4b⟩ := except_ite_prop_throw_any hU); ((try dsimp only at h4b); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4b); ((try dsimp only at h5); obtain ⟨_, _, h6⟩ := except_bind_ok h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8; ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8)
-    exact ⟨by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2, hNe, hND, y, hP.symm⟩
-  · unfold evalOnnxReciprocal at hU
-    ((try dsimp only at hU); obtain ⟨hIO, h5⟩ := except_ite_throw_any hU); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8; ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8)
-    exact ⟨by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2, hNe, hND, y, hP.symm⟩
-  · unfold evalOnnxSqrt at hU
-    ((try dsimp only at hU); obtain ⟨hIO, h5⟩ := except_ite_throw_any hU); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8; ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8)
-    exact ⟨by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2, hNe, hND, y, hP.symm⟩
-  · unfold evalOnnxNeg at hU
-    ((try dsimp only at hU); obtain ⟨_, h4b⟩ := except_ite_prop_throw_any hU); ((try dsimp only at h4b); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4b); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
-    simp only [hX] at h8; ((try dsimp only at h8); obtain ⟨y, _, hP⟩ := except_map_ok h8)
-    exact ⟨by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxGelu_out {opset : Int} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxGelu opset env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxGelu at h; revert h
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    exact except_map_cps fun y _ hP => ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxReciprocal_out {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxReciprocal env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxReciprocal at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    exact except_map_cps fun y _ hP => ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxSqrt_out {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxSqrt env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxSqrt at h; revert h
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    exact except_map_cps fun y _ hP => ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+private theorem evalOnnxNeg_out {opset : Int} {env env' : OnnxValEnv} {nd : OnnxNode}
+    (h : evalOnnxNeg opset env nd = .ok env') : SingleOutPost env env' nd := by
+  unfold evalOnnxNeg at h; revert h
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with
+  | none => simp [hX] at h8
+  | some _ =>
+    simp only [hX] at h8; revert h8
+    exact except_map_cps fun y _ hP => ⟨bool_or_bne_out1 hIO, hNe, hND, y, hP.symm⟩
+
+-- ============================================================================
+-- 3. Shared context & per-op branch helpers for `evalOnnxNode_implies_extended`
+-- ============================================================================
+
+private abbrev mkBaseState (fp16 : List OnnxInitSpec) (q : OnnxQuantInitMap)
+    (i64 : OnnxInt64InitMap) (deq : OnnxDeqWeightMap) (env : OnnxValEnv) : OnnxEvalState :=
+  { fp16Inits := fp16, quantInits := q, int64Inits := i64, f32Inits := [], deqEnv := deq, env := env }
+
+private structure BaseNodeCtx (opset : Int) (fp16 : List OnnxInitSpec) (q : OnnxQuantInitMap)
+    (i64 i64' : OnnxInt64InitMap) (deq deq' : OnnxDeqWeightMap)
+    (env env' : OnnxValEnv) (nd : OnnxNode) : Prop where
+  hDom : ((!nd.domain.isEmpty) && (nd.domain != "ai.onnx")) = false
+  hOk : evalOnnxNode opset fp16 q i64 deq env nd = .ok (env', i64', deq')
+  hI64Out : ∀ nm ∈ nd.outputs.toList, nm.isEmpty = false → (onnxInt64EnvLookup i64 nm).isSome = false
+  hQOut : ∀ nm ∈ nd.outputs.toList, nm.isEmpty = false → (onnxQuantInitLookup q nm).isSome = false
+  hDeqOut : ∀ nm ∈ nd.outputs.toList, nm.isEmpty = false → (onnxDeqWeightLookup deq nm).isSome = false
+  hDisj : ∀ nm, (onnxValEnvLookup env nm).isSome = true → (onnxInt64EnvLookup i64 nm).isSome = false
+  hFp16InEnv : ∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env nm).isSome = true
+
+private abbrev NodeImpliesGoal (opset : Int) (fp16 : List OnnxInitSpec) (q : OnnxQuantInitMap)
+    (i64 i64' : OnnxInt64InitMap) (deq deq' : OnnxDeqWeightMap)
+    (env env' : OnnxValEnv) (nd : OnnxNode) : Prop :=
+  evalOnnxNodeExtended opset (mkBaseState fp16 q i64 deq env) nd =
+    .ok (mkBaseState fp16 q i64' deq' env') ∧
+  (∀ nm, (onnxValEnvLookup env' nm).isSome = true → (onnxInt64EnvLookup i64' nm).isSome = false) ∧
+  (∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env' nm).isSome = true)
+
+private abbrev WildOpType (opType : String) : Prop :=
+  opType ≠ "Constant" ∧ opType ≠ "Shape" ∧ opType ≠ "Identity" ∧
+  opType ≠ "Cast" ∧ opType ≠ "ConstantOfShape" ∧ opType ≠ "Expand" ∧
+  opType ≠ "Erf" ∧ opType ≠ "Pow" ∧ opType ≠ "Gather" ∧
+  opType ≠ "Add" ∧ opType ≠ "Sub" ∧ opType ≠ "Mul" ∧ opType ≠ "Div" ∧
+  opType ≠ "Concat" ∧ opType ≠ "Reshape" ∧ opType ≠ "Slice" ∧
+  opType ≠ "Unsqueeze" ∧ opType ≠ "Squeeze" ∧ opType ≠ "Split" ∧
+  opType ≠ "Conv" ∧ opType ≠ "Pad" ∧
+  opType ≠ "LeakyRelu" ∧ opType ≠ "Elu" ∧ opType ≠ "Swish" ∧
+  opType ≠ "Abs" ∧ opType ≠ "Exp" ∧ opType ≠ "Sin" ∧ opType ≠ "Cos" ∧
+  opType ≠ "PRelu" ∧ opType ≠ "InstanceNormalization" ∧ opType ≠ "Resize" ∧
+  opType ≠ "ConvTranspose"
+
+private theorem evalOnnxNodeExtended_wild {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hFr : checkOutputsFreshInState (mkBaseState fp16 q i64 deq env) [] nd.outputs.toList = .ok ())
+    (hOps : WildOpType nd.opType) :
+    evalOnnxNodeExtended opset (mkBaseState fp16 q i64 deq env) nd =
+      .ok (mkBaseState fp16 q i64' deq' env') := by
+  rcases hOps with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20,
+    h21, h22, h23, h24, h25, h26, h27, h28, h29, h30, h31, h32⟩
+  unfold evalOnnxNodeExtended
+  rw [ctx.hDom]; simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [hFr]; simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hOk]
+
+private theorem evalOnnxNode_wild_direct {opset fp16 q i64 deq env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64 deq deq env env' nd)
+    (hPost : SingleOutPost env env' nd) (hWild : WildOpType nd.opType) :
+    NodeImpliesGoal opset fp16 q i64 i64 deq deq env env' nd := by
+  obtain ⟨hOut, hNe, hND, hForm⟩ := hPost
+  obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+    ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+  exact ⟨evalOnnxNodeExtended_wild ctx hFr hWild, hD', hF'⟩
+
+private theorem evalOnnxNode_wild_single_out {opset fp16 q i64 i64' deq deq' env env' nd}
+    {ev : Except String OnnxValEnv}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hBind : (ev >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq'))
+    (hSingle : ∀ e, ev = .ok e → SingleOutPost env e nd)
+    (hWild : WildOpType nd.opType) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert hBind
+  refine except_bind_cps fun _ hEv hP => ?_
+  cases hP
+  exact evalOnnxNode_wild_direct ctx (hSingle env' hEv) hWild
+
+private theorem evalOnnxNode_binary_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    {opName : String} {op : ElemBinaryOp}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOpSpec : (nd.opType = "Add" ∧ opName = "Add" ∧ op = .add) ∨
+               (nd.opType = "Sub" ∧ opName = "Sub" ∧ op = .sub) ∨
+               (nd.opType = "Mul" ∧ opName = "Mul" ∧ op = .mul) ∨
+               (nd.opType = "Div" ∧ opName = "Div" ∧ op = .div))
+    (h4 : (evalOnnxPeBinary opName op env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hBin hP => ?_
+  cases hP
+  obtain ⟨hOut, hNe, hND, hX0, hForm⟩ := evalOnnxPeBinary_out hBin
+  have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := ctx.hDisj _ hX0
+  obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+    ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+  refine ⟨?_, hD', hF'⟩
+  rcases hOpSpec with ⟨hOp, rfl, rfl⟩ | ⟨hOp, rfl, rfl⟩ | ⟨hOp, rfl, rfl⟩ | ⟨hOp, rfl, rfl⟩ <;>
+    (unfold evalOnnxNodeExtended
+     simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+       hFr, hOp, hNotI64, Bool.and_false, hBin])
+
+private theorem evalOnnxNode_dequantize_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "DequantizeLinear")
+    (h4 : (evalOnnxDequantizeLinear opset fp16 q env deq nd >>= fun d => pure (env, i64, d)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hDq hP => ?_
+  cases hP
+  unfold evalOnnxDequantizeLinear at hDq; revert hDq
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (except_ite_throw_jp fun hNe => ?_); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hNotDup _ => ?_
+  have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1
+  have hList := array_toList_singleton (bool_or_bne_out1 hIO)
+  have hMem : nd.outputs[0]! ∈ nd.outputs.toList := by rw [hList]; simp
+  have hFr : checkOutputsFreshInState (mkBaseState fp16 q i64 deq env) [] nd.outputs.toList = .ok () := by
+    rw [hList]
+    exact checkOutputsFreshInState_singleton hNe hNotEnv (ctx.hI64Out _ hMem hNe) (ctx.hQOut _ hMem hNe)
+      (by simp [onnxF32EnvLookup]) (ctx.hDeqOut _ hMem hNe)
+  exact ⟨evalOnnxNodeExtended_wild ctx hFr (by rw [hOp]; decide), ctx.hDisj, ctx.hFp16InEnv⟩
+
+private theorem parseOnnxCastAttrsAux_implies_target (opset : Int) :
+    ∀ (as : List OnnxAttribute) (seen sat : Bool),
+      parseOnnxCastAttrsAux opset seen sat as = .ok () →
+      parseOnnxCastTargetAttrAux opset (if seen then some (onnxInt64 : Int) else none) sat as = .ok (onnxInt64 : Int) := by
+  intro as; induction as with
+  | nil => intro seen sat hP; cases seen <;> simp [parseOnnxCastAttrsAux, parseOnnxCastTargetAttrAux] at hP ⊢
+  | cons a rest ih =>
+    intro seen sat hP
+    unfold parseOnnxCastAttrsAux at hP; unfold parseOnnxCastTargetAttrAux
+    generalize hNm : a.name = aNm at hP ⊢
+    split at hP
+    · cases seen with
+      | true => simp at hP
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, Option.isSome_none] at hP ⊢
+        split at hP
+        · cases hP
+        · split at hP
+          · cases hP
+          · rename_i hTy hVal
+            have hTyF := Bool.eq_false_iff.mpr hTy
+            have hI : a.i = (onnxInt64 : Int) := by
+              simpa [bne_eq_false_iff_eq] using Bool.eq_false_iff.mpr hVal
+            simp only [hTyF, Bool.false_eq_true, ↓reduceIte, hI]
+            exact ih true sat hP
+    · split at hP
+      · cases hP
+      · rename_i hOp19
+        cases sat with
+        | true => simp at hP
+        | false =>
+          simp only [hOp19, Bool.false_eq_true, ↓reduceIte] at hP ⊢
+          split at hP
+          · cases hP
+          · split at hP
+            · cases hP
+            · rename_i hTy hVal
+              have hTyF := Bool.eq_false_iff.mpr hTy
+              have hValF := Bool.eq_false_iff.mpr hVal
+              simp only [hTyF, hValF, Bool.false_eq_true, ↓reduceIte]
+              exact ih seen true hP
+    · cases hP
+
+private theorem evalOnnxNode_cast_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (hOpset : opset ≥ 7)
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Cast")
+    (h4 : (evalOnnxCastQuantToInt64 opset i64 q env deq nd >>= fun i => pure (env, i, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hCast hP => ?_
+  cases hP
+  have hCastUnf := hCast; unfold evalOnnxCastQuantToInt64 at hCastUnf; revert hCastUnf
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ hTo => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hNotDup h9 => ?_; try dsimp -zetaHave only at h9
+  have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1.1
+  cases hQIn : onnxQuantInitLookup q nd.inputs[0]! with | none => simp [hQIn] at h9 | some _ =>
+  simp only [hQIn] at h9; revert h9
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ h11 => ?_; try dsimp -zetaHave only at h11
+  have hList := array_toList_singleton (bool_or_bne_out1 hIO)
+  have hMem : nd.outputs[0]! ∈ nd.outputs.toList := by rw [hList]; simp
+  have hFr : checkOutputsFreshInState (mkBaseState fp16 q i64 deq env) [] nd.outputs.toList = .ok () := by
+    rw [hList]
+    exact checkOutputsFreshInState_singleton hNe hNotEnv (ctx.hI64Out _ hMem hNe) (ctx.hQOut _ hMem hNe)
+      (by simp [onnxF32EnvLookup]) (ctx.hDeqOut _ hMem hNe)
+  have hParseCast : parseOnnxCastTargetAttrAux opset none false nd.attributes.toList = .ok (onnxInt64 : Int) :=
+    parseOnnxCastAttrsAux_implies_target opset nd.attributes.toList false false hTo
+  have hI64Form : ∃ sp, i64' = (nd.outputs[0]!, sp) :: i64 := by cases h11; exact ⟨_, rfl⟩
+  obtain ⟨sp, hI64Eq⟩ := hI64Form
+  have hNotLt6 : ¬ (opset < 6) := by omega
+  refine ⟨?_, ?_, ctx.hFp16InEnv⟩
+  · unfold evalOnnxNodeExtended evalOnnxCastExtended
+    simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+      hFr, hOp, hNotLt6, hIO, hParseCast, hQIn, Option.isSome_some, hCast, beq_self_eq_true]
+  · intro nm hL
+    rw [hI64Eq]
+    have hNeOut : (nd.outputs[0]! == nm) = false := by
+      apply beq_false_of_ne; intro hEq; subst hEq; rw [hNotEnv] at hL; cases hL
+    simp [onnxInt64EnvLookup, hNeOut, ctx.hDisj nm hL]
+
+private theorem evalOnnxNode_gather_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Gather")
+    (h4 : (evalOnnxGatherPal fp16 i64 q env deq nd >>= fun d => pure (env, i64, d)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hG hP => ?_
+  cases hP
+  have hGUnf := hG; unfold evalOnnxGatherPal at hGUnf; revert hGUnf
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hNotDup h8 => ?_; try dsimp -zetaHave only at h8
+  have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1.1
+  cases hLut : onnxFp16InitLookup fp16 nd.inputs[0]! with | none => simp [hLut] at h8 | some _ =>
+  simp only [hLut] at h8
+  split at h8
+  · split at h8
+    · simp only [except_bind_pure] at h8; revert h8
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun _ h8c => ?_; try dsimp -zetaHave only at h8c
+      cases hIdx : onnxInt64EnvLookup i64 nd.inputs[1]! with | none => simp [hIdx] at h8c | some idxSpec =>
+      simp only [hIdx] at h8c
+      have hIdxRank : (idxSpec.shape.length <= 1) = false := by
+        cases hS : idxSpec.shape with
+        | nil => simp [hS, throw, MonadExcept.throw, bind, Except.bind] at h8c
+        | cons _ r0 =>
+          cases r0 with
+          | nil => simp [hS, throw, MonadExcept.throw, bind, Except.bind] at h8c
+          | cons _ _ => simp
+      have hDataNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false :=
+        ctx.hDisj _ (ctx.hFp16InEnv _ (by simp [hLut]))
+      have hList := array_toList_singleton (bool_or_bne_out1 hIO)
+      have hMem : nd.outputs[0]! ∈ nd.outputs.toList := by rw [hList]; simp
+      have hFr : checkOutputsFreshInState (mkBaseState fp16 q i64 deq env) [] nd.outputs.toList = .ok () := by
+        rw [hList]
+        exact checkOutputsFreshInState_singleton hNe hNotEnv (ctx.hI64Out _ hMem hNe) (ctx.hQOut _ hMem hNe)
+          (by simp [onnxF32EnvLookup]) (ctx.hDeqOut _ hMem hNe)
+      refine ⟨?_, ctx.hDisj, ctx.hFp16InEnv⟩
+      unfold evalOnnxNodeExtended evalOnnxGatherExtended
+      simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+        hFr, hOp, hIO, hDataNotI64, hIdx, hIdxRank, hG]
+    · simp only [throw, MonadExcept.throw, bind, Except.bind] at h8; cases h8
+  · simp only [throw, MonadExcept.throw, bind, Except.bind] at h8; cases h8
+
+private theorem evalOnnxNode_conv_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Conv")
+    (h4 : (let is3D :=
+        if nd.inputs.size ≥ 1 then
+          match onnxValEnvLookup env nd.inputs[0]! with
+          | some x => x.shape.length == 3
+          | none => false
+        else false
+      if is3D = true then
+        if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
+          evalOnnxConvQuant1D fp16 env deq nd >>= fun e => pure (e, i64, deq)
+        else evalOnnxConv1D fp16 env nd >>= fun e => pure (e, i64, deq)
+      else
+        if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
+          evalOnnxConvQuant fp16 env deq nd >>= fun e => pure (e, i64, deq)
+        else evalOnnxConv2D env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  have hConv3D : ∀ (hG1 : nd.inputs.size ≥ 1) (x0 : TensorVal UInt16)
+      (hX0 : onnxValEnvLookup env nd.inputs[0]! = some x0) (hL3 : (x0.shape.length == 3) = true),
+      (if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
+        evalOnnxConvQuant1D fp16 env deq nd >>= fun e => pure (e, i64, deq)
+       else evalOnnxConv1D fp16 env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq') →
+      NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+    intro hG1 x0 hX0 hL3 hC3
+    rcases except_ite_cases hC3 with ⟨_, hC3⟩ | ⟨_, hC3⟩
+    · revert hC3; refine except_bind_cps fun _ hC hP => ?_; cases hP
+      obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConvQuant1D_out hC
+      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+        ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+      refine ⟨?_, hD', hF'⟩
+      unfold evalOnnxNodeExtended
+      simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+        hFr, hOp, ctx.hOk, hG1, hX0, hL3, Bool.true_or]
+    · revert hC3; refine except_bind_cps fun _ hC hP => ?_; cases hP
+      obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConv1D_out hC
+      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+        ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+      refine ⟨?_, hD', hF'⟩
+      unfold evalOnnxNodeExtended
+      simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+        hFr, hOp, ctx.hOk, hG1, hX0, hL3, Bool.true_or]
+  have hConv2D : ∀ (hNot3D : (¬ nd.inputs.size ≥ 1) ∨ onnxValEnvLookup env nd.inputs[0]! = none ∨
+      ∃ x0, onnxValEnvLookup env nd.inputs[0]! = some x0 ∧ (x0.shape.length == 3) = false),
+      (if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
+        evalOnnxConvQuant fp16 env deq nd >>= fun e => pure (e, i64, deq)
+       else evalOnnxConv2D env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq') →
+      NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+    intro hNot3D hC2
+    rcases except_ite_cases hC2 with ⟨hDeqW, hC2⟩ | ⟨hDeqF, hC2⟩
+    · revert hC2; refine except_bind_cps fun _ hC hP => ?_; cases hP
+      obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConvQuant_out hC
+      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+        ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+      refine ⟨?_, hD', hF'⟩
+      unfold evalOnnxNodeExtended
+      simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+        hFr, hOp, ctx.hOk, hDeqW, Bool.or_true]
+    · revert hC2; refine except_bind_cps fun _ hC hP => ?_; cases hP
+      obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConv2D_out hC
+      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+        ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+      refine ⟨?_, hD', hF'⟩
+      unfold evalOnnxNodeExtended
+      rcases hNot3D with hNG1 | hNone | ⟨x0, hX0, hL3F⟩
+      · simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+          hFr, hOp, hC, hNG1, hDeqF, Bool.or_false]
+      · by_cases hG1 : nd.inputs.size ≥ 1 <;>
+          simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+            hFr, hOp, hC, hG1, hNone, hDeqF, Bool.or_false]
+      · by_cases hG1 : nd.inputs.size ≥ 1 <;>
+          simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+            hFr, hOp, hC, hG1, hX0, hL3F, hDeqF, Bool.or_false]
+  by_cases hG1 : nd.inputs.size ≥ 1
+  · cases hX0 : onnxValEnvLookup env nd.inputs[0]! with
+    | none => simp only [hG1, ↓reduceIte, hX0, Bool.false_eq_true] at h4; exact hConv2D (Or.inr (Or.inl hX0)) h4
+    | some x0 =>
+      cases hL3 : (x0.shape.length == 3) with
+      | true => simp only [hG1, ↓reduceIte, hX0, hL3] at h4; exact hConv3D hG1 x0 hX0 hL3 h4
+      | false => simp only [hG1, ↓reduceIte, hX0, hL3, Bool.false_eq_true] at h4; exact hConv2D (Or.inr (Or.inr ⟨x0, hX0, hL3⟩)) h4
+  · simp only [hG1, ↓reduceIte, Bool.false_eq_true] at h4; exact hConv2D (Or.inl hG1) h4
+
+private theorem evalOnnxNode_gemm_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Gemm")
+    (h4 : (if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
+        evalOnnxGemmQuant fp16 env deq nd >>= fun e => pure (e, i64, deq)
+      else evalOnnxGemm env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  rcases except_ite_cases h4 with ⟨_, hG⟩ | ⟨_, hG⟩
+  · exact evalOnnxNode_wild_single_out ctx hG (fun _ => evalOnnxGemmQuant_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx hG (fun _ => evalOnnxGemm_out) (by rw [hOp]; decide)
+
+private theorem evalOnnxNode_concat_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Concat")
+    (h4 : (evalOnnxConcat env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hC hP => ?_
+  cases hP
+  have hCUnf := hC; unfold evalOnnxConcat at hCUnf; revert hCUnf
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (except_ite_throw_jp fun hNe => ?_); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun ts hLu h9 => ?_; try dsimp -zetaHave only at h9
+  have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := by
+    cases hL : nd.inputs.toList with
+    | nil =>
+      have hEmp : nd.inputs.isEmpty = true := by
+        cases hA : nd.inputs with | mk l => simp [hA] at hL; subst hL; rfl
+      simp [hEmp] at hIO
+    | cons nm0 _ =>
+      rw [hL] at hLu; unfold lookupOnnxInputs at hLu
+      cases hX0 : onnxValEnvLookup env nm0 with
+      | none => simp [hX0] at hLu
+      | some _ =>
+        have hEq0 : nd.inputs[0]! = nm0 := by
+          cases hA : nd.inputs with | mk l => simp [hA] at hL; subst hL; rfl
+        rw [hEq0]; exact ctx.hDisj nm0 (by simp [hX0])
+  have hForm : ∃ y, env' = (nd.outputs[0]!, y) :: env := by
+    cases ts with
+    | nil => cases h9
+    | cons _ _ =>
+      try dsimp -zetaHave only at h9; revert h9
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun _ h11 => ?_; dsimp only at h11
+      split at h11
+      · rename_i y _; cases h11; exact ⟨y, rfl⟩
+      · cases h11
+  obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common (bool_or_bne_out1 hIO) hNe hND hForm
+    ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+  refine ⟨?_, hD', hF'⟩
+  unfold evalOnnxNodeExtended
+  simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+    hFr, hOp, hNotI64, Bool.and_false, hC]
+
+private theorem evalOnnxNode_reshape_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Reshape")
+    (h4 : (evalOnnxReshape opset i64 env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hR hP => ?_
+  cases hP
+  have hRUnf := hR; unfold evalOnnxReshape at hRUnf; revert hRUnf
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
+  have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hND; exact hND.1
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some _ =>
+  simp only [hX] at h9
+  cases hS : onnxInt64EnvLookup i64 nd.inputs[1]! with | none => simp [hS] at h9 | some _ =>
+  simp only [hS] at h9; revert h9
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ _ h11 => ?_; try dsimp -zetaHave only at h11
+  have hForm : ∃ y, env' = (nd.outputs[0]!, y) :: env := by
+    split at h11
+    · rename_i y _; cases h11; exact ⟨y, rfl⟩
+    · cases h11
+  have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := ctx.hDisj _ (by simp [hX])
+  obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common (bool_or_bne_out1 hIO) hNe hND' hForm
+    ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+  refine ⟨?_, hD', hF'⟩
+  unfold evalOnnxNodeExtended
+  simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+    hFr, hOp, hNotI64, Bool.and_false, hR]
+
+private theorem evalOnnxNode_slice_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Slice")
+    (h4 : (evalOnnxSlice opset i64 env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hSl hP => ?_
+  cases hP
+  have hSlUnf := hSl; unfold evalOnnxSlice at hSlUnf; revert hSlUnf
+  refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
+  have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hND; exact hND.1
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some _ =>
+  simp only [hX] at h9; revert h9
+  refine except_bind_cps fun _ _ => except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_prop_throw_jp fun _ h11 => ?_; try dsimp -zetaHave only at h11
+  have hForm : ∃ y, env' = (nd.outputs[0]!, y) :: env := by
+    split at h11
+    · revert h11
+      refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun _ ha2 => ?_; (try simp only [except_bind_pure] at ha2)
+      split at ha2
+      · revert ha2
+        refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+        refine except_ite_throw_jp fun _ hs2 => ?_; (try simp only [except_bind_pure] at hs2); revert hs2
+        refine except_bind_cps fun _ _ h12 => ?_
+        split at h12
+        · rename_i y _; cases h12; exact ⟨y, rfl⟩
+        · cases h12
+      · (try simp only [except_bind_pure] at ha2); revert ha2
+        refine except_bind_cps fun _ _ h12 => ?_
+        split at h12
+        · rename_i y _; cases h12; exact ⟨y, rfl⟩
+        · cases h12
+    · (try simp only [except_bind_pure] at h11)
+      split at h11
+      · revert h11
+        refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+        refine except_ite_throw_jp fun _ hs2 => ?_; (try simp only [except_bind_pure] at hs2); revert hs2
+        refine except_bind_cps fun _ _ h12 => ?_
+        split at h12
+        · rename_i y _; cases h12; exact ⟨y, rfl⟩
+        · cases h12
+      · (try simp only [except_bind_pure] at h11); revert h11
+        refine except_bind_cps fun _ _ h12 => ?_
+        split at h12
+        · rename_i y _; cases h12; exact ⟨y, rfl⟩
+        · cases h12
+  have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := ctx.hDisj _ (by simp [hX])
+  obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common (bool_or_bne_out1 hIO) hNe hND' hForm
+    ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+  refine ⟨?_, hD', hF'⟩
+  unfold evalOnnxNodeExtended
+  simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+    hFr, hOp, hNotI64, Bool.and_false, hSl]
+
+private theorem evalOnnxNode_split_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Split")
+    (h4 : (evalOnnxSplit opset i64 q deq env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hSp hP => ?_
+  cases hP
+  unfold evalOnnxSplit at hSp; revert hSp
+  refine except_ite_prop_throw_jp fun hOp13 => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hInSz => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hOutNe => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun attrs hAttrs => except_bind_cps fun _ hSpFr h8b => ?_; try dsimp -zetaHave only at h8b
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8b | some x =>
+  simp only [hX] at h8b; revert h8b
+  refine except_ite_throw_jp fun hRank => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hAxRng => ?_)); try dsimp -zetaHave only
+  refine have_elim (except_ite_throw_jp fun _ h10b => ?_); try dsimp -zetaHave only at h10b
+  obtain ⟨hFr, hMemOut⟩ := checkSplitOutputsFresh_implies_state (fp16 := fp16) [] nd.outputs.toList hSpFr
+  have hRankOk : (x.shape.length == 0 || !x.shape.all (· > 0)) = false := by
+    cases hD : onnxShapeToDims? x.shape with
+    | none => simp [hD] at hRank
+    | some _ =>
+      have hPos := onnxShapeToDims?_all_pos hD
+      cases hS : x.shape with
+      | nil => simp [hS, onnxShapeToDims?, logicalToDims?, onnxShapeToCoreShape] at hD
+      | cons _ _ => rw [hS] at hPos; simp [hPos]
+  split at h10b
+  · rename_i hHasSp
+    cases hSpI : onnxInt64EnvLookup i64 nd.inputs[1]! with
+    | none => simp [hSpI, throw, MonadExcept.throw, bind, Except.bind] at h10b
+    | some _ =>
+      simp only [hSpI] at h10b; revert h10b
+      refine except_ite_throw_jp fun hSp1D h10c => ?_
+      simp only [except_bind_pure] at h10c; revert h10c
+      refine except_bind_cps fun _ hSizes h12 => ?_
+      obtain ⟨hExtOut, hDomOut, hMonoOut⟩ := evalOnnxSplitOutputsAux_eq_extended _ _ _ _ _ _ h12
+      refine ⟨?_, fun nm hL => (hDomOut nm hL).elim (ctx.hDisj nm) (fun hIn => (hMemOut nm hIn).2),
+        fun nm hF => hMonoOut nm (ctx.hFp16InEnv nm hF)⟩
+      unfold evalOnnxNodeExtended evalOnnxSplitExtended
+      simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+        hFr, hOp, hOp13, hInSz, hOutNe, hAttrs, hX, hRankOk, hAxRng, hHasSp, hSpI, hSp1D]
+      rw [hSizes]; simp only [hExtOut]
+  · rename_i hNoSp
+    simp only [except_bind_pure] at h10b; revert h10b
+    refine except_bind_cps fun _ hSizes h12 => ?_
+    obtain ⟨hExtOut, hDomOut, hMonoOut⟩ := evalOnnxSplitOutputsAux_eq_extended _ _ _ _ _ _ h12
+    refine ⟨?_, fun nm hL => (hDomOut nm hL).elim (ctx.hDisj nm) (fun hIn => (hMemOut nm hIn).2),
+      fun nm hF => hMonoOut nm (ctx.hFp16InEnv nm hF)⟩
+    unfold evalOnnxNodeExtended evalOnnxSplitExtended
+    simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+      hFr, hOp, hOp13, hInSz, hOutNe, hAttrs, hX, hRankOk, hAxRng, hNoSp]
+    rw [hSizes]; simp only [hExtOut]
+
+private theorem evalOnnxNode_unsqueeze_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Unsqueeze")
+    (h4 : (evalOnnxUnsqueeze opset i64 env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hU hP => ?_
+  cases hP
+  unfold evalOnnxUnsqueeze at hU; revert hU
+  refine except_ite_prop_throw_jp fun hOp13 => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hAttr0 => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
+  have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hND; exact hND.1
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some x =>
+  simp only [hX] at h9
+  cases hAx : onnxInt64EnvLookup i64 nd.inputs[1]! with | none => simp [hAx] at h9 | some axSpec =>
+  simp only [hAx] at h9; revert h9
+  refine except_ite_throw_jp fun hAx1D => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ hResSh h11 => ?_; try dsimp -zetaHave only at h11
+  unfold resolveOnnxUnsqueezeShape at hResSh; revert hResSh
+  refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hAxNe => ?_; try dsimp -zetaHave only
+  refine have_elim (except_ite_throw_jp fun _ => ?_); try dsimp -zetaHave only
+  refine except_bind_cps fun sorted hSort => ?_; try dsimp -zetaHave only
+  refine have_elim (except_ite_throw_jp fun _ hR5 => ?_)
+  cases hR5
+  cases hEr : evalReshape (insertUnitAxesAux 0 sorted (x.shape.length + axSpec.values.size) x.shape).toArray x with
+  | none => simp [hEr] at h11
+  | some y =>
+    simp only [hEr, pure, Except.pure, Except.ok.injEq] at h11; subst h11
+    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := ctx.hDisj _ (by simp [hX])
+    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common (bool_or_bne_out1 hIO) hNe hND' ⟨y, rfl⟩
+      ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+    have hExtAx : extractOnnxUnsqueezeAxes opset i64 nd = .ok axSpec.values := by
+      unfold extractOnnxUnsqueezeAxes
+      have hGe13 : opset ≥ 13 := by omega
+      simp [hGe13, hIO, hAttr0, hAx, hAx1D]; rfl
+    refine ⟨?_, hD', hF'⟩
+    unfold evalOnnxNodeExtended evalOnnxUnsqueezeExtended
+    simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+      hFr, hOp, hNotI64, Bool.and_false, hExtAx, hAxNe, hX, hSort, hEr]
+
+private theorem evalOnnxNode_squeeze_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Squeeze")
+    (h4 : (evalOnnxSqueeze opset i64 env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hSq hP => ?_
+  cases hP
+  unfold evalOnnxSqueeze at hSq; revert hSq
+  refine except_ite_prop_throw_jp fun hOp13 => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hAttr0 => ?_; try dsimp -zetaHave only
+  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
+  have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
+    simp only [Bool.or_eq_false_iff] at hND; exact hND.1
+  cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some x =>
+  simp only [hX] at h9
+  have hOut := bool_or_bne_out1 hIO
+  have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := ctx.hDisj _ (by simp [hX])
+  have hGe13 : opset ≥ 13 := by omega
+  split at h9
+  · rename_i hHasAx
+    cases hAx : onnxInt64EnvLookup i64 nd.inputs[1]! with
+    | none => simp [hAx, throw, MonadExcept.throw, bind, Except.bind] at h9
+    | some axSpec =>
+      simp only [hAx] at h9; revert h9
+      refine except_ite_throw_jp fun hAx1D h9b => ?_
+      simp only [except_bind_pure] at h9b; revert h9b
+      refine except_bind_cps fun _ hResSh h11 => ?_
+      unfold resolveOnnxSqueezeShape at hResSh; revert hResSh
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun hAxNe => ?_; try dsimp -zetaHave only
+      refine except_bind_cps fun sorted hSort => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun hAll1 hR4 => ?_
+      simp only [except_bind_pure] at hR4; revert hR4
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine except_ite_throw_jp fun _ hR6 => ?_
+      cases hR6
+      cases hEr : evalReshape (dropAxesFromShapeAux 0 sorted x.shape).toArray x with
+      | none => simp [hEr] at h11
+      | some y =>
+        simp only [hEr, pure, Except.pure, Except.ok.injEq] at h11; subst h11
+        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' ⟨y, rfl⟩
+          ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+        have hExtAx : extractOnnxSqueezeAxes opset i64 nd = .ok (some axSpec.values) := by
+          unfold extractOnnxSqueezeAxes
+          simp [hGe13, hIO, hAttr0, hHasAx, hAx, hAx1D]; rfl
+        refine ⟨?_, hD', hF'⟩
+        unfold evalOnnxNodeExtended evalOnnxSqueezeExtended
+        simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, Bool.and_false,
+          ↓reduceIte, hFr, hOp, hNotI64, hExtAx, hAxNe, hX, hSort, hAll1, hEr]
+  · rename_i hNoAx
+    simp only [except_bind_pure] at h9; revert h9
+    refine except_bind_cps fun _ hResSh h11 => ?_
+    unfold resolveOnnxSqueezeShape at hResSh; revert hResSh
+    refine except_ite_throw_jp fun _ hR1 => ?_
+    simp only [except_bind_pure] at hR1; revert hR1
+    refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+    refine except_ite_throw_jp fun _ hR3 => ?_
+    cases hR3
+    cases hEr : evalReshape (x.shape.filter (· != 1)).toArray x with
+    | none => simp [hEr] at h11
+    | some y =>
+      simp only [hEr, pure, Except.pure, Except.ok.injEq] at h11; subst h11
+      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' ⟨y, rfl⟩
+        ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+      have hExtAx : extractOnnxSqueezeAxes opset i64 nd = .ok none := by
+        unfold extractOnnxSqueezeAxes
+        simp [hGe13, hIO, hAttr0, hNoAx]; rfl
+      refine ⟨?_, hD', hF'⟩
+      unfold evalOnnxNodeExtended evalOnnxSqueezeExtended
+      simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte,
+        hFr, hOp, hNotI64, Bool.and_false, hExtAx, hX, hEr]
+
+private theorem evalOnnxNode_pad_implies {opset fp16 q i64 i64' deq deq' env env' nd}
+    (ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd)
+    (hOp : nd.opType = "Pad")
+    (h4 : (evalOnnxPad opset fp16 i64 env nd >>= fun e => pure (e, i64, deq)) = .ok (env', i64', deq')) :
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
+  revert h4
+  refine except_bind_cps fun _ hEv hP => ?_
+  cases hP
+  obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxPad_out hEv
+  obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm
+    ctx.hI64Out ctx.hQOut ctx.hDeqOut ctx.hDisj ctx.hFp16InEnv
+  refine ⟨?_, hD', hF'⟩
+  unfold evalOnnxNodeExtended
+  simp only [bind, Except.bind, pure, Except.pure, mkBaseState, ctx.hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, ctx.hOk]
+
+-- ============================================================================
+-- 4. Node & Graph Implication Theorems
+-- ============================================================================
 
 private theorem evalOnnxNode_implies_extended
     {opset : Int} {fp16 : List OnnxInitSpec} {q : OnnxQuantInitMap}
@@ -201,60 +992,36 @@ private theorem evalOnnxNode_implies_extended
     (hDisj : ∀ nm, (onnxValEnvLookup env nm).isSome = true → (onnxInt64EnvLookup i64 nm).isSome = false)
     (hFp16InEnv : ∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env nm).isSome = true)
     (hOk : evalOnnxNode opset fp16 q i64 deq env nd = .ok (env', i64', deq')) :
-    evalOnnxNodeExtended opset
-      ({ fp16Inits := fp16, quantInits := q, int64Inits := i64,
-         f32Inits := [], deqEnv := deq, env := env } : OnnxEvalState) nd =
-      .ok ({ fp16Inits := fp16, quantInits := q, int64Inits := i64',
-             f32Inits := [], deqEnv := deq', env := env' } : OnnxEvalState) ∧
-    (∀ nm, (onnxValEnvLookup env' nm).isSome = true → (onnxInt64EnvLookup i64' nm).isSome = false) ∧
-    (∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env' nm).isSome = true) := by
-  let st : OnnxEvalState := {
-    fp16Inits := fp16, quantInits := q, int64Inits := i64,
-    f32Inits := [], deqEnv := deq, env := env
-  }
+    NodeImpliesGoal opset fp16 q i64 i64' deq deq' env env' nd := by
   have hUnf := hOk
-  unfold evalOnnxNode at hUnf
-  ((try dsimp only at hUnf); obtain ⟨hDom, h1⟩ := except_ite_throw_any hUnf)
-  ((try dsimp only at h1); obtain ⟨_, hDI64, h2⟩ := except_bind_ok h1)
-  ((try dsimp only at h2); obtain ⟨_, hDQ, h3⟩ := except_bind_ok h2)
-  ((try dsimp only at h3); obtain ⟨_, hDDeq, h4⟩ := except_bind_ok h3)
-  have hI64Out := checkOutputsDisjointFromInt64_mem hDI64
-  have hQOut := checkOutputsDisjointFromQuant_mem hDQ
-  have hDeqOut := checkOutputsDisjointFromDeq_mem hDDeq
-  have hWild : ∀ (hFr : checkOutputsFreshInState st [] nd.outputs.toList = .ok ()),
-      nd.opType ≠ "Constant" ∧ nd.opType ≠ "Shape" ∧ nd.opType ≠ "Identity" ∧
-      nd.opType ≠ "Cast" ∧ nd.opType ≠ "ConstantOfShape" ∧ nd.opType ≠ "Expand" ∧
-      nd.opType ≠ "Erf" ∧ nd.opType ≠ "Pow" ∧ nd.opType ≠ "Gather" ∧
-      nd.opType ≠ "Add" ∧ nd.opType ≠ "Sub" ∧ nd.opType ≠ "Mul" ∧ nd.opType ≠ "Div" ∧
-      nd.opType ≠ "Concat" ∧ nd.opType ≠ "Reshape" ∧ nd.opType ≠ "Slice" ∧
-      nd.opType ≠ "Unsqueeze" ∧ nd.opType ≠ "Squeeze" ∧ nd.opType ≠ "Split" ∧
-      nd.opType ≠ "Conv" ∧ nd.opType ≠ "Pad" ∧
-      nd.opType ≠ "LeakyRelu" ∧ nd.opType ≠ "Elu" ∧ nd.opType ≠ "Swish" ∧
-      nd.opType ≠ "Abs" ∧ nd.opType ≠ "Exp" ∧ nd.opType ≠ "Sin" ∧ nd.opType ≠ "Cos" ∧
-      nd.opType ≠ "PRelu" ∧ nd.opType ≠ "InstanceNormalization" ∧ nd.opType ≠ "Resize" ∧
-      nd.opType ≠ "ConvTranspose" →
-      evalOnnxNodeExtended opset st nd =
-        .ok { st with env := env', int64Inits := i64', deqEnv := deq' } := by
-    intro hFr hOps
-    rcases hOps with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, h17, h18, h19, h20,
-      h21, h22, h23, h24, h25, h26, h27, h28, h29, h30, h31, h32⟩
-    unfold evalOnnxNodeExtended
-    rw [hDom]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hFr]; simp only [bind, Except.bind, pure, Except.pure, st, hOk]
+  unfold evalOnnxNode at hUnf; revert hUnf
+  refine except_ite_throw_jp fun hDom => ?_; try dsimp -zetaHave only
+  refine except_bind_cps fun _ hDI64 => except_bind_cps fun _ hDQ => except_bind_cps fun _ hDDeq h4 => ?_
+  have ctx : BaseNodeCtx opset fp16 q i64 i64' deq deq' env env' nd := {
+    hDom, hOk,
+    hI64Out := checkOutputsDisjointFromInt64_mem hDI64,
+    hQOut := checkOutputsDisjointFromQuant_mem hDQ,
+    hDeqOut := checkOutputsDisjointFromDeq_mem hDDeq,
+    hDisj, hFp16InEnv
+  }
   generalize hOp : nd.opType = opStr at h4
   split at h4
   -- Relu
-  ·
-    ((try dsimp only at h4); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
+  · revert h4
+    refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+    refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+    refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+    refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h8
     rcases h8 with ⟨rfl, rfl, rfl⟩
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND ⟨_, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
+    exact evalOnnxNode_wild_direct ctx ⟨bool_or_bne_out1 hIO, hNe, hND, _, rfl⟩ (by rw [hOp]; decide)
   -- Clip
-  ·
-    ((try dsimp only at h4); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
+  · revert h4
+    refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+    refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+    refine have_elim (have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)))); try dsimp -zetaHave only
+    refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX] at h8
     cases hMn : onnxValEnvLookup env nd.inputs[1]! with | none => simp [hMn] at h8 | some _ =>
@@ -262,616 +1029,75 @@ private theorem evalOnnxNode_implies_extended
     cases hMx : onnxValEnvLookup env nd.inputs[2]! with | none => simp [hMx] at h8 | some _ =>
     simp only [hMx] at h8
     split at h8
-    · ((try dsimp only at h8); obtain ⟨_, _, hP⟩ := except_bind_ok h8); cases hP
-      have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND ⟨_, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-      exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
+    · revert h8; refine have_elim (have_elim (except_bind_cps fun _ _ hP => ?_)); cases hP
+      exact evalOnnxNode_wild_direct ctx ⟨bool_or_bne_out1 hIO, hNe, hND, _, rfl⟩ (by rw [hOp]; decide)
     · cases h8
-  -- Sub
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hBin, hPure⟩ := except_bind_ok h4); cases hPure
-    obtain ⟨hOut, hNe, hND, hX0, hForm⟩ := evalOnnxPeBinary_out hBin
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ hX0
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hBin]
-  -- Add
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hBin, hPure⟩ := except_bind_ok h4); cases hPure
-    obtain ⟨hOut, hNe, hND, hX0, hForm⟩ := evalOnnxPeBinary_out hBin
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ hX0
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hBin]
-  -- Mul
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hBin, hPure⟩ := except_bind_ok h4); cases hPure
-    obtain ⟨hOut, hNe, hND, hX0, hForm⟩ := evalOnnxPeBinary_out hBin
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ hX0
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hBin]
-  -- Div
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hBin, hPure⟩ := except_bind_ok h4); cases hPure
-    obtain ⟨hOut, hNe, hND, hX0, hForm⟩ := evalOnnxPeBinary_out hBin
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ hX0
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hBin]
-  -- Sigmoid
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inl hU)
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Tanh
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inl hU))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- HardSigmoid
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inr (Or.inl hU)))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- HardSwish
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inr (Or.inr (Or.inl hU))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Gelu
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hU)))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Reciprocal
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hU))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Sqrt
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hU)))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Neg
-  · ((try dsimp only at h4); obtain ⟨env1, hU, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxUnary_out_aux opset (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hU)))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- DequantizeLinear
-  ·
-    ((try dsimp only at h4); obtain ⟨deq1, hDq, hPure⟩ := except_bind_ok h4); cases hPure
-    unfold evalOnnxDequantizeLinear at hDq
-    ((try dsimp only at hDq); obtain ⟨_, h5⟩ := except_ite_prop_throw_any hDq); ((try dsimp only at h5); obtain ⟨hIO, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨_, _, h6b⟩ := except_bind_ok h6)
-    ((try dsimp only at h6b); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6b); ((try dsimp only at h7); obtain ⟨hNotDup, h8Dummy⟩ := except_ite_throw_any h7)
-    have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    have hList := array_toList_singleton hOut
-    have hMem : nd.outputs[0]! ∈ nd.outputs.toList := by rw [hList]; simp
-    have hFr : checkOutputsFreshInState st [] nd.outputs.toList = .ok () := by
-      rw [hList]
-      exact checkOutputsFreshInState_singleton hNe hNotEnv (hI64Out _ hMem hNe) (hQOut _ hMem hNe)
-        (by simp [st, onnxF32EnvLookup]) (hDeqOut _ hMem hNe)
-    exact ⟨hWild hFr (by simp [hOp]), hDisj, hFp16InEnv⟩
-  -- Cast
-  ·
-    ((try dsimp only at h4); obtain ⟨i641, hCast, hPure⟩ := except_bind_ok h4); cases hPure
-    have hCastUnf := hCast; unfold evalOnnxCastQuantToInt64 at hCastUnf
-    ((try dsimp only at hCastUnf); obtain ⟨hIO, h6⟩ := except_ite_throw_any hCastUnf)
-    ((try dsimp only at h6); obtain ⟨_, hTo, h7⟩ := except_bind_ok h6); ((try dsimp only at h7); obtain ⟨hNe, h8⟩ := except_ite_throw_any h7)
-    ((try dsimp only at h8); obtain ⟨hNotDup, h9⟩ := except_ite_throw_any h8)
-    have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1.1
-    cases hQIn : onnxQuantInitLookup q nd.inputs[0]! with | none => simp [hQIn] at h9 | some qInit =>
-    simp only [hQIn] at h9
-    ((try dsimp only at h9); obtain ⟨_, h10⟩ := except_ite_throw_any h9); ((try dsimp only at h10); obtain ⟨_, h11⟩ := except_ite_throw_any h10)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    have hList := array_toList_singleton hOut
-    have hMem : nd.outputs[0]! ∈ nd.outputs.toList := by rw [hList]; simp
-    have hFr : checkOutputsFreshInState st [] nd.outputs.toList = .ok () := by
-      rw [hList]
-      exact checkOutputsFreshInState_singleton hNe hNotEnv (hI64Out _ hMem hNe) (hQOut _ hMem hNe)
-        (by simp [st, onnxF32EnvLookup]) (hDeqOut _ hMem hNe)
-    have hParseCast : parseOnnxCastTargetAttrAux opset none false nd.attributes.toList = .ok (onnxInt64 : Int) := by
-      have hAux : ∀ (as : List OnnxAttribute) (seen : Bool) (sat : Bool),
-          parseOnnxCastAttrsAux opset seen sat as = .ok () →
-          parseOnnxCastTargetAttrAux opset (if seen then some (onnxInt64 : Int) else none) sat as = .ok (onnxInt64 : Int) := by
-        intro as; induction as with
-        | nil => intro seen sat hP; cases seen <;> simp [parseOnnxCastAttrsAux, parseOnnxCastTargetAttrAux] at hP ⊢
-        | cons a rest ih =>
-          intro seen sat hP
-          unfold parseOnnxCastAttrsAux at hP; unfold parseOnnxCastTargetAttrAux
-          generalize hNm : a.name = aNm at hP ⊢
-          split at hP
-          · cases seen with
-            | true => simp at hP
-            | false =>
-              simp only [Bool.false_eq_true, ↓reduceIte, Option.isSome_none] at hP ⊢
-              split at hP
-              · cases hP
-              · split at hP
-                · cases hP
-                · rename_i hTy hVal
-                  have hTyF := Bool.eq_false_iff.mpr hTy
-                  have hI : a.i = (onnxInt64 : Int) := by
-                    have hVF := Bool.eq_false_iff.mpr hVal
-                    simpa [bne_eq_false_iff_eq] using hVF
-                  simp only [hTyF, Bool.false_eq_true, ↓reduceIte, hI]
-                  exact ih true sat hP
-          · split at hP
-            · cases hP
-            · rename_i hOp19
-              cases sat with
-              | true => simp at hP
-              | false =>
-                simp only [hOp19, Bool.false_eq_true, ↓reduceIte] at hP ⊢
-                split at hP
-                · cases hP
-                · split at hP
-                  · cases hP
-                  · rename_i hTy hVal
-                    have hTyF := Bool.eq_false_iff.mpr hTy
-                    have hValF := Bool.eq_false_iff.mpr hVal
-                    simp only [hTyF, hValF, Bool.false_eq_true, ↓reduceIte]
-                    exact ih seen true hP
-          · cases hP
-      unfold parseOnnxCastAttrs at hTo
-      exact hAux nd.attributes.toList false false hTo
-    have hI64Form : ∃ sp, i64' = (nd.outputs[0]!, sp) :: i64 := by
-      cases h11; exact ⟨_, rfl⟩
-    obtain ⟨sp, hI64Eq⟩ := hI64Form
-    have hNotLt6 : ¬ (opset < 6) := by omega
-    refine ⟨?_, ?_, hFp16InEnv⟩
-    · unfold evalOnnxNodeExtended evalOnnxCastExtended
-      dsimp only [st] at hFr
-      simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotLt6, hIO, hParseCast, hQIn, hCast]
-    · intro nm hL
-      rw [hI64Eq]
-      have hNeOut : (nd.outputs[0]! == nm) = false := by
-        apply beq_false_of_ne; intro hEq; subst hEq; rw [hNotEnv] at hL; cases hL
-      simp [onnxInt64EnvLookup, hNeOut, hDisj nm hL]
-  -- Gather
-  ·
-    ((try dsimp only at h4); obtain ⟨deq1, hG, hPure⟩ := except_bind_ok h4); cases hPure
-    have hGUnf := hG; unfold evalOnnxGatherPal at hGUnf
-    ((try dsimp only at hGUnf); obtain ⟨hIO, h5⟩ := except_ite_throw_any hGUnf); ((try dsimp only at h5); obtain ⟨_, _, h6⟩ := except_bind_ok h5)
-    ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hNotDup, h8⟩ := except_ite_throw_any h7)
-    have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1.1
-    cases hLut : onnxFp16InitLookup fp16 nd.inputs[0]! with | none => simp [hLut] at h8 | some lutSpec =>
-    simp only [hLut] at h8
-    split at h8
-    · split at h8
-      · simp only [except_bind_pure] at h8
-        ((try dsimp only at h8); obtain ⟨_, h8b⟩ := except_ite_throw_any h8); ((try dsimp only at h8b); obtain ⟨_, h8c⟩ := except_ite_throw_any h8b)
-        cases hIdx : onnxInt64EnvLookup i64 nd.inputs[1]! with | none => simp [hIdx] at h8c | some idxSpec =>
-        simp only [hIdx] at h8c
-        have hIdxRank : (idxSpec.shape.length <= 1) = false := by
-          cases hS : idxSpec.shape with
-          | nil => simp [hS, throw, MonadExcept.throw, bind, Except.bind] at h8c
-          | cons d0 r0 =>
-            cases r0 with
-            | nil => simp [hS, throw, MonadExcept.throw, bind, Except.bind] at h8c
-            | cons d1 r1 => simp
-        have hDataNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false :=
-          hDisj _ (hFp16InEnv _ (by simp [hLut]))
-        have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-        have hList := array_toList_singleton hOut
-        have hMem : nd.outputs[0]! ∈ nd.outputs.toList := by rw [hList]; simp
-        have hFr : checkOutputsFreshInState st [] nd.outputs.toList = .ok () := by
-          rw [hList]
-          exact checkOutputsFreshInState_singleton hNe hNotEnv (hI64Out _ hMem hNe) (hQOut _ hMem hNe)
-            (by simp [st, onnxF32EnvLookup]) (hDeqOut _ hMem hNe)
-        refine ⟨?_, hDisj, hFp16InEnv⟩
-        unfold evalOnnxNodeExtended evalOnnxGatherExtended
-        dsimp only [st] at hFr
-        simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hIO, hDataNotI64, hIdx, hIdxRank, hG]
-      · simp only [throw, MonadExcept.throw, bind, Except.bind] at h8; cases h8
-    · simp only [throw, MonadExcept.throw, bind, Except.bind] at h8; cases h8
-  -- Conv
-  ·
-    have hConv3D : ∀ (hG1 : nd.inputs.size ≥ 1) (x0 : TensorVal UInt16)
-        (hX0 : onnxValEnvLookup env nd.inputs[0]! = some x0) (hL3 : (x0.shape.length == 3) = true),
-        (if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
-          evalOnnxConvQuant1D fp16 env deq nd >>= fun env' => pure (env', i64, deq)
-         else evalOnnxConv1D fp16 env nd >>= fun env' => pure (env', i64, deq)) = Except.ok (env', i64', deq') →
-        evalOnnxNodeExtended opset st nd = .ok { st with env := env', int64Inits := i64', deqEnv := deq' } ∧
-        (∀ nm, (onnxValEnvLookup env' nm).isSome = true → (onnxInt64EnvLookup i64' nm).isSome = false) ∧
-        (∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env' nm).isSome = true) := by
-      intro hG1 x0 hX0 hL3 hC3
-      rcases except_ite_cases hC3 with ⟨_, hC3⟩ | ⟨_, hC3⟩
-      · ((try dsimp only at hC3); obtain ⟨env1, hC, hPure⟩ := except_bind_ok hC3); cases hPure
-        obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConvQuant1D_out hC
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        refine ⟨?_, hD', hF'⟩
-        unfold evalOnnxNodeExtended
-        simp only [bind, Except.bind, pure, Except.pure, st, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hOk,
-          hG1, hX0, hL3, Bool.true_or]
-      · ((try dsimp only at hC3); obtain ⟨env1, hC, hPure⟩ := except_bind_ok hC3); cases hPure
-        obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConv1D_out hC
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        refine ⟨?_, hD', hF'⟩
-        unfold evalOnnxNodeExtended
-        simp only [bind, Except.bind, pure, Except.pure, st, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hOk,
-          hG1, hX0, hL3, Bool.true_or]
-    have hConv2D : ∀ (hNot3D : (¬ nd.inputs.size ≥ 1) ∨ onnxValEnvLookup env nd.inputs[0]! = none ∨
-        ∃ x0, onnxValEnvLookup env nd.inputs[0]! = some x0 ∧ (x0.shape.length == 3) = false),
-        (if (decide (nd.inputs.size ≥ 2) && (onnxDeqWeightLookup deq nd.inputs[1]!).isSome) = true then
-          evalOnnxConvQuant fp16 env deq nd >>= fun env' => pure (env', i64, deq)
-         else evalOnnxConv2D env nd >>= fun env' => pure (env', i64, deq)) = Except.ok (env', i64', deq') →
-        evalOnnxNodeExtended opset st nd = .ok { st with env := env', int64Inits := i64', deqEnv := deq' } ∧
-        (∀ nm, (onnxValEnvLookup env' nm).isSome = true → (onnxInt64EnvLookup i64' nm).isSome = false) ∧
-        (∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env' nm).isSome = true) := by
-      intro hNot3D hC2
-      rcases except_ite_cases hC2 with ⟨hDeqW, hC2⟩ | ⟨hDeqF, hC2⟩
-      · ((try dsimp only at hC2); obtain ⟨env1, hC, hPure⟩ := except_bind_ok hC2); cases hPure
-        obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConvQuant_out hC
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        refine ⟨?_, hD', hF'⟩
-        unfold evalOnnxNodeExtended
-        simp only [bind, Except.bind, pure, Except.pure, st, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hOk,
-          hDeqW, Bool.or_true]
-      · ((try dsimp only at hC2); obtain ⟨env1, hC, hPure⟩ := except_bind_ok hC2); cases hPure
-        obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxConv2D_out hC
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        refine ⟨?_, hD', hF'⟩
-        unfold evalOnnxNodeExtended
-        rcases hNot3D with hNG1 | hNone | ⟨x0, hX0, hL3F⟩
-        · simp only [bind, Except.bind, pure, Except.pure, st, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hC,
-            hNG1, hDeqF, Bool.or_false]
-        · by_cases hG1 : nd.inputs.size ≥ 1 <;>
-            simp only [bind, Except.bind, pure, Except.pure, st, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hC,
-              hG1, hNone, hDeqF, Bool.or_false]
-        · by_cases hG1 : nd.inputs.size ≥ 1 <;>
-            simp only [bind, Except.bind, pure, Except.pure, st, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hC,
-              hG1, hX0, hL3F, hDeqF, Bool.or_false]
-    by_cases hG1 : nd.inputs.size ≥ 1
-    · cases hX0 : onnxValEnvLookup env nd.inputs[0]! with
-      | none =>
-        simp only [hG1, ↓reduceIte, hX0, Bool.false_eq_true] at h4
-        exact hConv2D (Or.inr (Or.inl hX0)) h4
-      | some x0 =>
-        cases hL3 : (x0.shape.length == 3) with
-        | true =>
-          simp only [hG1, ↓reduceIte, hX0, hL3] at h4
-          exact hConv3D hG1 x0 hX0 hL3 h4
-        | false =>
-          simp only [hG1, ↓reduceIte, hX0, hL3, Bool.false_eq_true] at h4
-          exact hConv2D (Or.inr (Or.inr ⟨x0, hX0, hL3⟩)) h4
-    · simp only [hG1, ↓reduceIte, Bool.false_eq_true] at h4
-      exact hConv2D (Or.inl hG1) h4
-  -- Gemm
-  ·
-    split at h4
-    · ((try dsimp only at h4); obtain ⟨env1, hG, hPure⟩ := except_bind_ok h4); cases hPure
-      obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxGemmQuant_out hG
-      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-      exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-    · ((try dsimp only at h4); obtain ⟨env1, hG, hPure⟩ := except_bind_ok h4); cases hPure
-      obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxGemm_out hG
-      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-      exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
+  · exact evalOnnxNode_binary_implies ctx (Or.inr (Or.inl ⟨hOp, rfl, rfl⟩)) h4
+  · exact evalOnnxNode_binary_implies ctx (Or.inl ⟨hOp, rfl, rfl⟩) h4
+  · exact evalOnnxNode_binary_implies ctx (Or.inr (Or.inr (Or.inl ⟨hOp, rfl, rfl⟩))) h4
+  · exact evalOnnxNode_binary_implies ctx (Or.inr (Or.inr (Or.inr ⟨hOp, rfl, rfl⟩))) h4
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxSigmoid_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxTanh_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxHardSigmoid_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxHardSwish_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxGelu_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxReciprocal_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxSqrt_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxNeg_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_dequantize_implies ctx hOp h4
+  · exact evalOnnxNode_cast_implies hOpset ctx hOp h4
+  · exact evalOnnxNode_gather_implies ctx hOp h4
+  · exact evalOnnxNode_conv_implies ctx hOp h4
+  · exact evalOnnxNode_gemm_implies ctx hOp h4
   -- GlobalAveragePool
-  ·
-    ((try dsimp only at h4); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4); ((try dsimp only at h5); obtain ⟨_, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
+  · revert h4
+    refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+    refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+    refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+    refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX] at h8
     split at h8
-    · ((try dsimp only at h8); obtain ⟨_, h9⟩ := except_ite_throw_any h8)
+    · revert h8; refine except_ite_throw_jp fun _ h9 => ?_; try dsimp -zetaHave only at h9
       split at h9
       · rename_i y _; cases h9
-        have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND ⟨y, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
+        exact evalOnnxNode_wild_direct ctx ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩ (by rw [hOp]; decide)
       · cases h9
     · cases h8
-  -- ReduceMean
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inl hEv)
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Softmax
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inl hEv))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- LayerNormalization
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inl hEv)))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- RMSNormalization
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inl hEv))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- GroupNormalization
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hEv)))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- BatchNormalization
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hEv))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- MaxPool
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hEv)))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- AveragePool
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hEv))))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxReduceMean_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxSoftmax_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxLayerNorm_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxRmsNorm_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxGroupNorm_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxBatchNorm_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxPool_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxPool_out) (by rw [hOp]; decide)
   -- Flatten
-  ·
-    ((try dsimp only at h4); obtain ⟨hIO, h5⟩ := except_ite_throw_any h4); ((try dsimp only at h5); obtain ⟨_, _, h6⟩ := except_bind_ok h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
+  · revert h4
+    refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
+    refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
+    refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+    refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX] at h8
     split at h8
-    · ((try dsimp only at h8); obtain ⟨_, h9⟩ := except_ite_throw_any h8); ((try dsimp only at h9); obtain ⟨_, h10⟩ := except_ite_throw_any h9)
+    · revert h8
+      refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+      refine have_elim (except_ite_throw_jp fun _ h10 => ?_); try dsimp -zetaHave only at h10
       split at h10
       · rename_i y _; cases h10
-        have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND ⟨y, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
+        exact evalOnnxNode_wild_direct ctx ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩ (by rw [hOp]; decide)
       · cases h10
     · cases h8
-  -- Concat
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hC, hPure⟩ := except_bind_ok h4); cases hPure
-    have hCUnf := hC; unfold evalOnnxConcat at hCUnf
-    ((try dsimp only at hCUnf); obtain ⟨hIO, h5⟩ := except_ite_throw_any hCUnf); ((try dsimp only at h5); obtain ⟨_, _, h6⟩ := except_bind_ok h5); ((try dsimp only at h6); obtain ⟨hNe, h7⟩ := except_ite_throw_any h6); ((try dsimp only at h7); obtain ⟨hND, h8⟩ := except_ite_throw_any h7)
-    ((try dsimp only at h8); obtain ⟨ts, hLu, h9⟩ := except_bind_ok h8)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := by
-      cases hL : nd.inputs.toList with
-      | nil =>
-        have hEmp : nd.inputs.isEmpty = true := by
-          cases hA : nd.inputs with | mk l => simp [hA] at hL; subst hL; rfl
-        simp [hEmp] at hIO
-      | cons nm0 restIn =>
-        rw [hL] at hLu; unfold lookupOnnxInputs at hLu
-        cases hX0 : onnxValEnvLookup env nm0 with
-        | none => simp [hX0] at hLu
-        | some _ =>
-          have hEq0 : nd.inputs[0]! = nm0 := by
-            cases hA : nd.inputs with | mk l => simp [hA] at hL; subst hL; rfl
-          rw [hEq0]; exact hDisj nm0 (by simp [hX0])
-    have hForm : ∃ y, env' = (nd.outputs[0]!, y) :: env := by
-      cases ts with
-      | nil => cases h9
-      | cons t0 restTs =>
-        dsimp only at h9
-        ((try dsimp only at h9); obtain ⟨_, h10⟩ := except_ite_throw_any h9); ((try dsimp only at h10); obtain ⟨_, h11⟩ := except_ite_throw_any h10)
-        split at h11
-        · rename_i y _; cases h11; exact ⟨y, rfl⟩
-        · cases h11
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hC]
-  -- Reshape
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hR, hPure⟩ := except_bind_ok h4); cases hPure
-    have hRUnf := hR; unfold evalOnnxReshape at hRUnf
-    ((try dsimp only at hRUnf); obtain ⟨_, h5⟩ := except_ite_prop_throw_any hRUnf); ((try dsimp only at h5); obtain ⟨hIO, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨_, _, h7⟩ := except_bind_ok h6)
-    ((try dsimp only at h7); obtain ⟨hNe, h8⟩ := except_ite_throw_any h7); ((try dsimp only at h8); obtain ⟨hND, h9⟩ := except_ite_throw_any h8)
-    have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hND; exact hND.1
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some _ =>
-    simp only [hX] at h9
-    cases hS : onnxInt64EnvLookup i64 nd.inputs[1]! with | none => simp [hS] at h9 | some _ =>
-    simp only [hS] at h9
-    ((try dsimp only at h9); obtain ⟨_, h10⟩ := except_ite_throw_any h9); ((try dsimp only at h10); obtain ⟨_, _, h11⟩ := except_bind_ok h10)
-    have hForm : ∃ y, env' = (nd.outputs[0]!, y) :: env := by
-      split at h11
-      · rename_i y _; cases h11; exact ⟨y, rfl⟩
-      · cases h11
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ (by simp [hX])
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hR]
-  -- Transpose
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hEv)))))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- Slice
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hSl, hPure⟩ := except_bind_ok h4); cases hPure
-    have hSlUnf := hSl; unfold evalOnnxSlice at hSlUnf
-    ((try dsimp only at hSlUnf); obtain ⟨_, h5⟩ := except_ite_prop_throw_any hSlUnf); ((try dsimp only at h5); obtain ⟨hIO, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨_, h7⟩ := except_ite_throw_any h6)
-    ((try dsimp only at h7); obtain ⟨hNe, h8⟩ := except_ite_throw_any h7); ((try dsimp only at h8); obtain ⟨hND, h9⟩ := except_ite_throw_any h8)
-    have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hND; exact hND.1
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some x =>
-    simp only [hX] at h9
-    ((try dsimp only at h9); obtain ⟨starts, _, h9b⟩ := except_bind_ok h9); ((try dsimp only at h9b); obtain ⟨ends, _, h9c⟩ := except_bind_ok h9b)
-    ((try dsimp only at h9c); obtain ⟨_, h10⟩ := except_ite_throw_any h9c); ((try dsimp only at h10); obtain ⟨_, h11⟩ := except_ite_prop_throw_any h10)
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    have hForm : ∃ y, env' = (nd.outputs[0]!, y) :: env := by
-      split at h11
-      · ((try dsimp only at h11); obtain ⟨_, _, ha⟩ := except_bind_ok h11); ((try dsimp only at ha); obtain ⟨_, ha2⟩ := except_ite_throw_any ha); try simp only [except_bind_pure] at ha2
-        split at ha2
-        · ((try dsimp only at ha2); obtain ⟨_, _, hs⟩ := except_bind_ok ha2); ((try dsimp only at hs); obtain ⟨_, hs2⟩ := except_ite_throw_any hs); try simp only [except_bind_pure] at hs2
-          ((try dsimp only at hs2); obtain ⟨_, _, h12⟩ := except_bind_ok hs2); split at h12
-          · rename_i y _; cases h12; exact ⟨y, rfl⟩
-          · cases h12
-        · try simp only [except_bind_pure] at ha2
-          ((try dsimp only at ha2); obtain ⟨_, _, h12⟩ := except_bind_ok ha2); split at h12
-          · rename_i y _; cases h12; exact ⟨y, rfl⟩
-          · cases h12
-      · try simp only [except_bind_pure] at h11
-        split at h11
-        · ((try dsimp only at h11); obtain ⟨_, _, hs⟩ := except_bind_ok h11); ((try dsimp only at hs); obtain ⟨_, hs2⟩ := except_ite_throw_any hs); try simp only [except_bind_pure] at hs2
-          ((try dsimp only at hs2); obtain ⟨_, _, h12⟩ := except_bind_ok hs2); split at h12
-          · rename_i y _; cases h12; exact ⟨y, rfl⟩
-          · cases h12
-        · try simp only [except_bind_pure] at h11
-          ((try dsimp only at h11); obtain ⟨_, _, h12⟩ := except_bind_ok h11); split at h12
-          · rename_i y _; cases h12; exact ⟨y, rfl⟩
-          · cases h12
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ (by simp [hX])
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hSl]
-  -- Split
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hSp, hPure⟩ := except_bind_ok h4); cases hPure
-    unfold evalOnnxSplit at hSp
-    ((try dsimp only at hSp); obtain ⟨hOp13, h5⟩ := except_ite_prop_throw_any hSp); ((try dsimp only at h5); obtain ⟨hInSz, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hOutNe, h7⟩ := except_ite_throw_any h6)
-    ((try dsimp only at h7); obtain ⟨attrs, hAttrs, h8⟩ := except_bind_ok h7); ((try dsimp only at h8); obtain ⟨_, hSpFr, h8b⟩ := except_bind_ok h8)
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8b | some x =>
-    simp only [hX] at h8b
-    ((try dsimp only at h8b); obtain ⟨hRank, h9⟩ := except_ite_throw_any h8b); ((try dsimp only at h9); obtain ⟨hAxRng, h10⟩ := except_ite_throw_any h9); ((try dsimp only at h10); obtain ⟨_, h10b⟩ := except_ite_throw_any h10)
-    obtain ⟨hFr, hMemOut⟩ := checkSplitOutputsFresh_implies_state (fp16 := fp16) [] nd.outputs.toList hSpFr
-    have hRankOk : (x.shape.length == 0 || !x.shape.all (· > 0)) = false := by
-      cases hD : onnxShapeToDims? x.shape with
-      | none => simp [hD] at hRank
-      | some d =>
-        have hPos := onnxShapeToDims?_all_pos hD
-        cases hS : x.shape with
-        | nil => simp [hS, onnxShapeToDims?, logicalToDims?, onnxShapeToCoreShape] at hD
-        | cons _ _ => rw [hS] at hPos; simp [hPos]
-    split at h10b
-    · rename_i hHasSp
-      cases hSpI : onnxInt64EnvLookup i64 nd.inputs[1]! with
-      | none => simp [hSpI, throw, MonadExcept.throw, bind, Except.bind] at h10b
-      | some spSpec =>
-        simp only [hSpI] at h10b
-        ((try dsimp only at h10b); obtain ⟨hSp1D, h10c⟩ := except_ite_throw_any h10b); simp only [except_bind_pure] at h10c
-        ((try dsimp only at h10c); obtain ⟨sizes, hSizes, h12⟩ := except_bind_ok h10c)
-        obtain ⟨hExtOut, hDomOut, hMonoOut⟩ := evalOnnxSplitOutputsAux_eq_extended _ _ _ _ _ _ h12
-        refine ⟨?_, ?_, ?_⟩
-        · unfold evalOnnxNodeExtended evalOnnxSplitExtended
-          simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hOp13, hInSz, hOutNe, hAttrs, hX, hRankOk, hAxRng, hHasSp, hSpI, hSp1D]
-          rw [hSizes]; simp only [hExtOut]
-        · intro nm hL
-          rcases hDomOut nm hL with hE | hIn
-          · exact hDisj nm hE
-          · exact (hMemOut nm hIn).2
-        · intro nm hF; exact hMonoOut nm (hFp16InEnv nm hF)
-    · rename_i hNoSp
-      simp only [except_bind_pure] at h10b
-      ((try dsimp only at h10b); obtain ⟨sizes, hSizes, h12⟩ := except_bind_ok h10b)
-      obtain ⟨hExtOut, hDomOut, hMonoOut⟩ := evalOnnxSplitOutputsAux_eq_extended _ _ _ _ _ _ h12
-      refine ⟨?_, ?_, ?_⟩
-      · unfold evalOnnxNodeExtended evalOnnxSplitExtended
-        simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hOp13, hInSz, hOutNe, hAttrs, hX, hRankOk, hAxRng, hNoSp]
-        rw [hSizes]; simp only [hExtOut]
-      · intro nm hL
-        rcases hDomOut nm hL with hE | hIn
-        · exact hDisj nm hE
-        · exact (hMemOut nm hIn).2
-      · intro nm hF; exact hMonoOut nm (hFp16InEnv nm hF)
-  -- Unsqueeze
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hU, hPure⟩ := except_bind_ok h4); cases hPure
-    unfold evalOnnxUnsqueeze at hU
-    ((try dsimp only at hU); obtain ⟨hOp13, h5⟩ := except_ite_prop_throw_any hU); ((try dsimp only at h5); obtain ⟨hIO, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hAttr0, h7⟩ := except_ite_throw_any h6)
-    ((try dsimp only at h7); obtain ⟨hNe, h8⟩ := except_ite_throw_any h7); ((try dsimp only at h8); obtain ⟨hND, h9⟩ := except_ite_throw_any h8)
-    have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hND; exact hND.1
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some x =>
-    simp only [hX] at h9
-    cases hAx : onnxInt64EnvLookup i64 nd.inputs[1]! with | none => simp [hAx] at h9 | some axSpec =>
-    simp only [hAx] at h9
-    ((try dsimp only at h9); obtain ⟨hAx1D, h10⟩ := except_ite_throw_any h9); ((try dsimp only at h10); obtain ⟨outSh, hResSh, h11⟩ := except_bind_ok h10)
-    unfold resolveOnnxUnsqueezeShape at hResSh
-    ((try dsimp only at hResSh); obtain ⟨_, hR1⟩ := except_ite_throw_any hResSh); ((try dsimp only at hR1); obtain ⟨hAxNe, hR2⟩ := except_ite_throw_any hR1); ((try dsimp only at hR2); obtain ⟨_, hR3⟩ := except_ite_throw_any hR2)
-    ((try dsimp only at hR3); obtain ⟨sorted, hSort, hR4⟩ := except_bind_ok hR3); ((try dsimp only at hR4); obtain ⟨_, hR5⟩ := except_ite_throw_any hR4); cases hR5
-    cases hEr : evalReshape (insertUnitAxesAux 0 sorted (x.shape.length + axSpec.values.size) x.shape).toArray x with
-    | none => simp [hEr] at h11
-    | some y =>
-      simp only [hEr, pure, Except.pure, Except.ok.injEq] at h11; subst h11
-      have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-      have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ (by simp [hX])
-      obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' ⟨y, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-      have hExtAx : extractOnnxUnsqueezeAxes opset i64 nd = .ok axSpec.values := by
-        unfold extractOnnxUnsqueezeAxes
-        have hGe13 : opset ≥ 13 := by omega
-        simp [hGe13, hIO, hAttr0, hAx, hAx1D]; rfl
-      refine ⟨?_, hD', hF'⟩
-      unfold evalOnnxNodeExtended evalOnnxUnsqueezeExtended
-      simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hExtAx, hAxNe, hX, hSort, hEr]
-  -- Squeeze
-  ·
-    ((try dsimp only at h4); obtain ⟨env1, hSq, hPure⟩ := except_bind_ok h4); cases hPure
-    unfold evalOnnxSqueeze at hSq
-    ((try dsimp only at hSq); obtain ⟨hOp13, h5⟩ := except_ite_prop_throw_any hSq); ((try dsimp only at h5); obtain ⟨hIO, h6⟩ := except_ite_throw_any h5); ((try dsimp only at h6); obtain ⟨hAttr0, h7⟩ := except_ite_throw_any h6)
-    ((try dsimp only at h7); obtain ⟨hNe, h8⟩ := except_ite_throw_any h7); ((try dsimp only at h8); obtain ⟨hND, h9⟩ := except_ite_throw_any h8)
-    have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
-      simp only [Bool.or_eq_false_iff] at hND; exact hND.1
-    cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h9 | some x =>
-    simp only [hX] at h9
-    have hOut : nd.outputs.size = 1 := by simp only [Bool.or_eq_false_iff, bne_eq_false_iff_eq] at hIO; exact hIO.2
-    have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := hDisj _ (by simp [hX])
-    have hGe13 : opset ≥ 13 := by omega
-    split at h9
-    · rename_i hHasAx
-      cases hAx : onnxInt64EnvLookup i64 nd.inputs[1]! with
-      | none => simp [hAx, throw, MonadExcept.throw, bind, Except.bind] at h9
-      | some axSpec =>
-        simp only [hAx] at h9
-        ((try dsimp only at h9); obtain ⟨hAx1D, h9b⟩ := except_ite_throw_any h9); simp only [except_bind_pure] at h9b
-        ((try dsimp only at h9b); obtain ⟨outSh, hResSh, h11⟩ := except_bind_ok h9b)
-        unfold resolveOnnxSqueezeShape at hResSh
-        ((try dsimp only at hResSh); obtain ⟨_, hR1⟩ := except_ite_throw_any hResSh); ((try dsimp only at hR1); obtain ⟨hAxNe, hR2⟩ := except_ite_throw_any hR1); ((try dsimp only at hR2); obtain ⟨sorted, hSort, hR3⟩ := except_bind_ok hR2)
-        ((try dsimp only at hR3); obtain ⟨hAll1, hR4⟩ := except_ite_throw_any hR3); simp only [except_bind_pure] at hR4
-        ((try dsimp only at hR4); obtain ⟨_, hR5⟩ := except_ite_throw_any hR4); ((try dsimp only at hR5); obtain ⟨_, hR6⟩ := except_ite_throw_any hR5); cases hR6
-        cases hEr : evalReshape (dropAxesFromShapeAux 0 sorted x.shape).toArray x with
-        | none => simp [hEr] at h11
-        | some y =>
-          simp only [hEr, pure, Except.pure, Except.ok.injEq] at h11; subst h11
-          obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' ⟨y, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-          have hExtAx : extractOnnxSqueezeAxes opset i64 nd = .ok (some axSpec.values) := by
-            unfold extractOnnxSqueezeAxes
-            simp [hGe13, hIO, hAttr0, hHasAx, hAx, hAx1D]; rfl
-          refine ⟨?_, hD', hF'⟩
-          unfold evalOnnxNodeExtended evalOnnxSqueezeExtended
-          simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, Bool.and_false, ↓reduceIte, hFr, hOp, hNotI64, hExtAx, hAxNe, hX, hSort, hAll1, hEr]
-    · rename_i hNoAx
-      simp only [except_bind_pure] at h9
-      ((try dsimp only at h9); obtain ⟨outSh, hResSh, h11⟩ := except_bind_ok h9)
-      unfold resolveOnnxSqueezeShape at hResSh
-      ((try dsimp only at hResSh); obtain ⟨_, hR1⟩ := except_ite_throw_any hResSh); simp only [except_bind_pure] at hR1
-      ((try dsimp only at hR1); obtain ⟨_, hR2⟩ := except_ite_throw_any hR1); ((try dsimp only at hR2); obtain ⟨_, hR3⟩ := except_ite_throw_any hR2); cases hR3
-      cases hEr : evalReshape (x.shape.filter (· != 1)).toArray x with
-      | none => simp [hEr] at h11
-      | some y =>
-        simp only [hEr, pure, Except.pure, Except.ok.injEq] at h11; subst h11
-        obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND' ⟨y, rfl⟩ hI64Out hQOut hDeqOut hDisj hFp16InEnv
-        have hExtAx : extractOnnxSqueezeAxes opset i64 nd = .ok none := by
-          unfold extractOnnxSqueezeAxes
-          simp [hGe13, hIO, hAttr0, hNoAx]; rfl
-        refine ⟨?_, hD', hF'⟩
-        unfold evalOnnxNodeExtended evalOnnxSqueezeExtended
-        simp [bind, Except.bind, pure, Except.pure, hDom, hFr, hOp, hNotI64, hExtAx, hX, hEr]
-  -- Pad
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hEv))))))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    refine ⟨?_, hD', hF'⟩
-    unfold evalOnnxNodeExtended
-    simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte, hFr, hOp, hOk]
-  -- MatMul
-  · ((try dsimp only at h4); obtain ⟨env1, hEv, hP⟩ := except_bind_ok h4); cases hP
-    obtain ⟨hOut, hNe, hND, hForm⟩ := evalOnnxSingleEnvOp_out_aux opset fp16 i64 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hEv))))))))))
-    obtain ⟨hFr, hD', hF'⟩ := extractOnnxSingleOut_common hOut hNe hND hForm hI64Out hQOut hDeqOut hDisj hFp16InEnv
-    exact ⟨hWild hFr (by simp [hOp]), hD', hF'⟩
-  -- wildcard
+  · exact evalOnnxNode_concat_implies ctx hOp h4
+  · exact evalOnnxNode_reshape_implies ctx hOp h4
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxTranspose_out) (by rw [hOp]; decide)
+  · exact evalOnnxNode_slice_implies ctx hOp h4
+  · exact evalOnnxNode_split_implies ctx hOp h4
+  · exact evalOnnxNode_unsqueeze_implies ctx hOp h4
+  · exact evalOnnxNode_squeeze_implies ctx hOp h4
+  · exact evalOnnxNode_pad_implies ctx hOp h4
+  · exact evalOnnxNode_wild_single_out ctx h4 (fun _ => evalOnnxMatMul_out) (by rw [hOp]; decide)
   · cases h4
 
 private theorem evalOnnxNodes_implies_extended
@@ -883,11 +1109,8 @@ private theorem evalOnnxNodes_implies_extended
     (hDisj : ∀ nm, (onnxValEnvLookup env nm).isSome = true → (onnxInt64EnvLookup i64 nm).isSome = false)
     (hFp16InEnv : ∀ nm, (onnxFp16InitLookup fp16 nm).isSome = true → (onnxValEnvLookup env nm).isSome = true)
     (hOk : evalOnnxNodes opset fp16 q i64 deq env nodes = .ok (envF, i64F, deqF)) :
-    evalOnnxNodesExtended opset
-      ({ fp16Inits := fp16, quantInits := q, int64Inits := i64,
-         f32Inits := [], deqEnv := deq, env := env } : OnnxEvalState) nodes =
-      .ok ({ fp16Inits := fp16, quantInits := q, int64Inits := i64F,
-             f32Inits := [], deqEnv := deqF, env := envF } : OnnxEvalState) := by
+    evalOnnxNodesExtended opset (mkBaseState fp16 q i64 deq env) nodes =
+      .ok (mkBaseState fp16 q i64F deqF envF) := by
   induction nodes generalizing i64 deq env with
   | nil => cases hOk; rfl
   | cons nd rest ih =>
@@ -913,14 +1136,14 @@ theorem evalOnnxGraph_of_extended {opset : Int} {g : OnnxGraph}
     have hF32 : extractOnnxAllInitSpecsWithF32 g = .ok (fp16Inits, int64Inits, quantInits, []) :=
       extractOnnxAllInitSpecsWithQuant_implies_f32 hQ
     have hExtUnf := hExt
-    unfold evalOnnxGraphExtended at hExtUnf
-    obtain ⟨⟨fp16', i64', q', f32'⟩, hF32', hE0⟩ := except_bind_ok hExtUnf
+    unfold evalOnnxGraphExtended at hExtUnf; revert hExtUnf
+    refine except_bind_cps fun ⟨fp16', i64', q', f32'⟩ hF32' => ?_
     rw [hF32] at hF32'; cases hF32'
-    ((try dsimp only at hE0); obtain ⟨inSpecs, hInSpecs, hE1⟩ := except_bind_ok hE0)
-    ((try dsimp only at hE1); obtain ⟨hOutsNe, hE2⟩ := except_ite_throw_any hE1)
-    ((try dsimp only at hE2); obtain ⟨envIn, hBuildIn, hE3⟩ := except_bind_ok hE2)
-    ((try dsimp only at hE3); obtain ⟨stF, hNodesExt, hE4⟩ := except_bind_ok hE3)
-    ((try dsimp only at hE4); obtain ⟨outList, hCollect, hPure⟩ := except_bind_ok hE4)
+    refine except_bind_cps fun inSpecs hInSpecs => ?_; try dsimp -zetaHave only
+    refine except_ite_throw_jp fun hOutsNe => ?_; try dsimp -zetaHave only
+    refine except_bind_cps fun envIn hBuildIn => ?_; try dsimp -zetaHave only
+    refine have_elim (have_elim (except_bind_cps fun stF hNodesExt => ?_))
+    refine except_bind_cps fun outList hCollect hPure => ?_
     cases hPure
     simp only [bind, Except.bind, hInSpecs, hOutsNe, Bool.false_eq_true, ↓reduceIte, hBuildIn]
     cases hStd : evalOnnxNodes opset fp16Inits.toList quantInits int64Inits []
@@ -933,19 +1156,19 @@ theorem evalOnnxGraph_of_extended {opset : Int} {g : OnnxGraph}
         intro nm hL
         cases hI : onnxInt64EnvLookup int64Inits nm with
         | none => rfl
-        | some sp =>
+        | some _ =>
           have hMemI64 : nm ∈ int64Inits.map (·.1) := onnxInt64EnvLookup_isSome_mem int64Inits nm (by simp [hI])
           have hF32Copy := hF32
           unfold extractOnnxAllInitSpecsWithF32 at hF32Copy
           obtain ⟨⟨fp16L, i64L, qL, f32L⟩, hAux, hP⟩ := except_bind_ok hF32Copy
           cases hP
-          have hNotFp16 : nm ∉ fp16L.map (·.name) := by
-            intro hM; exact (extractOnnxAllInitSpecsWithF32Aux_props _ _ hAux).2.2 nm hM hMemI64
+          have hNotFp16 : nm ∉ fp16L.map (·.name) := fun hM =>
+            (extractOnnxAllInitSpecsWithF32Aux_props _ _ hAux).2.2 nm hM hMemI64
           unfold extractOnnxInputSpecs at hInSpecs
-          rw [hF32] at hInSpecs
-          dsimp only at hInSpecs
-          ((try dsimp only at hInSpecs); obtain ⟨_, hIn1⟩ := except_ite_throw_any hInSpecs)
-          ((try dsimp only at hIn1); obtain ⟨inL, hInAux, hInP⟩ := except_bind_ok hIn1)
+          rw [hF32] at hInSpecs; revert hInSpecs
+          refine except_bind_cps fun _ hEq => ?_; cases hEq
+          refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
+          refine have_elim (except_bind_cps fun inL hInAux hInP => ?_)
           cases hInP
           have hNotInSpecs : nm ∉ inL.map (·.name) :=
             extractOnnxInputSpecsAux_disjoint _ _ hInAux nm (by simp [hMemI64])
@@ -962,6 +1185,5 @@ theorem evalOnnxGraph_of_extended {opset : Int} {g : OnnxGraph}
       rw [hNodesEq] at hNodesExt
       cases hNodesExt
       simp [hCollect, pure, Except.pure]
-
 
 end Vane.Proofs.E2E

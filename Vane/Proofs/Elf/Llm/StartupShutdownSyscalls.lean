@@ -2,9 +2,8 @@ module
 
 public import Vane.Proofs.Elf.Llm.Inv
 public import Vane.Proofs.Elf.Core.StepRules
-import Vane.Proofs.Elf.Server.Syscalls
+import Vane.Proofs.Elf.Core.SyscallComb
 import Vane.Proofs.Elf.ServerStepComb
-import Vane.Proofs.Elf.Server.LoadLoop
 import all Vane.Proofs.Elf.Llm.Loader
 import Vane.Proofs.Elf.Server.Inv
 
@@ -37,9 +36,7 @@ open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.ServerLoader
 open Vane.Proofs.Elf.ServerStepComb
-open Vane.Proofs.Elf.ServerSyscalls
 open Vane.Proofs.Elf.ServerInv
-open Vane.Proofs.Elf.ServerLoadLoop
 open Vane.Proofs.Elf.LlmStepRules
 open Vane.Proofs.Elf.LlmLayout
 open Vane.Proofs.Elf.LlmLoader
@@ -47,19 +44,11 @@ open Vane.Proofs.Elf.LlmPlan
 open Vane.Proofs.Elf.LlmLeafLoops
 open Vane.Proofs.Elf.LlmHostPack
 open Vane.Proofs.Elf.LlmInv
+open Vane.Proofs.Elf.Core.SyscallComb
 
 -- ============================================================================
 -- 1. LLM Syscall Step Rules: `mmap(fd 4)` Weights & `munmap(shmBase)` Disjoint from Weights
 -- ============================================================================
-
-private theorem wrapSvcState_eq_ret_local {cpu : Arm64.State} {m : Arm64.Memory} {os : AsmCore.LinuxOsState}
-    {ret : BitVec 64} (hfr : ∀ a, cpu.mem.Frozen a → m.cells a = cpu.mem.cells a) :
-    wrapSvcState cpu (applySyscallResult cpu (AsmCore.SyscallResult.retVal m os ret)) =
-      applySyscallResult cpu (AsmCore.SyscallResult.retVal m os ret) := by
-  have hm := wrapSvcState_mem_eq cpu (applySyscallResult cpu (AsmCore.SyscallResult.retVal m os ret)) hfr
-  cases cpu
-  simp only [wrapSvcState, applySyscallResult, AsmCore.SyscallResult.retVal] at hm ⊢
-  congr 1
 
 /-- `mmap(0, len, PROT_READ, MAP_SHARED, 4, 0)` on `WEIGHTS_FD_TAG` (`Perm.ro`), eliminating OOM
     via a `ValidMmapAddr16K` witness and quantifying universally over all valid 16 KiB-aligned
@@ -127,12 +116,8 @@ theorem step_llm_mmap_weights {target : TaskStream.Target} {done : VaneState →
       [], (hrel_iff _ _).mpr ⟨rfl, b, hb, rfl, rfl⟩⟩
   · intro sRaw sve' effs hrel hvl
     rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, wBase, hv, hcpu, hdev⟩
-    have hFr : ∀ a, s.cpu.mem.Frozen a → (mapBytesWithPerm s.cpu.mem wBase size Perm.ro wt.bytes).cells a = s.cpu.mem.cells a := by
-      intro a hfr; unfold mapBytesWithPerm; dsimp only []
-      have hm : (s.cpu.mem.perm a).mapped = true := by
-        unfold Mem.Frozen at hfr; cases hp : s.cpu.mem.perm a with | none => simp [hp] at hfr | some _ => simp
-      simp [hm]
-    rw [hcpu, hdev, wrapSvcState_eq_ret_local hFr, applySyscall_eq_syscallRetState hpc, List.append_nil]
+    rw [hcpu, hdev, wrapSvcState_eq_ret (mapBytesWithPerm_cells_of_frozen s.cpu.mem wBase size Perm.ro wt.bytes),
+      applySyscall_eq_syscallRetState hpc, List.append_nil]
     exact hnext wBase sve' hv hvl
 
 /-- Exact full `munmap(shmBase, shmSize)` on mapped `SHM_SLOT` while `WEIGHTS_FD` remains
@@ -169,39 +154,14 @@ theorem step_llm_munmap_shm {target : TaskStream.Target} {spec buf srv}
       VaneServerStepReachesTrace target done
         ⟨syscallRetState s.cpu mem' s.cpu.os 0#64 sve' (pcAt (idx + 1)), dev'⟩ tr) :
     VaneServerStepReachesTrace target done s tr := by
-  have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-  have hVa := hshmOk.vaLimit
-  have hBaseLt : shmBase.toNat < USER_VA_LIMIT := by omega
-  have hUntag : Arm64.untaggedAddr shmBase = shmBase := untaggedAddr_of_lt_user_va hBaseLt
-  have hLenToNat : (BitVec.ofNat 64 shmSize).toNat = shmSize := by
-    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  have hAlign : alignUp16K shmSize = shmSize := by
-    unfold alignUp16K; have hP : ANE_PAGE_SIZE_16K = 0x4000 := rfl; rw [hP] at hsizeMod ⊢; omega
   have hWtNotOv : rangesOverlap shmBase.toNat shmSize wBase.toNat wSize = false := by
     unfold rangesOverlap
     rcases hshmOk.disjWeights with h1 | h2 <;> simp <;> omega
-  have hNonFr : s.cpu.mem.allPerm (fun p => !p.frozen) shmBase shmSize = true := by
-    have haux : ∀ k o, o + k ≤ shmSize → s.cpu.mem.allPerm (fun p => !p.frozen) (shmBase + BitVec.ofNat 64 o) k = true := by
-      intro k
-      induction k with
-      | zero => intro _ _; rfl
-      | succ k ih =>
-        intro o h; unfold Mem.allPerm; simp only [Bool.and_eq_true]
-        refine ⟨by rw [hshmOk.shmPerm o (by omega)]; rfl, ?_⟩
-        rw [BitVec.add_assoc, show BitVec.ofNat 64 o + 1#64 = BitVec.ofNat 64 (o + 1) by
-          rw [show (1#64 : BitVec 64) = BitVec.ofNat 64 1 from rfl, bv64_add_ofNat]]
-        exact ih (o + 1) (by omega)
-    simpa using haux shmSize 0 (by omega)
-  have hCanRd : s.cpu.mem.canRead shmBase shmSize = true := by
-    simpa using hshmOk.canRead_shm (off := 0) (len := shmSize) (by omega)
-  have hOv : rangesOverlap shmBase.toNat shmSize shmBase.toNat shmSize = true := by
-    unfold rangesOverlap; simp; omega
-  have hOver : overwriteDmabufPrefix shm.bytes (s.cpu.mem.readBytes shmBase shmSize) = s.cpu.mem.readBytes shmBase shmSize := by
-    unfold overwriteDmabufPrefix
-    rw [readBytes_len, List.drop_eq_nil_of_le (by omega), List.append_nil]
-  have hFr : ∀ a, s.cpu.mem.Frozen a → (unmapRangeNonFrozen s.cpu.mem shmBase shmSize).cells a = s.cpu.mem.cells a := by
-    intro a hfr; unfold unmapRangeNonFrozen; dsimp only []
-    unfold Mem.Frozen at hfr; simp [hfr]
+  refine step_munmap_shm hrun hpc hfetch hnr haddr hlen hsizePos hsizeMod hshmOk.aligned16K
+    hshmOk.vaLimit hshmOk.shmPerm (by simpa using hshmOk.canRead_shm (off := 0) (len := shmSize) (by omega))
+    (by simp [hwt, hwtBase, hwtLen, hWtNotOv]) hshm hmBase hmLen hbytesLen fun sve' hvl hFr => ?_
+  have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+  have hVa := hshmOk.vaLimit
   have hMem' : LlmMemOk L ctx (unmapRangeNonFrozen s.cpu.mem shmBase shmSize) := by
     have hBssOutside : ∀ off < L.seg1MemSz, ¬ ((llmBssAddr L off - shmBase).toNat < shmSize) := by
       intro off hoff
@@ -219,47 +179,11 @@ theorem step_llm_munmap_shm {target : TaskStream.Target} {spec buf srv}
     · unfold Mem.metaReadable unmapRangeNonFrozen; dsimp only []
       simp only [hBssOutside off hoff, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
       exact hmem.bssMeta off hoff
-  let synced := s.cpu.mem.readBytes shmBase shmSize
-  let mem' := unmapRangeNonFrozen s.cpu.mem shmBase shmSize
-  let shm' := { shm with bytes := synced, mappedBase := none, mappedLen := 0 }
-  let dev' := s.dev.setAne (s.dev.ane.setShm (some shm'))
-  let cpu' := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal mem' s.cpu.os 0#64)
-  have hrel_iff : ∀ sRaw effs, vaneServerSvcRel target s sRaw effs ↔
-      sRaw = { cpu := cpu', dev := dev' } ∧ effs = [] := by
-    intro sRaw effs
-    unfold vaneServerSvcRel execMunmapShared
-    simp only [hnr, show (SYS_MUNMAP == SYS_OPENAT) = false by decide,
-      show (SYS_MUNMAP == SYS_IOCTL) = false by decide,
-      show (SYS_MUNMAP == SYS_CLOSE) = false by decide,
-      show (SYS_MUNMAP == SYS_READ) = false by decide,
-      show (SYS_MUNMAP == SYS_WRITE) = false by decide,
-      show (SYS_MUNMAP == SYS_MMAP) = false by decide,
-      beq_self_eq_true, haddr, hlen, hUntag, hLenToNat, hAlign,
-      hshmOk.aligned16K, show (shmSize == 0) = false by simp; omega,
-      hVa, hwt, hwtBase, hwtLen, hWtNotOv, hshm, hmBase, hmLen, hOv, hNonFr, hCanRd, hOver,
-      bne_self_eq_false, Bool.or_false, Bool.not_true, Bool.false_eq_true, decide_true, ↓reduceIte,
-      synced, mem', shm', dev', cpu']
-    simp
-  apply srv_reaches_svc hrun hfetch ⟨_, _, (hrel_iff _ _).mpr ⟨rfl, rfl⟩⟩
-  intro sRaw sve' effs hrel hvl
-  rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, rfl⟩
-  rw [wrapSvcState_eq_ret_local hFr, applySyscall_eq_syscallRetState hpc, List.append_nil]
   exact hnext sve' hvl hMem'
 
 -- ============================================================================
 -- 2. Cleanup Close Loop (`pcAt 516 → 524`) & Mapped Cleanup (`pcAt 510 → do_exit`)
 -- ============================================================================
-
-private theorem closeOnly_counts {extra : List VaneEffect}
-    (hall : ∀ e ∈ extra, ∃ fd, e = .ane (.aneClose fd)) :
-    aneOpenCount extra = 0 ∧ aneLoadCount extra = 0 ∧ accelExecCount extra = 0 ∧
-    aneCloseCount extra = extra.length := by
-  induction extra with
-  | nil => exact ⟨rfl, rfl, rfl, rfl⟩
-  | cons e rest ih =>
-    rcases hall e List.mem_cons_self with ⟨fd, rfl⟩
-    rcases ih (fun x hx => hall x (List.mem_cons_of_mem _ hx)) with ⟨h1, h2, h3, h4⟩
-    exact ⟨h1, h2, h3, by simp [aneCloseCount, h4]; omega⟩
 
 /-- Closes `rem` remaining open ANE fds starting at slot index `j` (`j + rem = loaded ≤ numProgs`),
     preserving `x24` (exit code), `mem`, `stdout`/`stderr` trace, `dmabufs`, `fences`, and `shm`,
@@ -300,104 +224,24 @@ theorem llm_close_fds_loop_run {target : TaskStream.Target} {spec buf srv}
     have h1 := P.L.bssBounds.region_le_total .slotFds
     have h2 := llmBss_total_le_seg1MemSz P.L
     dsimp only [LlmBssBounds.regionRange] at h1; omega
-  induction rem generalizing j s tr with
-  | zero =>
-    have hjeq : j = loaded := by omega
-    subst hjeq
-    have hcode := hmem.codeLoaded
-    refine ls_cmpReg 516 .x9 (.gpr 21#5) hrun hpc hcode ?_
-    refine ls_bCond_true 517 524 .CS 0x1c#64 (by simp [hrun]) rfl hcode
-      (by simp only [setPC_pstate, setPState_pstate, hx9, hx21]; exact conditionHolds_cs_true_self j) ?_
-    exact hcont _ tr (by simp [hrun]) rfl hmem hx24 rfl rfl rfl rfl (fun _ ⟨_, hk1, hk2, _⟩ => by omega) (fun _ _ => rfl)
-      ⟨[], by simp, rfl, fun _ h => by cases h⟩
-  | succ rem' ih =>
-    have hjlt : j < loaded := by omega
-    have hcode := hmem.codeLoaded
-    refine ls_cmpReg 516 .x9 (.gpr 21#5) hrun hpc hcode ?_
-    refine ls_bCond_false 517 .CS 0x1c#64 (by simp [hrun]) rfl hcode
-      (by simp only [setPC_pstate, setPState_pstate, hx9, hx21]; exact conditionHolds_cs_false hjlt (by omega)) ?_
-    refine ls_addRegLsl 518 .x10 (.gpr 20#5) .x9 3 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * j))
-      (by simp [hrun]) rfl hcode
-      (by
-        simp only [setPC_readReg64, setPState_readReg64, hx20, hx9]
-        have hsh : BitVec.ofNat 64 j <<< (3 % 64) = BitVec.ofNat 64 (8 * j) := by
-          apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
-            Nat.mod_eq_of_lt (show j < 2 ^ 64 by omega), Nat.shiftLeft_eq]
-          rw [show 2 ^ (3 % 64) = 8 by decide, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
-        rw [hsh, llmBssAddr_add]) ?_
-    refine ls_ldr64 519 .x0 .x10 0#64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * j)) (BitVec.ofNat 64 (5 + j))
-      (by simp [hrun]) rfl hcode (by simp [readReg64_writeReg64_gpr])
-      (hmem.canRead_bss (by omega)) (hslotFds j (Nat.le_refl _) hjlt) ?_
-    refine ls_movz 520 .x8 57#16 0 SYS_CLOSE (by simp [hrun]) rfl hcode ?_
-    apply srv_with_state; intro sPre hsPre
-    have hPre_run : sPre.cpu.status = .Running := by rw [hsPre]; exact hrun
-    have hPre_pc : sPre.cpu.pc = pcAt 521 := by rw [hsPre]; rfl
-    have hPre_mem : sPre.cpu.mem = s.cpu.mem := by rw [hsPre]; rfl
-    have hPre_os : sPre.cpu.os = s.cpu.os := by rw [hsPre]; rfl
-    have hPre_dev : sPre.dev = s.dev := by rw [hsPre]
-    have hPre_x0 : sPre.cpu.readReg64 Reg.x0 = BitVec.ofNat 64 (5 + j) := by
-      rw [hsPre]; simp [readReg64_writeReg64_gpr]
-    have hFdNonneg : ((BitVec.ofNat 64 (5 + j)).truncate 32).slt 0#32 = false := bv64_fd_trunc_nonneg (by omega)
-    have hFdZE : ((BitVec.ofNat 64 (5 + j)).truncate 32).zeroExtend 64 = BitVec.ofNat 64 (5 + j) := by
-      apply BitVec.eq_of_toNat_eq; simp only [BitVec.truncate, BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_ofNat,
-        Nat.mod_eq_of_lt (show 5 + j < 2 ^ 64 by omega), Nat.mod_eq_of_lt (show 5 + j < 2 ^ 32 by omega)]
-    refine step_srv_close_ane (idx := 521) (fd := BitVec.ofNat 64 (5 + j)) hPre_run hPre_pc
-      (hPre_pc ▸ (hPre_mem ▸ hcode).fetch_eq (idx := 521) (by decide) rfl)
-      (by rw [hsPre]; simp [readReg64_writeReg64_gpr])
-      (by rw [hPre_x0]; exact hFdNonneg)
-      (by rw [hPre_x0]; exact hFdZE)
-      (hPre_os ▸ haneOpen j (Nat.le_refl _) hjlt) ?_
-    intro sve' _
-    apply srv_with_state; intro sC hsC
-    have hC_run : sC.cpu.status = .Running := by rw [hsC]; simp [hPre_run]
-    have hC_mem : sC.cpu.mem = s.cpu.mem := by rw [hsC]; exact hPre_mem
-    have hC_code : LlmCodeLoaded sC.cpu.mem := hC_mem ▸ hcode
-    have hC_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 8#5 → r ≠ 10#5 →
-        sC.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h8 h10 => by
-      rw [hsC, hsPre]; by_cases h31 : r = 31#5; · subst h31; rfl
-      · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-          beq_false_of_ne h0, beq_false_of_ne h8, beq_false_of_ne h10]
-    refine ls_addImm 522 .x9 .x9 1#12 false (BitVec.ofNat 64 (j + 1)) hC_run (by rw [hsC]; rfl) hC_code
-      (by rw [hC_reg 9#5 (by decide) (by decide) (by decide), hx9]; apply BitVec.eq_of_toNat_eq; simp) ?_
-    refine ls_b 523 516 0xffffffffffffffe4#64 (by simp [hC_run]) rfl hC_code ?_
-    apply srv_with_state; intro sNext hsNext
-    have hNext_mem : sNext.cpu.mem = s.cpu.mem := by rw [hsNext]; exact hC_mem
-    have hNext_os : sNext.cpu.os = s.cpu.os.setFs (s.cpu.os.fs.setFd (BitVec.ofNat 64 (5 + j)) none) := by
-      rw [hsNext, hsC]; simp [hPre_os]
-    have hNext_dev : sNext.dev = s.dev.setAne (s.dev.ane.setSlot (BitVec.ofNat 64 (5 + j)) none) := by
-      rw [hsNext, hsC, hPre_dev]
-    refine ih (j := j + 1) (by omega) (by rw [hsNext]; exact hC_run) (by rw [hsNext]; rfl) (hNext_mem ▸ hmem)
-      (by rw [hsNext]; simp [readReg64_writeReg64_gpr])
-      (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hC_reg 20#5 (by decide) (by decide) (by decide), hx20])
-      (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hC_reg 21#5 (by decide) (by decide) (by decide), hx21])
-      (by rw [hsNext]; simp [readReg64_writeReg64_gpr, hC_reg 24#5 (by decide) (by decide) (by decide), hx24])
-      (fun k hk1 hk2 => by rw [hNext_mem]; exact hslotFds k (by omega) hk2)
-      (fun k hk1 hk2 => by
-        rw [hNext_os]; unfold isAneFd; simp only [setFs_fs, FsState.setFd]
-        have hne : BitVec.ofNat 64 (5 + k) ≠ BitVec.ofNat 64 (5 + j) :=
-          bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)
-        simp only [beq_false_of_ne hne, Bool.false_eq_true, ↓reduceIte]
-        exact haneOpen k (by omega) hk2) ?_
-    intro s' tr' hrun' hpc' hmem' hx24' htr' hdm' hfn' hsh' hSlClosed' hSlPres' hEx'
-    rcases hEx' with ⟨extra, rfl, hExLen, hExAll⟩
-    refine hcont s' ((tr ++ [.ane (.aneClose (BitVec.ofNat 64 (5 + j)))]) ++ extra) hrun' hpc' hmem' hx24'
-      (by rw [htr', hNext_os]; rfl)
-      (by rw [hdm', hNext_dev]; rfl) (by rw [hfn', hNext_dev]; rfl) (by rw [hsh', hNext_dev]; rfl)
-      (fun fd ⟨k, hk1, hk2, hfd⟩ => by
-        by_cases hkj : k = j
-        · subst hkj
-          rw [hSlPres' fd (fun k' hk'1 hk'2 => by
-            rw [hfd]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)), hNext_dev]
-          simp [VaneDeviceState.setAne, AneDeviceState.setSlot, hfd]
-        · exact hSlClosed' fd ⟨k, by omega, hk2, hfd⟩)
-      (fun fd hnot => by
-        rw [hSlPres' fd (fun k hk1 hk2 => hnot k (by omega) hk2), hNext_dev]
-        have hne : fd ≠ BitVec.ofNat 64 (5 + j) := hnot j (Nat.le_refl _) hjlt
-        simp [VaneDeviceState.setAne, AneDeviceState.setSlot, hne])
-      ⟨.ane (.aneClose (BitVec.ofNat 64 (5 + j))) :: extra, by simp [List.append_assoc], by simp [hExLen], fun e he => ?_⟩
-    rcases List.mem_cons.mp he with rfl | hIn
-    · exact ⟨_, rfl⟩
-    · exact hExAll e hIn
+  have hcode := hmem.codeLoaded
+  have hf : CloseLoopFetches s.cpu.mem 516 :=
+    { fCmp  := hcode.fetch_eq (idx := 516) (by decide) rfl
+      fBcs  := hcode.fetch_eq (idx := 517) (by decide) rfl
+      fAdd  := hcode.fetch_eq (idx := 518) (by decide) rfl
+      fLdr  := hcode.fetch_eq (idx := 519) (by decide) rfl
+      fMovz := hcode.fetch_eq (idx := 520) (by decide) rfl
+      fSvc  := hcode.fetch_eq (idx := 521) (by decide) rfl
+      fInc  := hcode.fetch_eq (idx := 522) (by decide) rfl
+      fBack := hcode.fetch_eq (idx := 523) (by decide) rfl }
+  refine close_fds_loop_run (pcLoop := 516) (fdBase := 5) (loaded := loaded)
+    (exitReg := 24#5) (slotFdsBase := llmBssAddr P.L P.L.bundle.bss.slotFdsOff) (exitCode := exitCode)
+    (by decide) (by omega) rem hsum hrun hpc hf hx9 hx20 hx21 hx24
+    (fun k _ hk => by rw [llmBssAddr_add]; exact hmem.canRead_bss (by omega))
+    (fun k hk1 hk2 => by rw [llmBssAddr_add]; exact hslotFds k hk1 hk2)
+    haneOpen ?_
+  intro s' tr' hrun' hpc' hmem' hx24' htr' hdm' hfn' hsh' hSlC hSlP hEx
+  exact hcont s' tr' hrun' hpc' (hmem' ▸ hmem) hx24' htr' hdm' hfn' hsh' hSlC hSlP hEx
 
 /-- Shared mapped cleanup (`pcAt 510 → do_exit`): unmaps `SHM_SLOT` (`x28 = shmBase ≠ 0`,
     NEVER unmapping `weightsBase`), closes all `numProgs` ANE fds `5..5+numProgs-1`, and exits
@@ -435,111 +279,74 @@ theorem llm_cleanup_mapped_run {target : TaskStream.Target} {spec buf srv}
       P.L.bundle.shmLayout.totalSize := by
     simp [P.L.cfg_fields_eq]
   rw [hcfg14Val] at hcfg14
+  have hCfgAddr : BitVec.ofNat 64 LLM_CFG_VADDR + 0x70#64 = BitVec.ofNat 64 (LLM_CFG_VADDR + 8 * 14) := by
+    unfold LLM_CFG_VADDR; decide
   have hShmMod : P.L.bundle.shmLayout.totalSize % ANE_PAGE_SIZE_16K = 0 :=
     (P.L.shmLayout_eq ▸ P.shmWf).2.2.2.2.2.2.2
-  have hcode := hInv.memOk.codeLoaded
   rcases hInv.wtState with ⟨wt, hwt, _, _, _, hwtBase, hwtLen⟩
   rcases hInv.shmState with ⟨shm, hshm, _, _, _, _, hmBase, hmLen, hblen⟩
-  refine ls_cbz_false 510 (.gpr 28#5) 0x14#64 hInv.running hPc hcode (by rw [hInv.x28_eq]; exact hBaseNe0) ?_
-  refine ls_movReg 511 .x0 (.gpr 28#5) shmBase (by simp [hInv.running]) rfl hcode (by simp [hInv.x28_eq]) ?_
-  refine ls_ldr64 512 .x1 (.gpr 19#5) 0x70#64 (BitVec.ofNat 64 (LLM_CFG_VADDR + 8 * 14))
-    (BitVec.ofNat 64 P.L.bundle.shmLayout.totalSize) (by simp [hInv.running]) rfl hcode
-    (by simp [readReg64_writeReg64_gpr, hInv.x19_eq]; unfold LLM_CFG_VADDR; decide) hcfg14.2 hcfg14.1 ?_
-  refine ls_movz 513 .x8 215#16 0 SYS_MUNMAP (by simp [hInv.running]) rfl hcode ?_
-  apply srv_with_state; intro sPreU hsPreU
-  refine step_llm_munmap_shm (idx := 514) (wt := wt) (shm := shm)
-    (wBase := wBase) (shmBase := shmBase) (wSize := srv.bundleBytes.size)
-    (shmSize := P.L.bundle.shmLayout.totalSize)
-    (by rw [hsPreU]; exact hInv.running) (by rw [hsPreU]; rfl)
-    (by rw [hsPreU]; exact hcode.fetch_eq (idx := 514) (by decide) rfl)
-    (by rw [hsPreU]; exact hInv.memOk) (by rw [hsPreU]; exact hInv.shmMapped)
-    (by rw [hsPreU]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreU]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreU]; simp [readReg64_writeReg64_gpr])
-    P.hShmTotalPos hShmMod (by rw [hsPreU]; exact hwt) hwtBase hwtLen
-    (by rw [hsPreU]; exact hshm) hmBase hmLen hblen ?_
-  intro sveU _; dsimp only []; intro hMemU
-  apply srv_with_state; intro sU hsU
-  have hU_run : sU.cpu.status = .Running := by rw [hsU]; simp [hsPreU, hInv.running]
-  have hU_os : sU.cpu.os = s.cpu.os := by rw [hsU, hsPreU]; rfl
-  have hU_code : LlmCodeLoaded sU.cpu.mem := by rw [hsU]; exact hMemU.codeLoaded
-  have hU_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 8#5 →
-      sU.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h0 h1 h8 => by
-    rw [hsU, hsPreU]; by_cases h31 : r = 31#5; · subst h31; rfl
-    · simp [syscallRetState_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-        beq_false_of_ne h0, beq_false_of_ne h1, beq_false_of_ne h8]
-  have hU_slotFds : ∀ k, 0 ≤ k → k < P.L.bundle.numProgs →
-      sU.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k)) = BitVec.ofNat 64 (5 + k) := by
-    intro k _ hk
-    have hSlotFdsLe : P.L.bundle.bss.slotFdsOff + P.L.bundle.numProgs * 8 ≤ P.L.seg1MemSz := by
-      have h1 := P.L.bssBounds.region_le_total .slotFds
-      have h2 := llmBss_total_le_seg1MemSz P.L
-      dsimp only [LlmBssBounds.regionRange] at h1; omega
-    have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-    have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-    have hShmEnd := hInv.shmMapped.vaLimit
-    have hDisj := hInv.shmMapped.disjBss
-    have hr64 : sU.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k)) =
-        s.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k)) := by
-      apply read64_eq_of_read8; intro b hb
-      rw [llmBssAddr_add, hsU]; simp only [syscallRetState_mem, hsPreU]
-      have hOut : ¬ ((llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k + b) - shmBase).toNat < P.L.bundle.shmLayout.totalSize) := by
-        have hlt : P.L.seg1Vaddr + (P.L.bundle.bss.slotFdsOff + 8 * k + b) < 2 ^ 64 := by omega
-        unfold llmBssAddr; rw [BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
-        rcases hDisj with hL | hR <;> omega
-      unfold Mem.read8 unmapRangeNonFrozen; dsimp only []
-      simp only [hOut, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]; rfl
-    rw [hr64]; exact hInv.slotFdsMem k hk
-  refine ls_movz 515 .x9 0#16 0 0#64 hU_run (by rw [hsU]; rfl) hU_code ?_
-  apply srv_with_state; intro sPreC hsPreC
-  refine llm_close_fds_loop_run (loaded := P.L.bundle.numProgs) (Nat.le_refl _) P.L.bundle.numProgs
-    (j := 0) (by omega) (exitCode := exitCode)
-    (by rw [hsPreC]; exact hU_run) (by rw [hsPreC]; rfl)
-    (by rw [hsPreC, hsU]; exact hMemU) (by rw [hsPreC]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreC]; simp [readReg64_writeReg64_gpr, hU_reg 20#5 (by decide) (by decide) (by decide), hInv.x20_eq])
-    (by rw [hsPreC]; simp [readReg64_writeReg64_gpr, hU_reg 21#5 (by decide) (by decide) (by decide), hInv.x21_eq])
-    (by rw [hsPreC]; simp [readReg64_writeReg64_gpr, hU_reg 24#5 (by decide) (by decide) (by decide), hX24])
-    (by rw [hsPreC]; exact hU_slotFds)
-    (fun k _ hk => by rw [hsPreC]; change isAneFd sU.cpu.os _ = true; rw [hU_os]; exact hInv.aneOpen k hk) ?_
-  intro sC trC hC_run hC_pc hC_mem hC_x24 hC_tr hC_dm hC_fn _ hC_closed hC_pres hExC
-  rcases hExC with ⟨extra, rfl, hExLen, hExAll⟩
-  rcases closeOnly_counts hExAll with ⟨hExOpen, hExLoad, hExExec, hExClose⟩
-  have hC_code := hC_mem.codeLoaded
-  refine ls_movReg 524 .x0 (.gpr 24#5) exitCode hC_run hC_pc hC_code hC_x24 ?_
-  refine ls_movz 525 .x8 94#16 0 SYS_EXIT_GROUP (by simp [hC_run]) rfl hC_code ?_
-  apply srv_with_state; intro sPreE hsPreE
-  refine step_srv_exit_group (by rw [hsPreE]; exact hC_run)
-    (by rw [hsPreE]; exact hC_code.fetch_eq (idx := 526) (by decide) rfl)
-    (by rw [hsPreE]; simp [readReg64_writeReg64_gpr]) ?_
-  intro sveE _
-  rcases hOsDelta with ⟨ev, hEvTr, hEvOut, hEvErr⟩
-  have hFinalTr : sPreE.cpu.os.trace = osBefore.trace ++ ev := by
-    rw [hsPreE]; change sC.cpu.os.trace = _; rw [hC_tr, hsPreC]; change sU.cpu.os.trace = _; rw [hU_os, hEvTr]
-  have hSD := stdoutStderrDelta_of_append hFinalTr
-  have hExitCodeEq : (sPreE.cpu.readReg64 Reg.x0 &&& 0xff#64) = exitCode := by
-    rw [hsPreE]; simp [readReg64_writeReg64_gpr, hCodeMask]
-  have hAllClosed : allAneFdsClosed sPreE.dev.ane := by
-    intro fd
-    have hSlotNone : sPreE.dev.ane.slots fd = none := by
-      rw [hsPreE]; change sC.dev.ane.slots fd = none
-      by_cases hIn : ∃ k, 0 ≤ k ∧ k < P.L.bundle.numProgs ∧ fd = BitVec.ofNat 64 (5 + k)
-      · exact hC_closed fd hIn
-      · rw [hC_pres fd (fun k hk1 hk2 heq => hIn ⟨k, hk1, hk2, heq⟩), hsPreC, hsU, hsPreU]
-        exact hSlotsOut fd (fun j hj heq => hIn ⟨j, Nat.zero_le _, hj, heq⟩)
-    have hDmNone : sPreE.dev.ane.dmabufs fd = none := by
-      rw [hsPreE]; change sC.dev.ane.dmabufs fd = none
-      rw [hC_dm, hsPreC, hsU, hsPreU]; change s.dev.ane.dmabufs fd = none; rw [hInv.dmabufsNone]
-    have hFnNone : sPreE.dev.ane.fences fd = none := by
-      rw [hsPreE]; change sC.dev.ane.fences fd = none
-      rw [hC_fn, hsPreC, hsU, hsPreU]; change s.dev.ane.fences fd = none; rw [hInv.fencesNone]
-    exact ⟨hSlotNone, hDmNone, hFnNone⟩
-  refine ⟨ProcessOutcome.ofOsState exitCode sPreE.cpu.os,
-    srv_processTerminatedOutcome_exited (by simp [hExitCodeEq]),
-    rfl, rfl, hSD.1.trans hEvOut, hSD.2.trans hEvErr,
-    by rw [hTrEq, List.drop_left]; exact hExLoad,
-    by rw [hTrEq, List.drop_left]; exact hExExec,
-    by rw [aneOpenCount_append, aneCloseCount_append, hOpenCnt, hCloseCnt, hExOpen, hExClose, hExLen]; omega,
-    hAllClosed⟩
+  have hFetch : ∀ m, LlmMemOk P.L ctx m → CleanupFetches m 510 0x70#64 24#5 := fun m hm =>
+    let hc := hm.codeLoaded
+    { fCbz := hc.fetch_eq (idx := 510) (by decide) rfl
+      fMovShm := hc.fetch_eq (idx := 511) (by decide) rfl
+      fLdrSz := hc.fetch_eq (idx := 512) (by decide) rfl
+      fMovMun := hc.fetch_eq (idx := 513) (by decide) rfl
+      fMovX9 := hc.fetch_eq (idx := 515) (by decide) rfl
+      fMovExit := hc.fetch_eq (idx := 524) (by decide) rfl
+      fMovSysE := hc.fetch_eq (idx := 525) (by decide) rfl
+      fSvcExit := hc.fetch_eq (idx := 526) (by decide) rfl }
+  refine cleanup_mapped_run (MemOk := LlmMemOk P.L ctx)
+    (pcClean := 510) (fdBase := 5) (numSlots := P.L.bundle.numProgs)
+    (shmSize := P.L.bundle.shmLayout.totalSize) (exitReg := 24#5)
+    (cfgBase := BitVec.ofNat 64 LLM_CFG_VADDR) (cfgOff := 0x70#64)
+    (shmBase := shmBase) (exitCode := exitCode) (osBefore := osBefore) (trBefore := trBefore)
+    (by decide) hCodeMask hBaseNe0 hInv.running hPc hInv.memOk hFetch
+    hInv.x19_eq hInv.x28_eq hX24 (hCfgAddr ▸ hcfg14.2) (hCfgAddr ▸ hcfg14.1)
+    (fun _ => by rw [hInv.dmabufsNone]) (fun _ => by rw [hInv.fencesNone])
+    hOpenCnt hCloseCnt hSlotsOut hTrEq hOsDelta ?_ ?_
+  · intro done sPreU hUrun hUpc hUmem hUos hUdev hUx0 hUx1 hUx8 hUreg hNextU
+    refine step_llm_munmap_shm (idx := 514) (wt := wt) (shm := shm)
+      (wBase := wBase) (shmBase := shmBase) (wSize := srv.bundleBytes.size)
+      (shmSize := P.L.bundle.shmLayout.totalSize)
+      hUrun hUpc (hUpc ▸ (hUmem ▸ hInv.memOk).codeLoaded.fetch_eq (idx := 514) (by decide) rfl)
+      (hUmem ▸ hInv.memOk) (hUmem ▸ hInv.shmMapped) hUx8 hUx0 hUx1
+      P.hShmTotalPos hShmMod (hUdev ▸ hwt) hwtBase hwtLen (hUdev ▸ hshm) hmBase hmLen hblen ?_
+    intro sveU _; dsimp only []; intro hMemU
+    exact hNextU _ (by simp [hUrun]) rfl hMemU (by simp [hUmem]) (by simp [hUos])
+      (by rw [hUdev]; rfl) (by rw [hUdev]; rfl) (by rw [hUdev]; rfl)
+      (fun r h0 h1 h8 => by
+        by_cases h31 : r = 31#5; · subst h31; rfl
+        · simp [syscallRetState_readReg64, beq_false_of_ne h31, beq_false_of_ne h0, hUreg r h0 h1 h8])
+  · intro done sPreC hCrun hCpc hCmemOk hCmemEq hCos hCslots hCdm hCfn hCx9 hCx24 hCreg hNextC
+    refine llm_close_fds_loop_run (loaded := P.L.bundle.numProgs) (Nat.le_refl _) P.L.bundle.numProgs
+      (j := 0) (by omega) (exitCode := exitCode) hCrun hCpc hCmemOk hCx9
+      (by rw [hCreg 20#5 (by decide) (by decide) (by decide) (by decide)]; exact hInv.x20_eq)
+      (by rw [hCreg 21#5 (by decide) (by decide) (by decide) (by decide)]; exact hInv.x21_eq)
+      hCx24 ?_ (fun k _ hk => by rw [hCos]; exact hInv.aneOpen k hk) ?_
+    · intro k _ hk
+      have hSlotFdsLe : P.L.bundle.bss.slotFdsOff + P.L.bundle.numProgs * 8 ≤ P.L.seg1MemSz := by
+        have h1 := P.L.bssBounds.region_le_total .slotFds
+        have h2 := llmBss_total_le_seg1MemSz P.L
+        dsimp only [LlmBssBounds.regionRange] at h1; omega
+      have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
+      have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
+      have hShmEnd := hInv.shmMapped.vaLimit
+      have hDisj := hInv.shmMapped.disjBss
+      rw [hCmemEq]
+      have hr64 : (unmapRangeNonFrozen s.cpu.mem shmBase P.L.bundle.shmLayout.totalSize).read64
+            (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k)) =
+          s.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k)) := by
+        apply read64_eq_of_read8; intro b hb
+        rw [llmBssAddr_add]
+        have hOut : ¬ ((llmBssAddr P.L (P.L.bundle.bss.slotFdsOff + 8 * k + b) - shmBase).toNat < P.L.bundle.shmLayout.totalSize) := by
+          have hlt : P.L.seg1Vaddr + (P.L.bundle.bss.slotFdsOff + 8 * k + b) < 2 ^ 64 := by omega
+          unfold llmBssAddr; rw [BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+          rcases hDisj with hL | hR <;> omega
+        unfold Mem.read8 unmapRangeNonFrozen; dsimp only []
+        simp only [hOut, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+      rw [hr64]; exact hInv.slotFdsMem k hk
+    · intro sC trC h1 h2 h3 h4 h5 h6 h7 _ h9 h10 h11
+      exact hNextC sC trC h1 h2 h3 h4 h5 h6 h7 h9 h10 h11
 
 -- ============================================================================
 -- 3. Startup Phase 0 (`pcAt 0 → 20`) & Load Loop Helpers
@@ -674,7 +481,7 @@ theorem llm_startup_open_run {target : TaskStream.Target} {spec buf srv}
     simp [readReg64_writeReg64_gpr]
   refine ls_cmpImm 15 .x0 0#12 false hMp_run (by rw [hsMp]; rfl) hMp_code ?_
   refine ls_bCond_false 16 .LT 0x7b4#64 (by simp [hMp_run]) rfl hMp_code
-    (by simpa [hMp_x0] using condHolds_lt_of_lt_2_63 hBaseBounds.2) ?_
+    (by simpa [hMp_x0] using ServerStepComb.condHolds_lt_of_lt_2_63 hBaseBounds.2) ?_
   refine ls_movReg 17 (.gpr 22#5) .x0 wBase (by simp [hMp_run]) rfl hMp_code (by simp [hMp_x0]) ?_
   refine ls_ldr64 18 (.gpr 24#5) (.gpr 19#5) 0x8#64 (BitVec.ofNat 64 (LLM_CFG_VADDR + 8 * 1))
     (BitVec.ofNat 64 P.L.bundle.numProgs) (by simp [hMp_run]) rfl hMp_code

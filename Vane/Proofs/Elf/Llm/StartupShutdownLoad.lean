@@ -2,7 +2,7 @@ module
 
 import Vane.Proofs.Elf.Server.Rodata
 import all Vane.Proofs.Elf.Llm.StepRules
-import Vane.Proofs.Elf.Core.SyscallRules
+import Vane.Proofs.Elf.Core.LeafMem
 import all Vane.Sections
 public import Vane.Proofs.Elf.Llm.LeafLoopsMem
 public import Vane.Proofs.Elf.Llm.Loader
@@ -36,7 +36,6 @@ open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
-open Vane.Proofs.Elf.SyscallRules
 open Vane.Proofs.Elf.ServerLoader
 open Vane.Proofs.Elf.ServerStepComb
 open Vane.Proofs.Elf.ServerRodata
@@ -52,90 +51,12 @@ open Vane.Proofs.Elf.LlmInv
 -- 4. Load-Loop Memory Helpers (`writeH16LoadExtSurfaceInfo`, `progTable`, `secScratch`)
 -- ============================================================================
 
-private theorem memFramePreserved_writeU32List {m : Arm64.Memory} {base : BitVec 64}
-    (ws : List (BitVec 32)) (hw : m.canWrite base (4 * ws.length) = true) :
-    MemFramePreserved m (writeU32List m base ws) ∧
-    ∀ a, (∀ k < 4 * ws.length, a ≠ base + BitVec.ofNat 64 k) →
-      (writeU32List m base ws).read8 a = m.read8 a := by
-  induction ws generalizing m base with
-  | nil => exact ⟨MemFramePreserved.refl m, fun _ _ => rfl⟩
-  | cons w rest ih =>
-    have hlen : 4 * (w :: rest).length = 4 + 4 * rest.length := by simp; omega
-    have h4 : m.canWrite base 4 = true := by
-      have h0 := canWrite_subrange (len := 4 * (w :: rest).length) hw (off := 0) (sub := 4) (by simp; omega)
-      simpa using h0
-    have hr : m.canWrite (base + 4#64) (4 * rest.length) = true :=
-      canWrite_subrange (len := 4 * (w :: rest).length) hw (off := 4) (sub := 4 * rest.length) (by omega)
-    have hf1 := memFramePreserved_write32 w h4
-    obtain ⟨hf2, hout2⟩ := ih (hf1.canWrite hr)
-    refine ⟨hf1.trans hf2, fun a ha => ?_⟩
-    unfold writeU32List
-    rw [hout2 a fun k hk => by
-      rw [BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, bv64_add_ofNat]
-      exact ha (4 + k) (by omega)]
-    exact read8_write32_ne m w fun k hk => ha k (by omega)
-
-private theorem memFramePreserved_writeU64List {m : Arm64.Memory} {base : BitVec 64}
-    (ws : List (BitVec 64)) (hw : m.canWrite base (8 * ws.length) = true) :
-    MemFramePreserved m (writeU64List m base ws) ∧
-    ∀ a, (∀ k < 8 * ws.length, a ≠ base + BitVec.ofNat 64 k) →
-      (writeU64List m base ws).read8 a = m.read8 a := by
-  induction ws generalizing m base with
-  | nil => exact ⟨MemFramePreserved.refl m, fun _ _ => rfl⟩
-  | cons w rest ih =>
-    have hlen : 8 * (w :: rest).length = 8 + 8 * rest.length := by simp; omega
-    have h8 : m.canWrite base 8 = true := by
-      have h0 := canWrite_subrange (len := 8 * (w :: rest).length) hw (off := 0) (sub := 8) (by simp; omega)
-      simpa using h0
-    have hr : m.canWrite (base + 8#64) (8 * rest.length) = true :=
-      canWrite_subrange (len := 8 * (w :: rest).length) hw (off := 8) (sub := 8 * rest.length) (by omega)
-    have hf1 := memFramePreserved_write64 w h8
-    obtain ⟨hf2, hout2⟩ := ih (hf1.canWrite hr)
-    refine ⟨hf1.trans hf2, fun a ha => ?_⟩
-    unfold writeU64List
-    rw [hout2 a fun k hk => by
-      rw [BitVec.add_assoc, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_ofNat]
-      exact ha (8 + k) (by omega)]
-    exact read8_write64_ne m w fun k hk => ha k (by omega)
-
 theorem memFramePreserved_writeLoadExtInfo {m : Arm64.Memory} {argPtr : BitVec 64}
     (surfaces : Array ValidatedSurface) (hw : m.canWrite argPtr H16_LOAD_EXT_ARGS_SIZE = true) :
     MemFramePreserved m (writeH16LoadExtSurfaceInfo m argPtr surfaces) ∧
     ∀ a, (∀ k < H16_LOAD_EXT_ARGS_SIZE, a ≠ argPtr + BitVec.ofNat 64 k) →
-      (writeH16LoadExtSurfaceInfo m argPtr surfaces).read8 a = m.read8 a := by
-  unfold writeH16LoadExtSurfaceInfo; dsimp only []
-  let p1 := (surfaces.toList.take ANE_MAX_SURFACES).map (fun s => BitVec.ofNat 64 s.span.toNat) ++
-    List.replicate (ANE_MAX_SURFACES - ((surfaces.toList.take ANE_MAX_SURFACES).map fun s => BitVec.ofNat 64 s.span.toNat).length) 0#64
-  let p2 := (surfaces.toList.take ANE_MAX_SURFACES).map (fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat) ++
-    List.replicate (ANE_MAX_SURFACES - ((surfaces.toList.take ANE_MAX_SURFACES).map fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat).length) 0#32
-  let p3 := ((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map (fun s => BitVec.ofNat 64 s.span.toNat) ++
-    List.replicate (ANE_MAX_SURFACES_EXT - (((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map fun s => BitVec.ofNat 64 s.span.toNat).length) 0#64
-  let p4 := ((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map (fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat) ++
-    List.replicate (ANE_MAX_SURFACES_EXT - (((surfaces.toList.drop ANE_MAX_SURFACES).take ANE_MAX_SURFACES_EXT).map fun s => BitVec.ofNat 32 s.direction.toUInt32.toNat).length) 0#32
-  have hp1Len : 8 * p1.length = 32 := by simp [p1, ANE_MAX_SURFACES]; omega
-  have hp2Len : 4 * p2.length = 16 := by simp [p2, ANE_MAX_SURFACES]; omega
-  have hp3Len : 8 * p3.length = 96 := by simp [p3, ANE_MAX_SURFACES_EXT]; omega
-  have hp4Len : 4 * p4.length = 48 := by simp [p4, ANE_MAX_SURFACES_EXT]; omega
-  have hf1 := memFramePreserved_write32 (BitVec.ofNat 32 surfaces.toList.length)
-    (canWrite_subrange hw (off := 0x20) (sub := 4) (by decide))
-  obtain ⟨hf2, ho2⟩ := memFramePreserved_writeU64List p1
-    (hf1.canWrite (by rw [hp1Len]; exact canWrite_subrange hw (off := 0x28) (sub := 32) (by decide)))
-  obtain ⟨hf3, ho3⟩ := memFramePreserved_writeU32List p2
-    ((hf1.trans hf2).canWrite (by rw [hp2Len]; exact canWrite_subrange hw (off := 0x48) (sub := 16) (by decide)))
-  obtain ⟨hf4, ho4⟩ := memFramePreserved_writeU64List p3
-    (((hf1.trans hf2).trans hf3).canWrite (by rw [hp3Len]; exact canWrite_subrange hw (off := 0x58) (sub := 96) (by decide)))
-  obtain ⟨hf5, ho5⟩ := memFramePreserved_writeU32List p4
-    ((((hf1.trans hf2).trans hf3).trans hf4).canWrite (by rw [hp4Len]; exact canWrite_subrange hw (off := 0xb8) (sub := 48) (by decide)))
-  refine ⟨(((hf1.trans hf2).trans hf3).trans hf4).trans hf5, fun a ha => ?_⟩
-  have hS : ∀ baseOff subLen, baseOff + subLen ≤ H16_LOAD_EXT_ARGS_SIZE →
-      ∀ k < subLen, a ≠ argPtr + BitVec.ofNat 64 baseOff + BitVec.ofNat 64 k := by
-    intro baseOff subLen hfit k hk
-    rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (baseOff + k) (by omega)
-  rw [ho5 a (by rw [hp4Len]; exact hS 0xb8 48 (by decide)),
-      ho4 a (by rw [hp3Len]; exact hS 0x58 96 (by decide)),
-      ho3 a (by rw [hp2Len]; exact hS 0x48 16 (by decide)),
-      ho2 a (by rw [hp1Len]; exact hS 0x28 32 (by decide))]
-  exact read8_write32_ne m _ (hS 0x20 4 (by decide))
+      (writeH16LoadExtSurfaceInfo m argPtr surfaces).read8 a = m.read8 a :=
+  Vane.Proofs.Elf.Core.LeafMem.memFramePreserved_writeLoadExtInfo surfaces hw
 
 theorem llmProgTable_read64 {spec buf srv} {L : CompiledLlmLayout spec buf srv}
     {ctx : LlmLoadedCtx L} {m : Arm64.Memory} (hmem : LlmMemOk L ctx m)
@@ -192,65 +113,9 @@ theorem llmReadH16LoadExtArgs_populated {spec buf srv} (L : CompiledLlmLayout sp
     args.sectionCount = SECTIONS_COUNT ∧ args.flags = 0#32 ∧
     args.bankCount = 0#8 ∧ args.reserved = [0#8, 0#8, 0#8] ∧
     args.externalSurfacesPtr = 0#64 ∧ args.externalSurfaceCount = 0#32 ∧ args.externalPad = 0#32 := by
-  intro base m4 args
-  have hMax := L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have hbase : base = BitVec.ofNat 64 (L.seg1Vaddr + off) := rfl
-  have hb8 : base + 8#64 = BitVec.ofNat 64 (L.seg1Vaddr + off + 8) := llmBssAddr_add L off 8
-  have hb16 : base + 16#64 = BitVec.ofNat 64 (L.seg1Vaddr + off + 16) := llmBssAddr_add L off 16
-  have hb24 : base + 24#64 = BitVec.ofNat 64 (L.seg1Vaddr + off + 24) := llmBssAddr_add L off 24
-  have htail8 : ∀ k, 32 ≤ k → k < 248 → m4.read8 (base + BitVec.ofNat 64 k) = 0#8 := by
-    intro k hk1 hk2
-    rw [llmBssAddr_add]
-    have hm4 : m4 = (((m.write64 (BitVec.ofNat 64 (L.seg1Vaddr + off)) hwxPtr).write64
-        (BitVec.ofNat 64 (L.seg1Vaddr + off + 8)) hwxSize).write64
-        (BitVec.ofNat 64 (L.seg1Vaddr + off + 16)) sectionsPtr).write64
-        (BitVec.ofNat 64 (L.seg1Vaddr + off + 24)) 4#64 := by
-      simp only [m4]; rw [hb8, hb16, hb24, hbase]
-    rw [hm4]
-    rw [read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by rw [bv64_add_ofNat]; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega))]
-    exact hzero k hk2
-  have hTail64 : ∀ k, 32 ≤ k → k + 8 ≤ 248 → m4.read64 (base + BitVec.ofNat 64 k) = 0#64 := by
-    intro k hk1 hk2; unfold Mem.read64
-    have ha : ∀ j < 8, base + BitVec.ofNat 64 k + BitVec.ofNat 64 j = base + BitVec.ofNat 64 (k + j) :=
-      fun j _ => by rw [BitVec.add_assoc, bv64_add_ofNat]
-    rw [ha 0 (by omega), ha 1 (by omega), ha 2 (by omega), ha 3 (by omega),
-        ha 4 (by omega), ha 5 (by omega), ha 6 (by omega), ha 7 (by omega),
-        htail8 (k + 0) (by omega) (by omega), htail8 (k + 1) (by omega) (by omega),
-        htail8 (k + 2) (by omega) (by omega), htail8 (k + 3) (by omega) (by omega),
-        htail8 (k + 4) (by omega) (by omega), htail8 (k + 5) (by omega) (by omega),
-        htail8 (k + 6) (by omega) (by omega), htail8 (k + 7) (by omega) (by omega)]; rfl
-  have hTail32 : ∀ k, 32 ≤ k → k + 4 ≤ 248 → m4.read32 (base + BitVec.ofNat 64 k) = 0#32 := by
-    intro k hk1 hk2; unfold Mem.read32
-    have ha : ∀ j < 4, base + BitVec.ofNat 64 k + BitVec.ofNat 64 j = base + BitVec.ofNat 64 (k + j) :=
-      fun j _ => by rw [BitVec.add_assoc, bv64_add_ofNat]
-    rw [ha 0 (by omega), ha 1 (by omega), ha 2 (by omega), ha 3 (by omega),
-        htail8 (k + 0) (by omega) (by omega), htail8 (k + 1) (by omega) (by omega),
-        htail8 (k + 2) (by omega) (by omega), htail8 (k + 3) (by omega) (by omega)]; rfl
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · simp only [args, readH16LoadExtArgs, m4]; rw [hb8, hb16, hb24, hbase]
-    rw [read64_write64_disjoint _ _ (by omega) (by omega) (by omega),
-        read64_write64_disjoint _ _ (by omega) (by omega) (by omega),
-        read64_write64_disjoint _ _ (by omega) (by omega) (by omega), read64_write64_self]
-  · simp only [args, readH16LoadExtArgs, m4]; rw [hb8, hb16, hb24, hbase]
-    rw [read64_write64_disjoint _ _ (by omega) (by omega) (by omega),
-        read64_write64_disjoint _ _ (by omega) (by omega) (by omega), read64_write64_self]
-  · simp only [args, readH16LoadExtArgs, m4]; rw [hb8, hb16, hb24, hbase]
-    rw [read64_write64_disjoint _ _ (by omega) (by omega) (by omega), read64_write64_self]
-  · simp only [args, readH16LoadExtArgs, m4]; rw [read32_write64_lo]; rfl
-  · simp only [args, readH16LoadExtArgs, m4]
-    have h28 : base + 28#64 = base + 24#64 + 4#64 := by rw [BitVec.add_assoc]; rfl
-    rw [h28, read32_write64_hi]; rfl
-  · exact htail8 36 (by omega) (by omega)
-  · simp only [args, readH16LoadExtArgs, Mem.readBytes]
-    have h38 : base + 37#64 + 1#64 = base + BitVec.ofNat 64 38 := by rw [BitVec.add_assoc]; rfl
-    have h39 : base + 37#64 + 1#64 + 1#64 = base + BitVec.ofNat 64 39 := by simp [BitVec.add_assoc]
-    rw [h39, h38, htail8 37 (by omega) (by omega), htail8 38 (by omega) (by omega), htail8 39 (by omega) (by omega)]
-  · exact hTail64 232 (by omega) (by omega)
-  · exact hTail32 240 (by omega) (by omega)
-  · exact hTail32 244 (by omega) (by omega)
+  have _ := hbound
+  exact Vane.Proofs.Elf.Core.LeafMem.readH16LoadExtArgs_populated
+    (fun k hk => by rw [llmBssAddr_add]; exact hzero k hk) hwxPtr hwxSize sectionsPtr
 
 theorem llmReadLoadSections_from_weights {spec buf srv} {L : CompiledLlmLayout spec buf srv}
     {m : Arm64.Memory} {wBase : BitVec 64} {secBase : BitVec 64}
@@ -278,12 +143,6 @@ theorem llmReadLoadSections_from_weights {spec buf srv} {L : CompiledLlmLayout s
     intro ba secOff secSz kind hsz hv hat l hf
     obtain ⟨hrd, hcr⟩ := hwm.bytesAt_mem hat
     rw [baBytes_length] at hrd hcr
-    unfold findSectionByKind; rw [hf]; dsimp only []
-    rcases hv with ⟨hmin, hmax, hmod⟩
-    have hmax32 : ba.size < 2 ^ 32 := by unfold maxSectionSize at hmax; omega
-    have htoNat : (BitVec.ofNat 32 secSz).toNat = ba.size := by rw [hsz, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hmax32]
-    have hbad : (decide (ba.size < minSectionSize) || decide (ba.size > maxSectionSize) || ba.size % 4 != 0) = false := by
-      simp [show ¬(ba.size < minSectionSize) by omega, show ¬(ba.size > maxSectionSize) by omega, hmod]
     have hfit : secOff + ba.size ≤ srv.bundleBytes.size := by
       have := hat.1; rwa [baBytes_length, baBytes_length] at this
     have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
@@ -293,8 +152,10 @@ theorem llmReadLoadSections_from_weights {spec buf srv} {L : CompiledLlmLayout s
       have htn : (wBase + BitVec.ofNat 64 secOff).toNat = wBase.toNat + secOff := by
         rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
       rw [htn]; simp; omega
-    simp only [htoNat, hbad, hrng, hcr, Bool.not_true, Bool.or_false, Bool.false_eq_true, ↓reduceIte, hrd,
-      bytesToByteArray_baBytes]
+    have hmax32 : ba.size < 2 ^ 32 := by
+      have hmax := hv.2.1; unfold maxSectionSize at hmax; omega
+    exact Vane.Proofs.Elf.Core.LeafMem.findSectionByKind_of_readBytes hsz hv hmax32 hrng hcr
+      (by rw [hrd, bytesToByteArray_baBytes]) hf
   unfold readLoadSections; rw [hList]
   rw [hFind vh.sections.generic p.genRelOff p.genSize SECTION_GENERIC hpb.hGenSz hpb.hGenV hpb.hGenAt _ rfl,
       hFind vh.sections.operation p.opRelOff p.opSize SECTION_OPERATION hpb.hOpSz hpb.hOpV hpb.hOpAt _ rfl,
