@@ -1,7 +1,7 @@
 module
 
 public import Vane.Elf.AArch64Emit
-import Vane.Elf.Common
+import Vane.Elf.ServerCommonAsm
 
 public section
 
@@ -20,103 +20,59 @@ open Vane.Elf.AArch64
 /-- Leaf subroutines (`Level 3`: zero `bl`, only touch `x0..x15`) + mid-level helpers
     (`Level 2`: save `x30` in `x29`, preserve `x16..x28`) + shared `decode_one_core`
     (`Level 1`: save `x30` in `x27`, use `x16, x17, x18`). -/
-def llmLeafSubroutinesAsm : List AsmItem := [
+def llmLeafSubroutinesAsm : List AsmItem :=
   -- --------------------------------------------------------------------------
   -- Level 3: fn_memzero8 (x0 = dst, x1 = byteLen [multiple of 8])
   -- Clobbers: x0, x1
   -- --------------------------------------------------------------------------
-  .label "fn_memzero8",
-  .cbzTo x1 "fn_memzero8_done",
-  .op (.str64Imm xzr x0 0#12),
-  .op (.addImm64 x0 x0 8#12),
-  .op (.subImm64 x1 x1 8#12),
-  .bTo "fn_memzero8",
-  .label "fn_memzero8_done",
-  .op .ret,
-
+  fnMemzero8Asm ++ (
   -- --------------------------------------------------------------------------
   -- Level 3: fn_memcpy8 (x0 = dst, x1 = src, x2 = byteLen [multiple of 8])
   -- Clobbers: x0, x1, x2, x9
   -- --------------------------------------------------------------------------
-  .label "fn_memcpy8",
-  .cbzTo x2 "fn_memcpy8_done",
-  .op (.ldr64Imm x9 x1 0#12),
-  .op (.str64Imm x9 x0 0#12),
-  .op (.addImm64 x0 x0 8#12),
-  .op (.addImm64 x1 x1 8#12),
-  .op (.subImm64 x2 x2 8#12),
-  .bTo "fn_memcpy8",
-  .label "fn_memcpy8_done",
-  .op .ret,
+  fnMemcpy8Asm x9 ++ ([
+    -- ------------------------------------------------------------------------
+    -- Level 3: fn_read_exact (x0 = dst, x1 = len, x2 = allowCleanEof)
+    -- Returns: x0 = 0 (ok), 1 (clean EOF at byte 0), 2 (truncated / error)
+    -- Clobbers: x0, x1, x2, x8, x9, x10, x11, x12, x14
+    -- ------------------------------------------------------------------------
+    .label "fn_read_exact",
+    .op (.movReg64 x9 x0),
+    .op (.movReg64 x10 x1),
+    .op (.movz64 x11 0#16 0#2),
+    .op (.movReg64 x12 x2),
+    .op (.movn64 x14 3#16 0#2)              -- -4 (-EINTR)
+  ] ++ (
+  pipeReadLoopWithGotAsm "fn_read_loop" "fn_read_ok" "fn_read_eof" "fn_read_trunc" ++ ([
+    .label "fn_read_eof",
+    .cbzTo x12 "fn_read_trunc",
+    .cbnzTo x11 "fn_read_trunc",
+    .op (.movz64 x0 1#16 0#2),
+    .op .ret,
+    .label "fn_read_trunc",
+    .op (.movz64 x0 2#16 0#2),
+    .op .ret,
+    .label "fn_read_ok",
+    .op (.movz64 x0 0#16 0#2),
+    .op .ret,
 
-  -- --------------------------------------------------------------------------
-  -- Level 3: fn_read_exact (x0 = dst, x1 = len, x2 = allowCleanEof)
-  -- Returns: x0 = 0 (ok), 1 (clean EOF at byte 0), 2 (truncated / error)
-  -- Clobbers: x0, x1, x2, x8, x9, x10, x11, x12, x14
-  -- --------------------------------------------------------------------------
-  .label "fn_read_exact",
-  .op (.movReg64 x9 x0),
-  .op (.movReg64 x10 x1),
-  .op (.movz64 x11 0#16 0#2),
-  .op (.movReg64 x12 x2),
-  .op (.movn64 x14 3#16 0#2),             -- -4 (-EINTR)
-  .label "fn_read_loop",
-  .cbzTo x10 "fn_read_ok",
-  .op (.movz64 x0 0#16 0#2),              -- fd = 0 (stdin)
-  .op (.movReg64 x1 x9),
-  .op (.movReg64 x2 x10),
-  .op (.movz64 x8 ABI_SYS_READ 0#2),
-  .op .svc0,
-  .op (.cmpReg64 x0 x14),                 -- ret == -EINTR?
-  .bCondTo .eq "fn_read_loop",
-  .cbzTo x0 "fn_read_eof",
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .lt "fn_read_trunc",
-  .op (.addRegLsl64 x9 x9 x0 0#6),
-  .op (.addRegLsl64 x11 x11 x0 0#6),
-  .op (.subReg64 x10 x10 x0),
-  .bTo "fn_read_loop",
-  .label "fn_read_eof",
-  .cbzTo x12 "fn_read_trunc",
-  .cbnzTo x11 "fn_read_trunc",
-  .op (.movz64 x0 1#16 0#2),
-  .op .ret,
-  .label "fn_read_trunc",
-  .op (.movz64 x0 2#16 0#2),
-  .op .ret,
-  .label "fn_read_ok",
-  .op (.movz64 x0 0#16 0#2),
-  .op .ret,
-
-  -- --------------------------------------------------------------------------
-  -- Level 3: fn_write_exact (x0 = src, x1 = len)
-  -- Returns: x0 = 0 (ok), 1 (error)
-  -- Clobbers: x0, x1, x2, x8, x9, x10, x14
-  -- --------------------------------------------------------------------------
-  .label "fn_write_exact",
-  .op (.movReg64 x9 x0),
-  .op (.movReg64 x10 x1),
-  .op (.movn64 x14 3#16 0#2),             -- -4 (-EINTR)
-  .label "fn_write_loop",
-  .cbzTo x10 "fn_write_ok",
-  .op (.movz64 x0 1#16 0#2),              -- fd = 1 (stdout)
-  .op (.movReg64 x1 x9),
-  .op (.movReg64 x2 x10),
-  .op (.movz64 x8 ABI_SYS_WRITE 0#2),
-  .op .svc0,
-  .op (.cmpReg64 x0 x14),                 -- ret == -EINTR?
-  .bCondTo .eq "fn_write_loop",
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .le "fn_write_err",
-  .op (.addRegLsl64 x9 x9 x0 0#6),
-  .op (.subReg64 x10 x10 x0),
-  .bTo "fn_write_loop",
-  .label "fn_write_err",
-  .op (.movz64 x0 1#16 0#2),
-  .op .ret,
-  .label "fn_write_ok",
-  .op (.movz64 x0 0#16 0#2),
-  .op .ret,
+    -- ------------------------------------------------------------------------
+    -- Level 3: fn_write_exact (x0 = src, x1 = len)
+    -- Returns: x0 = 0 (ok), 1 (error)
+    -- Clobbers: x0, x1, x2, x8, x9, x10, x14
+    -- ------------------------------------------------------------------------
+    .label "fn_write_exact",
+    .op (.movReg64 x9 x0),
+    .op (.movReg64 x10 x1),
+    .op (.movn64 x14 3#16 0#2)              -- -4 (-EINTR)
+  ] ++ (
+  pipeWriteLoopAsm "fn_write_loop" "fn_write_ok" "fn_write_err" ++ ([
+    .label "fn_write_err",
+    .op (.movz64 x0 1#16 0#2),
+    .op .ret,
+    .label "fn_write_ok",
+    .op (.movz64 x0 0#16 0#2),
+    .op .ret,
 
   -- --------------------------------------------------------------------------
   -- Level 3: fn_check_nan_canon (x0 = ptr, x1 = byteLen [even])
@@ -308,14 +264,9 @@ def llmLeafSubroutinesAsm : List AsmItem := [
   .op (.str64Imm x11 x23 41#12),          -- execArgs.count / flags (+328)
   .op (.ldr64Imm x10 x7 0#12),            -- progIdx
   .op (.addRegLsl64 x10 x20 x10 3#6),
-  .op (.ldr64Imm x0 x10 0#12),            -- fd = slotFds[progIdx]
-  .op (.movz64 x1 (lo16 ABI_IOCTL_H16_EXEC) 0#2),
-  .op (.movk64 x1 (hi16 ABI_IOCTL_H16_EXEC) 1#2),
-  .op (.addImm64 x2 x23 320#12),          -- execArgsAddr
-  .op (.movz64 x8 ABI_SYS_IOCTL 0#2),
-  .op .svc0,
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .lt "shutdown_err_3",
+  .op (.ldr64Imm x0 x10 0#12)             -- fd = slotFds[progIdx]
+  ] ++ (
+  serverIoctlAsm ABI_IOCTL_H16_EXEC (.addImm64 x2 x23 320#12) ++ [
   .op (.addImm64 x7 x7 48#12),
   .op (.subImm64 x15 x15 1#12),
   .bTo "chunk_step_loop",
@@ -791,6 +742,6 @@ def llmLeafSubroutinesAsm : List AsmItem := [
   .op (.movz64 x0 0#16 0#2),
   .op (.movReg64 x30 x27),
   .op .ret
-]
+])))))))
 
 end Vane.Elf
