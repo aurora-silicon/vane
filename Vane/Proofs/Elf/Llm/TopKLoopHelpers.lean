@@ -2,6 +2,7 @@ module
 
 
 import all Vane.Proofs.Elf.Llm.LeafLoops
+import Vane.Proofs.Elf.Core.VaneSep.StructPack
 public import Vane.Proofs.Elf.Llm.LeafLoopsMem
 public section
 
@@ -312,29 +313,26 @@ theorem topk_store_spec {target : TaskStream.Target} {done : VaneState → List 
       (∀ r : BitVec 5, s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
       VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr := by
-  have hcw4 : s.cpu.mem.canWrite slotPtr 4 = true ∧ s.cpu.mem.canWrite (slotPtr + 4#64) 4 = true := by
-    have h := canWrite_split_add (a := 4) (b := 4) (by simpa using hcw)
-    exact ⟨h.1, by simpa using h.2⟩
-  have hcw2 : s.cpu.mem.canWrite (slotPtr + 4#64) 2 = true ∧ s.cpu.mem.canWrite (slotPtr + 6#64) 2 = true := by
-    have h := canWrite_split_add (a := 2) (b := 2) (by simpa using hcw4.2)
-    refine ⟨h.1, ?_⟩
-    have ha : slotPtr + 4#64 + 2#64 = slotPtr + 6#64 := by rw [BitVec.add_assoc]; rfl
-    simpa [ha] using h.2
+  have hcw4 := canWrite_split_add (a := 4) (b := 4) hcw
+  have hcw2 := canWrite_split_add (a := 2) (b := 2) hcw4.2
+  have ha6 : slotPtr + 4#64 + 2#64 = slotPtr + 6#64 := by rw [BitVec.add_assoc]; rfl
+  obtain ⟨hfAll, ⟨hr32, hr16a, hr16b⟩, hOut⟩ :=
+    Vane.Proofs.Elf.Core.VaneSep.packU32_2xU16_mem s.cpu.mem slotPtr
+      (UInt32.ofNat candTok).toBitVec candLogit.toBitVec candKey.toBitVec hcw
   refine ls_str32 661 .x4 .x0 0#64 slotPtr (UInt32.ofNat candTok).toBitVec hrun hpc hcode
-    (by simp [hx0]) (by rw [hx4]; exact u32_ofNat_truncate32 htokLt) hcw4.1 ?_
+    (by rw [hx0, BitVec.add_zero]) (by rw [hx4]; exact u32_ofNat_truncate32 htokLt) hcw4.1 ?_
   have hf1 := memFramePreserved_write32 (m := s.cpu.mem) (addr := slotPtr) (UInt32.ofNat candTok).toBitVec hcw4.1
   have hcode1 := hf1.codeLoaded hcode
-  refine ls_strh 662 .x9 .x0 4#64 (slotPtr + 4#64) candLogit.toBitVec (by simp [hrun]) rfl hcode1
-    (by simp [hx0]) (by simp [hx9]) (hf1.canWrite hcw2.1) ?_
+  refine ls_strh 662 .x9 .x0 4#64 (slotPtr + 4#64) candLogit.toBitVec hrun rfl hcode1
+    (by rw [setPC_readReg64, setMem_readReg64, hx0]) (by rw [setPC_readReg64, setMem_readReg64, hx9]; simp)
+    (hf1.canWrite hcw2.1) ?_
   have hf2 := memFramePreserved_write16 (m := s.cpu.mem.write32 slotPtr (UInt32.ofNat candTok).toBitVec)
     (addr := slotPtr + 4#64) candLogit.toBitVec (hf1.canWrite hcw2.1)
   have hcode2 := hf2.codeLoaded hcode1
-  refine ls_strh 663 .x10 .x0 6#64 (slotPtr + 6#64) candKey.toBitVec (by simp [hrun]) rfl hcode2
-    (by simp [hx0]) (by simp [hx10]) (hf2.canWrite (hf1.canWrite hcw2.2)) ?_
-  have hf3 := memFramePreserved_write16
-    (m := (s.cpu.mem.write32 slotPtr (UInt32.ofNat candTok).toBitVec).write16 (slotPtr + 4#64) candLogit.toBitVec)
-    (addr := slotPtr + 6#64) candKey.toBitVec (hf2.canWrite (hf1.canWrite hcw2.2))
-  obtain ⟨hSlot, hOut⟩ := topKSlotAt_store_parts s.cpu.mem slotPtr (UInt32.ofNat candTok) candLogit candKey
-  exact hcont _ (by simp [hrun]) rfl (hf1.trans (hf2.trans hf3)) hSlot hOut rfl rfl (fun _ => rfl)
+  refine ls_strh 663 .x10 .x0 6#64 (slotPtr + 6#64) candKey.toBitVec hrun rfl hcode2
+    (by rw [setPC_readReg64, setMem_readReg64, setPC_readReg64, setMem_readReg64, hx0])
+    (by rw [setPC_readReg64, setMem_readReg64, setPC_readReg64, setMem_readReg64, hx10]; simp)
+    (hf2.canWrite (hf1.canWrite (ha6 ▸ hcw2.2))) ?_
+  exact hcont _ hrun rfl hfAll ⟨hr32, hr16a, hr16b⟩ hOut rfl rfl (fun _ => rfl)
 
 end Vane.Proofs.Elf.LlmTopKLoop
