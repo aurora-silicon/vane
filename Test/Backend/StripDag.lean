@@ -806,6 +806,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
   --     (a) Encoder stage: conv2x2 s=2 valid + ResBlock (conv3x3->conv1x1->pe_add with internal L2 row crop)
   --     (b) 2-input Decoder stage: phase_conv1x1 (hx=2,vy=2) + pe_add(skip, up) + conv3x3->pe_add + output phase_conv1x1 (hx=2,vy=2)
   tasks := tasks.push (fun () => checkOk "v2-strip-dag: multi-scale H-strip encoder (conv2x2 s=2 + L2-cropped residual skip) bit-exact vs multiDagAneSem" (do
+    let mkDimTy (d : TensorDims) : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .fp16 }
     let dIn : TensorDims := { c := 4, h := 16, w := 16 }
     let dMid : TensorDims := { c := 8, h := 8, w := 8 }
     let wDown := mkF16Bytes (8 * 4 * 4) 201
@@ -819,20 +820,20 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let prog : AneProgram := {
       graph := {
         target := .h17
-        inputs := #[(0, "x", mkTy dIn)]
+        inputs := #[(0, "x", mkDimTy dIn)]
         nodes := #[
           { name := "down", op := .neConv 2 2 2 2 .valid .dense 4 8 (.fp16 wDown) (some bDown) .relu none 0 "down" 1 1 false,
-            inputs := #[0], outputs := #[(1, mkTy dMid)] },
+            inputs := #[0], outputs := #[(1, mkDimTy dMid)] },
           { name := "c3a", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3a) (some bC3a) .relu none 0 "c3a" 1 1 false,
-            inputs := #[1], outputs := #[(2, mkTy dMid)] },
+            inputs := #[1], outputs := #[(2, mkDimTy dMid)] },
           { name := "c1a", op := .neConv 1 1 1 1 .same .dense 8 8 (.fp16 wC1a) (some bC1a) .none none 0 "c1a" 1 1 false,
-            inputs := #[2], outputs := #[(3, mkTy dMid)] },
+            inputs := #[2], outputs := #[(3, mkDimTy dMid)] },
           { name := "add1", op := .pe (.binary .add false) none,
-            inputs := #[3, 1], outputs := #[(4, mkTy dMid)] },
+            inputs := #[3, 1], outputs := #[(4, mkDimTy dMid)] },
           { name := "c3b", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3b) (some bC3b) .relu none 0 "c3b" 1 1 false,
-            inputs := #[4], outputs := #[(5, mkTy dMid)] },
+            inputs := #[4], outputs := #[(5, mkDimTy dMid)] },
           { name := "add2", op := .pe (.binary .add false) none,
-            inputs := #[5, 4], outputs := #[(6, mkTy dMid)] }
+            inputs := #[5, 4], outputs := #[(6, mkDimTy dMid)] }
         ]
         outputs := #[6]
       }
@@ -846,6 +847,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
   ))
 
   tasks := tasks.push (fun () => checkOk "v2-strip-dag: 2-input multi-scale H-strip decoder (internal & output phase_conv1x1 + L2-cropped skip) bit-exact vs multiDagAneSem" (do
+    let mkDimTy (d : TensorDims) : TensorType := { shape := #[1, d.c, d.h, d.w], dtype := .fp16 }
     let dLow : TensorDims := { c := 4, h := 4, w := 8 }
     let dSkip : TensorDims := { c := 8, h := 8, w := 16 }
     let dOut : TensorDims := { c := 4, h := 16, w := 32 }
@@ -858,18 +860,18 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let prog : AneProgram := {
       graph := {
         target := .h17
-        inputs := #[(0, "p11", mkTy dLow), (1, "p2", mkTy dSkip)]
+        inputs := #[(0, "p11", mkDimTy dLow), (1, "p2", mkDimTy dSkip)]
         nodes := #[
           { name := "up1", op := .neConv 1 1 1 1 .same .dense 4 8 (.fp16 wUp1) (some bUp1) .none none 0 "up1" 2 2 false,
-            inputs := #[0], outputs := #[(2, mkTy dSkip)] },
+            inputs := #[0], outputs := #[(2, mkDimTy dSkip)] },
           { name := "fuse", op := .pe (.binary .add false) none,
-            inputs := #[1, 2], outputs := #[(3, mkTy dSkip)] },
+            inputs := #[1, 2], outputs := #[(3, mkDimTy dSkip)] },
           { name := "c3", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3) (some bC3) .relu none 0 "c3" 1 1 false,
-            inputs := #[3], outputs := #[(4, mkTy dSkip)] },
+            inputs := #[3], outputs := #[(4, mkDimTy dSkip)] },
           { name := "res", op := .pe (.binary .add false) none,
-            inputs := #[4, 3], outputs := #[(5, mkTy dSkip)] },
+            inputs := #[4, 3], outputs := #[(5, mkDimTy dSkip)] },
           { name := "up_out", op := .neConv 1 1 1 1 .same .dense 8 4 (.fp16 wUp2) (some bUp2) .none none 0 "up_out" 2 2 false,
-            inputs := #[5], outputs := #[(6, mkTy dOut)] }
+            inputs := #[5], outputs := #[(6, mkDimTy dOut)] }
         ]
         outputs := #[6]
       }
