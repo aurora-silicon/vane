@@ -6,6 +6,8 @@ import Vane.Proofs.Elf.Llm.DecodeCoreHelpers
 import Vane.Proofs.Elf.Llm.DecodeItem
 import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Llm.DecodeBatchValidate
+import Vane.Proofs.Elf.Llm.RequestHelpers
+import Vane.Proofs.Elf.Llm.SurfaceBridge
 
 public section
 
@@ -47,6 +49,8 @@ open Vane.Proofs.Elf.LlmHostPack
 open Vane.Proofs.Elf.LlmInv
 open Vane.Proofs.Elf.LlmDecodeCore
 open Vane.Proofs.Elf.LlmDecodeItem
+open Vane.Proofs.Elf.LlmRequest
+open Vane.Proofs.Elf.LlmSurfaceBridge
 
 -- ============================================================================
 -- 4. Sequential Per-Item Execution Loop (`dec_item_loop`: `342..476` → `477`)
@@ -87,47 +91,59 @@ private theorem runDecodeOneToken_lastTopK_some {spec : LlmModelSpec} {ec : LlmE
       slot.kCache slot.vCache 0 with
   | none => rw [hD] at hDecRun; cases hDecRun
   | some res =>
-    rw [hD] at hDecRun
-    cases res with
+    rw [hD] at hDecRun; cases res with
     | nanFault st off ex =>
-      simp only [Option.some.injEq, Prod.mk.injEq] at hDecRun
-      rcases hDecRun with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
+      simp only [Option.some.injEq, Prod.mk.injEq] at hDecRun; rcases hDecRun with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
     | ok xH kC vC ex =>
-      dsimp only at hDecRun
-      cases noLogits with
+      dsimp only at hDecRun; cases noLogits with
       | true =>
         simp only [↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hDecRun
-        rcases hDecRun with ⟨_, hTok0, _⟩
-        rcases hNeedWrite with hNLf | hT
+        rcases hDecRun with ⟨_, hTok0, _⟩; rcases hNeedWrite with hNLf | hT
         · cases hNLf
         · rw [← hTok0] at hT; exact absurd hT (by decide)
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte] at hDecRun
-        have hNormSome : ∀ xN ex1,
-            (match runLmHeadChunksAux spec ec xN 0 (initTopKAcc spec.topK) ex1 with
-             | none => none
-             | some (.nanFault st2 off2 ex2) =>
-               some ({ initLlmKvSlotState spec with lastTopK := some (.nanReset st2 off2) }, TOKEN_INVALID, ex2)
-             | some (.ok es ex2) =>
-               let topTok := match es[0]? with | some e => e.tokenId | none => (0 : UInt32)
-               some ({ pos := pos + 1, kCache := kC, vCache := vC, lastTopK := some (.ok es) }, topTok, ex2)) =
-            some (slot', outTok, stepExecs) → ∃ out, slot'.lastTopK = some out := fun xN ex1 hM => by
-          cases hLm : runLmHeadChunksAux spec ec xN 0 (initTopKAcc spec.topK) ex1 with
-          | none => rw [hLm] at hM; cases hM
-          | some lmR =>
-            rw [hLm] at hM
-            cases lmR with
-            | ok es ex2 =>
-              simp only [Option.some.injEq, Prod.mk.injEq] at hM
-              rcases hM with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
-            | nanFault st2 off2 ex2 =>
-              simp only [Option.some.injEq, Prod.mk.injEq] at hM
-              rcases hM with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
         split at hDecRun
         · cases hDecRun
-        · simp only [Option.some.injEq, Prod.mk.injEq] at hDecRun
-          rcases hDecRun with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
-        · exact hNormSome _ _ hDecRun
+        · simp only [Option.some.injEq, Prod.mk.injEq] at hDecRun; rcases hDecRun with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
+        · split at hDecRun
+          · cases hDecRun
+          · simp only [Option.some.injEq, Prod.mk.injEq] at hDecRun; rcases hDecRun with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
+          · simp only [Option.some.injEq, Prod.mk.injEq] at hDecRun; rcases hDecRun with ⟨rfl, _, _⟩; exact ⟨_, rfl⟩
+
+private theorem dec_shmSlotOff_lt_total {spec buf srv} (P : CompiledLlmPlan spec buf srv)
+    {j off : Nat} (hj : j < spec.maxSlots) (hoff : off < P.L.bundle.shmLayout.slotStride) :
+    j * P.L.bundle.shmLayout.slotStride + off < P.L.bundle.shmLayout.totalSize := by
+  have hTotLe : P.L.bundle.shmLayout.numSlots * P.L.bundle.shmLayout.slotStride ≤ P.L.bundle.shmLayout.totalSize :=
+    (P.L.shmLayout_eq ▸ P.shmWf).2.2.2.2.2.2.1
+  have hNumSlots : P.L.bundle.shmLayout.numSlots = spec.maxSlots := by rw [← P.L.shmLayout_eq, P.shmEqSpec]; rfl
+  rw [hNumSlots] at hTotLe
+  have h1 : (j + 1) * P.L.bundle.shmLayout.slotStride ≤ spec.maxSlots * P.L.bundle.shmLayout.slotStride :=
+    Nat.mul_le_mul_right _ (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at h1; omega
+
+private theorem dec_items_of_reqRead8 {spec buf srv} {P : CompiledLlmPlan spec buf srv}
+    {m1 m2 : Arm64.Memory} {items : List DecodeBatchItem}
+    (hLenLe : items.length ≤ spec.maxSlots)
+    (hItems : ∀ i (hi : i < items.length),
+      m1.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i)) = (items[i]'hi).kvSlot.toBitVec ∧
+      m1.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 4)) = (items[i]'hi).pos.toBitVec ∧
+      m1.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 8)) = (items[i]'hi).token.toBitVec ∧
+      m1.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 12)) = (items[i]'hi).flags.toBitVec)
+    (hEq : ∀ off, P.L.bundle.bss.reqBufOff ≤ off → off < P.L.bundle.bss.respBufOff →
+      m2.read8 (llmBssAddr P.L off) = m1.read8 (llmBssAddr P.L off)) :
+    ∀ i (hi : i < items.length),
+      m2.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i)) = (items[i]'hi).kvSlot.toBitVec ∧
+      m2.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 4)) = (items[i]'hi).pos.toBitVec ∧
+      m2.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 8)) = (items[i]'hi).token.toBitVec ∧
+      m2.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 12)) = (items[i]'hi).flags.toBitVec := by
+  have hOrd := llmBss_chain_order P.L; have hReqGe := P.L.bssBounds.reqBuf_ge_decode
+  have hEq4 : ∀ off, P.L.bundle.bss.reqBufOff ≤ off → off + 4 ≤ P.L.bundle.bss.respBufOff →
+      m2.read32 (llmBssAddr P.L off) = m1.read32 (llmBssAddr P.L off) := fun off h1 h2 =>
+    read32_eq_of_read8 fun b hb => by rw [llmBssAddr_add]; exact hEq _ (by omega) (by omega)
+  intro i hi; have hP := hItems i hi
+  exact ⟨by rw [hEq4 _ (by omega) (by omega), hP.1], by rw [hEq4 _ (by omega) (by omega), hP.2.1],
+         by rw [hEq4 _ (by omega) (by omega), hP.2.2.1], by rw [hEq4 _ (by omega) (by omega), hP.2.2.2]⟩
 
 private theorem dec_item_loop_shm_unch_other {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {m m1 : Arm64.Memory} {shmBase : BitVec 64} {slotIdx : Nat} {noLogits : Bool} {outTok : UInt32}
@@ -143,19 +159,11 @@ private theorem dec_item_loop_shm_unch_other {spec buf srv} {P : CompiledLlmPlan
     {off : Nat} (hoff : off < P.L.bundle.shmLayout.slotStride) :
     m1.read8 (shmBase + BitVec.ofNat 64 (j * P.L.bundle.shmLayout.slotStride + off)) =
       m.read8 (shmBase + BitVec.ofNat 64 (j * P.L.bundle.shmLayout.slotStride + off)) := by
-  have hShmWf : shmSlotLayoutWellFormed P.L.bundle.shmLayout := P.L.shmLayout_eq ▸ P.shmWf
-  have hTotLe : P.L.bundle.shmLayout.numSlots * P.L.bundle.shmLayout.slotStride ≤ P.L.bundle.shmLayout.totalSize :=
-    hShmWf.2.2.2.2.2.2.1
-  have hNumSlots : P.L.bundle.shmLayout.numSlots = spec.maxSlots := by rw [← P.L.shmLayout_eq, P.shmEqSpec]; rfl
-  rw [hNumSlots] at hTotLe
-  have hjFit : j * P.L.bundle.shmLayout.slotStride + off < P.L.bundle.shmLayout.totalSize := by
-    have h1 : (j + 1) * P.L.bundle.shmLayout.slotStride ≤ spec.maxSlots * P.L.bundle.shmLayout.slotStride :=
-      Nat.mul_le_mul_right _ (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h1; omega
+  have hjFit := dec_shmSlotOff_lt_total P hj hoff
   split at h1_shmUnch
   · exact h1_shmUnch _ hjFit
   · refine h1_shmUnch _ hjFit fun k hk => ?_
-    have hOutLe := hShmWf.2.2.2.2.2.1
+    have hOutLe := (P.L.shmLayout_eq ▸ P.shmWf).2.2.2.2.2.1
     by_cases hlt : j < slotIdx
     · have h1 : (j + 1) * P.L.bundle.shmLayout.slotStride ≤ slotIdx * P.L.bundle.shmLayout.slotStride :=
         Nat.mul_le_mul_right _ (by omega)
@@ -324,17 +332,7 @@ private theorem dec_item_loop_run {spec buf srv} {P : CompiledLlmPlan spec buf s
         runDecodeBatchItemsAux spec srv.execCounts (σCur.setSlot it.kvSlot.toNat slot') (outTok :: toksRev)
           (execsAcc + stepExecs) (items.drop (idx + 1)) := by
       rw [hDropCons, runDecodeBatchItemsAux, hGetCurIt]; dsimp only; rw [hDecRun]
-    have h2_items : ∀ i (hi : i < items.length),
-        s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i)) = (items[i]'hi).kvSlot.toBitVec ∧
-        s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 4)) = (items[i]'hi).pos.toBitVec ∧
-        s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 8)) = (items[i]'hi).token.toBitVec ∧
-        s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 12)) = (items[i]'hi).flags.toBitVec := by
-      have hEq4 : ∀ off, P.L.bundle.bss.reqBufOff ≤ off → off + 4 ≤ P.L.bundle.bss.respBufOff →
-          s2.cpu.mem.read32 (llmBssAddr P.L off) = s.cpu.mem.read32 (llmBssAddr P.L off) := fun off h1 h2 =>
-        read32_eq_of_read8 fun b hb => by rw [h2_mem, llmBssAddr_add]; exact h1_reqUnch _ (by omega) (by omega)
-      intro i hi; have hPrev := hItems i hi
-      exact ⟨by rw [hEq4 _ (by omega) (by omega), hPrev.1], by rw [hEq4 _ (by omega) (by omega), hPrev.2.1],
-             by rw [hEq4 _ (by omega) (by omega), hPrev.2.2.1], by rw [hEq4 _ (by omega) (by omega), hPrev.2.2.2]⟩
+    have h2_items := dec_items_of_reqRead8 hLenLe hItems fun off h1 h2 => h2_mem ▸ h1_reqUnch off h1 h2
     refine ih (idx := idx + 1) (σCur := σCur.setSlot it.kvSlot.toNat slot') (toksRev := outTok :: toksRev)
       (execsAcc := execsAcc + stepExecs) (s := s2) (tr := tr1) (by omega) (by simp [hTokLen]) hinv2
       (fun k hk hkGe => by
@@ -387,14 +385,7 @@ private theorem dec_item_loop_run {spec buf srv} {P : CompiledLlmPlan spec buf s
                 simp [h2]
             exact hNotCur (by simp only [List.filterMap_cons, hC, ↓reduceIte, List.filterMap_nil, List.mem_singleton])
           rw [ite_eq_left_iff.mpr fun h => absurd hNoWrite h] at h1_shmUnch
-          have hTotLe := hShmWf.2.2.2.2.2.2.1
-          have hNumSlots : P.L.bundle.shmLayout.numSlots = spec.maxSlots := by rw [← P.L.shmLayout_eq, P.shmEqSpec]; rfl
-          rw [hNumSlots] at hTotLe
-          have hjFit : it.kvSlot.toNat * P.L.bundle.shmLayout.slotStride + off < P.L.bundle.shmLayout.totalSize := by
-            have h1 : (it.kvSlot.toNat + 1) * P.L.bundle.shmLayout.slotStride ≤ spec.maxSlots * P.L.bundle.shmLayout.slotStride :=
-              Nat.mul_le_mul_right _ (by omega)
-            rw [Nat.add_mul, Nat.one_mul] at h1; omega
-          exact (h1_shmUnch _ hjFit).trans (hUntouched _ hj hNotPrev off hoff)
+          exact (h1_shmUnch _ (dec_shmSlotOff_lt_total P hj hoff)).trans (hUntouched _ hj hNotPrev off hoff)
         · exact (dec_item_loop_shm_unch_other (P := P) h1_shmUnch hj hjEq hoff).trans (hUntouched j hj hNotPrev off hoff)) ?_
     intro σFin toksFin execsFin s' tr' hRun' hToksFinLen hinv' hpc' hx25' hReqUnch' hRespToks' hWr' hUnt' hos' hdev' hex' hop' hld' hcl'
     exact hcont σFin toksFin execsFin s' tr' (hStepBatch.trans hRun') hToksFinLen hinv' hpc' hx25'
@@ -445,13 +436,9 @@ private theorem dec_batch_val_slots_phase {spec buf srv} {P : CompiledLlmPlan sp
         hasDistinctDecodeSlots items = true) →
       VaneServerStepReachesTrace .h17 done s2 tr) :
     VaneServerStepReachesTrace .h17 done s0 tr := by
-  have hOrd := llmBss_chain_order P.L
-  have hReqGe := P.L.bssBounds.reqBuf_ge_decode
-  have hSeenGe := P.L.bssBounds.seenSlots_ge
-  have hSlotPosGe := P.L.bssBounds.slotPos_ge
-  have hmem := hinv.memOk
-  have hcode := hmem.codeLoaded
-  have hshm := hinv.shmMapped
+  have hOrd := llmBss_chain_order P.L; have hReqGe := P.L.bssBounds.reqBuf_ge_decode
+  have hSeenGe := P.L.bssBounds.seenSlots_ge; have hSlotPosGe := P.L.bssBounds.slotPos_ge
+  have hmem := hinv.memOk; have hcode := hmem.codeLoaded; have hshm := hinv.shmMapped
   have hCfg8 := llmCfg_bss_at hmem 8 (by decide) (by rw [P.L.cfg_fields_eq]; rfl)
   have hCfg15 := llmCfg_at hmem 15 (by decide) (by rw [P.L.cfg_fields_eq]; rfl)
   refine ls_ldr64 295 .x10 (.gpr 19#5) 0x40#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x40#64)
@@ -466,110 +453,69 @@ private theorem dec_batch_val_slots_phase {spec buf srv} {P : CompiledLlmPlan sp
   have h0b_os : s0b.cpu.os = s.cpu.os := (by rw [hs0b]; rfl : s0b.cpu.os = s0.cpu.os).trans h0os
   have h0b_dev : s0b.dev = s.dev := (by rw [hs0b] : s0b.dev = s0.dev).trans h0dev
   refine dec_clear_seen_run (P := P) spec.maxSlots (idx := 0) (s := s0b) (by omega)
-    (by rw [hs0b]; simp [h0r]) (by rw [hs0b]; rfl) (h0b_mem ▸ hcode)
-    (by rw [h0b_mem]; exact llmBss_canWrite hmem (by omega))
-    (by rw [hs0b]; simp [readReg64_writeReg64_gpr])
-    (by rw [hs0b]; simp [readReg64_writeReg64_gpr])
-    (fun k hk => by omega) ?_
+    (by rw [hs0b]; simp [h0r]) (by rw [hs0b]; rfl) (h0b_mem ▸ hcode) (by rw [h0b_mem]; exact llmBss_canWrite hmem (by omega))
+    (by rw [hs0b]; simp [readReg64_writeReg64_gpr]) (by rw [hs0b]; simp [readReg64_writeReg64_gpr]) (fun _ _ => by omega) ?_
   intro s1 h1r h1pc hf1' hSeenZ1 hOut1' h1os' h1dev' h1reg
   have hf1 : MemFramePreserved s.cpu.mem s1.cpu.mem := h0b_mem ▸ hf1'
   have hOut1 : ∀ a, (∀ k < spec.maxSlots, a ≠ llmBssAddr P.L (P.L.bundle.bss.seenSlotsOff + k)) →
       s1.cpu.mem.read8 a = s.cpu.mem.read8 a := fun a ha => (hOut1' a ha).trans (by rw [h0b_mem])
-  have h1os : s1.cpu.os = s.cpu.os := h1os'.trans h0b_os
-  have h1dev : s1.dev = s.dev := h1dev'.trans h0b_dev
-  have h1mem := llmMemOk_of_frame hmem hf1
-  have h1code := h1mem.codeLoaded
-  have h1_reg_eq : ∀ r : BitVec 5, 19 ≤ r.toNat → r.toNat ≤ 28 →
-      r ≠ 25#5 → s1.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h1 h2 hr25 => by
-    have hne10 : r ≠ 10#5 := by intro h; subst h; simp at h1
-    have hne11 : r ≠ 11#5 := by intro h; subst h; simp at h1
-    have hne31 : r ≠ 31#5 := by intro h; subst h; simp at h2
+  have h1mem := llmMemOk_of_frame hmem hf1; have h1code := h1mem.codeLoaded
+  have h1_reg_eq : ∀ r : BitVec 5, 19 ≤ r.toNat → r.toNat ≤ 28 → r ≠ 25#5 → s1.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r h1 h2 hr25 => by
+    have hne10 : r ≠ 10#5 := fun h => by subst h; simp at h1
+    have hne11 : r ≠ 11#5 := fun h => by subst h; simp at h1
     rw [h1reg r hne10 hne11, hs0b]
-    simp [readReg64_writeReg64_gpr, beq_false_of_ne hne31, beq_false_of_ne hne11, beq_false_of_ne hne10]
+    simp [readReg64_writeReg64_gpr, beq_false_of_ne (show r ≠ 31#5 from fun h => by subst h; simp at h2), beq_false_of_ne hne11, beq_false_of_ne hne10]
     exact h0_reg r h1 h2 hr25
-  have h1_x9 : s1.cpu.readReg64 .x9 = llmBssAddr P.L P.L.bundle.bss.reqBufOff := by
-    rw [h1reg 9#5 (by decide) (by decide), hs0b]; simp [readReg64_writeReg64_gpr, h0_x9]
-  have h1_x25 : s1.cpu.readReg64 (.gpr 25#5) = BitVec.ofNat 64 items.length := by
-    rw [h1reg 25#5 (by decide) (by decide), hs0b]; simp [readReg64_writeReg64_gpr, h0_x25]
+  have h1_x9 : s1.cpu.readReg64 .x9 = llmBssAddr P.L P.L.bundle.bss.reqBufOff := by rw [h1reg 9#5 (by decide) (by decide), hs0b]; simp [readReg64_writeReg64_gpr, h0_x9]
+  have h1_x25 : s1.cpu.readReg64 (.gpr 25#5) = BitVec.ofNat 64 items.length := by rw [h1reg 25#5 (by decide) (by decide), hs0b]; simp [readReg64_writeReg64_gpr, h0_x25]
   have hCfg8_1 := llmCfg_bss_at h1mem 8 (by decide) (by rw [P.L.cfg_fields_eq]; rfl)
   have hCfg15_1 := llmCfg_at h1mem 15 (by decide) (by rw [P.L.cfg_fields_eq]; rfl)
   refine ls_addImm 302 .x10 .x9 32#12 false (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32)) h1r h1pc h1code
     (by simp only [Bool.false_eq_true, ↓reduceIte, h1_x9, show BitVec.zeroExtend 64 32#12 = BitVec.ofNat 64 32 from rfl, llmBssAddr_add]) ?_
-  refine ls_movReg 303 .x11 (.gpr 25#5) (BitVec.ofNat 64 items.length) (by simp [h1r]) rfl h1code
-    (by simp [readReg64_writeReg64_gpr, h1_x25]) ?_
-  refine ls_ldr64 304 .x12 (.gpr 19#5) 0x78#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x78#64)
-    (BitVec.ofNat 64 spec.maxSlots) (by simp [h1r]) rfl h1code
-    (by simp [readReg64_writeReg64_gpr, h1_reg_eq 19#5 (by decide) (by decide) (by decide), hinv.x19_eq])
-    hCfg15_1.1 hCfg15_1.2.1 ?_
-  refine ls_ldr64 305 .x13 (.gpr 19#5) 0x40#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x40#64)
-    (llmBssAddr P.L P.L.bundle.bss.seenSlotsOff) (by simp [h1r]) rfl h1code
-    (by simp [readReg64_writeReg64_gpr, h1_reg_eq 19#5 (by decide) (by decide) (by decide), hinv.x19_eq])
-    hCfg8_1.1 hCfg8_1.2.1 ?_
+  refine ls_movReg 303 .x11 (.gpr 25#5) (BitVec.ofNat 64 items.length) (by simp [h1r]) rfl h1code (by simp [readReg64_writeReg64_gpr, h1_x25]) ?_
+  refine ls_ldr64 304 .x12 (.gpr 19#5) 0x78#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x78#64) (BitVec.ofNat 64 spec.maxSlots)
+    (by simp [h1r]) rfl h1code (by simp [readReg64_writeReg64_gpr, h1_reg_eq 19#5 (by decide) (by decide) (by decide), hinv.x19_eq]) hCfg15_1.1 hCfg15_1.2.1 ?_
+  refine ls_ldr64 305 .x13 (.gpr 19#5) 0x40#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x40#64) (llmBssAddr P.L P.L.bundle.bss.seenSlotsOff)
+    (by simp [h1r]) rfl h1code (by simp [readReg64_writeReg64_gpr, h1_reg_eq 19#5 (by decide) (by decide) (by decide), hinv.x19_eq]) hCfg8_1.1 hCfg8_1.2.1 ?_
   refine ls_movz 306 .x14 1#16 0 1#64 (by simp [h1r]) rfl h1code ?_
   apply srv_with_state; intro s1b hs1b
   have h1b_mem : s1b.cpu.mem = s1.cpu.mem := by rw [hs1b]; rfl
-  have h1b_os : s1b.cpu.os = s1.cpu.os := by rw [hs1b]; rfl
-  have h1b_dev : s1b.dev = s1.dev := by rw [hs1b]
   refine dec_val_slots_loop_run (P := P) (items := items) hLenLe items.length (idx := 0) (seen := []) (s := s1b)
-    (by omega) (fun _ hk => by omega) (fun _ hm => by cases hm) (fun _ hk => by omega) (fun _ _ hi _ _ => by omega)
+    (by omega) (fun _ _ => by omega) (fun _ hm => by cases hm) (fun _ _ => by omega) (fun _ _ _ _ _ => by omega)
     (by rw [hs1b]; simp [h1r]) (by rw [hs1b]; rfl) (h1b_mem ▸ h1code)
-    (by rw [h1b_mem]; exact llmBss_canRead h1mem (by omega))
-    (by rw [h1b_mem]; exact llmBss_canRead h1mem (by omega))
+    (by rw [h1b_mem]; exact llmBss_canRead h1mem (by omega)) (by rw [h1b_mem]; exact llmBss_canRead h1mem (by omega))
     (by rw [h1b_mem]; exact llmBss_canWrite h1mem (by omega))
-    (fun i hi => by
-      rw [h1b_mem, ← (hReqItems i hi).1]; refine read32_eq_of_read8 fun b hb => ?_
-      rw [llmBssAddr_add]; exact hOut1 _ fun k hk => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
+    (fun i hi => by rw [h1b_mem, ← (hReqItems i hi).1]; exact read32_eq_of_read8 fun b hb => by rw [llmBssAddr_add]; exact hOut1 _ fun k hk => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
     (fun k hk => by rw [h1b_mem, hSeenZ1 k hk]; rfl)
-    (by rw [hs1b]; simp [readReg64_writeReg64_gpr])
-    (by rw [hs1b]; simp [readReg64_writeReg64_gpr])
-    (by rw [hs1b]; simp [readReg64_writeReg64_gpr])
-    (by rw [hs1b]; simp [readReg64_writeReg64_gpr])
+    (by rw [hs1b]; simp [readReg64_writeReg64_gpr]) (by rw [hs1b]; simp [readReg64_writeReg64_gpr])
+    (by rw [hs1b]; simp [readReg64_writeReg64_gpr]) (by rw [hs1b]; simp [readReg64_writeReg64_gpr])
     (by rw [hs1b]; simp [readReg64_writeReg64_gpr]) ?_
   intro s2 h2r hf2' hOut2' h2os' h2dev' h2reg hPass1
-  have hf2 : MemFramePreserved s.cpu.mem s2.cpu.mem := hf1.trans (h1b_mem ▸ hf2')
   have hOut2 : ∀ a, (∀ k < spec.maxSlots, a ≠ llmBssAddr P.L (P.L.bundle.bss.seenSlotsOff + k)) →
       s2.cpu.mem.read8 a = s.cpu.mem.read8 a := fun a ha => (hOut2' a ha).trans (h1b_mem ▸ hOut1 a ha)
-  have h2os : s2.cpu.os = s.cpu.os := h2os'.trans (h1b_os.trans h1os)
-  have h2dev : s2.dev = s.dev := h2dev'.trans (h1b_dev.trans h1dev)
-  have h2_inv : LlmExecInv P ctx σ s2 P.L.bundle.numProgs wBase shmBase := by
-    refine llmExecInv_of_frame hinv h2r hf2 (by rw [h2os]) (by rw [h2dev]) ?_ ?_ hinv.slotsSize ?_
-    · intro r hr
-      have hrRange : 19 ≤ r.toNat ∧ r.toNat ≤ 28 := by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-      have hr25 : r ≠ 25#5 := by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-      rw [h2reg r (Or.inr hrRange), hs1b]
-      rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;>
-        · simp [readReg64_writeReg64_gpr]; exact h1_reg_eq _ hrRange.1 hrRange.2 hr25
-    · intro j hj; rw [← hinv.slotFdsMem j hj]
-      refine read64_eq_of_read8 fun k hk => ?_
-      rw [llmBssAddr_add]; exact hOut2 _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)
-    · intro slotIdx hs
-      have hSlotMul : (slotIdx + 1) * P.L.bundle.bss.kvSlotStride ≤ spec.maxSlots * P.L.bundle.bss.kvSlotStride :=
-        Nat.mul_le_mul_right _ (by omega)
-      rw [Nat.add_mul, Nat.one_mul] at hSlotMul
-      refine llmSlotMatchesMem_of_eq (hinv.slotsMatch slotIdx hs)
-        (fun k hk => hOut2 _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm)
-        (fun o ho => hOut2 _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm)
-  have h2_shmUnch : shmUnchanged s s2 :=
-    llmShmUnchanged_of_readBytes hinv h2_inv fun off hoff =>
-      hOut2 _ fun k hk => (llmBss_addr_ne_shm hshm (by omega) hoff).symm
-  have h2_reqId : s2.cpu.mem.read64 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 8)) = reqId.toBitVec := by
-    rw [← hReqId]; refine read64_eq_of_read8 fun k hk => ?_
-    rw [llmBssAddr_add]; exact hOut2 _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)
-  have h2_items : ∀ i (hi : i < items.length),
-      s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i)) = (items[i]'hi).kvSlot.toBitVec ∧
-      s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 4)) = (items[i]'hi).pos.toBitVec ∧
-      s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 8)) = (items[i]'hi).token.toBitVec ∧
-      s2.cpu.mem.read32 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 32 + 16 * i + 12)) = (items[i]'hi).flags.toBitVec := by
-    have hEq4 : ∀ off, P.L.bundle.bss.reqBufOff ≤ off → off + 4 ≤ P.L.bundle.bss.respBufOff →
-        s2.cpu.mem.read32 (llmBssAddr P.L off) = s.cpu.mem.read32 (llmBssAddr P.L off) := fun off h1 h2 =>
-      read32_eq_of_read8 fun b hb => by rw [llmBssAddr_add]; exact hOut2 _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)
-    intro i hi; have hP := hReqItems i hi
-    exact ⟨by rw [hEq4 _ (by omega) (by omega), hP.1], by rw [hEq4 _ (by omega) (by omega), hP.2.1],
-           by rw [hEq4 _ (by omega) (by omega), hP.2.2.1], by rw [hEq4 _ (by omega) (by omega), hP.2.2.2]⟩
-  exact hcont s2 h2_inv hOut2 h2_shmUnch h2_reqId h2os h2dev
+  have h2os : s2.cpu.os = s.cpu.os := h2os'.trans ((by rw [hs1b]; rfl : s1b.cpu.os = s1.cpu.os).trans (h1os'.trans h0b_os))
+  have h2dev : s2.dev = s.dev := h2dev'.trans ((by rw [hs1b] : s1b.dev = s1.dev).trans (h1dev'.trans h0b_dev))
+  have h2_inv : LlmExecInv P ctx σ s2 P.L.bundle.numProgs wBase shmBase :=
+    llmExecInv_of_frame hinv h2r (hf1.trans (h1b_mem ▸ hf2')) (by rw [h2os]) (by rw [h2dev])
+      (fun r hr => by
+        have hrRange : 19 ≤ r.toNat ∧ r.toNat ≤ 28 := by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+        have hr25 : r ≠ 25#5 := by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+        rw [h2reg r (Or.inr hrRange), hs1b]
+        rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> · simp [readReg64_writeReg64_gpr]; exact h1_reg_eq _ hrRange.1 hrRange.2 hr25)
+      (fun j hj => by rw [← hinv.slotFdsMem j hj]; exact read64_eq_of_read8 fun k hk => by rw [llmBssAddr_add]; exact hOut2 _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
+      hinv.slotsSize (fun slotIdx hs => by
+        have hSlotFit := llmBss_kvSlot_fit P.L hs
+        exact llmSlotMatchesMem_of_eq (hinv.slotsMatch slotIdx hs)
+          (fun k hk => hOut2 _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm)
+          (fun o ho => hOut2 _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm))
+  exact hcont s2 h2_inv hOut2
+    (llmShmUnchanged_of_readBytes hinv h2_inv fun off hoff => hOut2 _ fun k hk => (llmBss_addr_ne_shm hshm (by omega) hoff).symm)
+    (by rw [← hReqId]; exact read64_eq_of_read8 fun k hk => by rw [llmBssAddr_add]; exact hOut2 _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
+    h2os h2dev
     (by rw [h2reg 9#5 (Or.inl rfl), hs1b]; simp [readReg64_writeReg64_gpr, h1_x9])
     (by rw [h2reg 25#5 (Or.inr ⟨by decide, by decide⟩), hs1b]; simp [readReg64_writeReg64_gpr, h1_x25])
-    h2_items hPass1
+    (dec_items_of_reqRead8 hLenLe hReqItems fun off h1 h2 => hOut2 _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
+    hPass1
 
 private theorem dec_batch_val_pos_phase {spec buf srv} {P : CompiledLlmPlan spec buf srv}
     {ctx : LlmLoadedCtx P.L} {done : VaneState → List VaneEffect → Prop}
@@ -706,15 +652,11 @@ private theorem dec_batch_write_resp_phase {spec buf srv} {P : CompiledLlmPlan s
   have hOrd := llmBss_chain_order P.L
   have hMaxLt := specValid_maxSlotsLt P.specValid
   have hTIV : TOKEN_INVALID.toNat = 2 ^ 32 - 1 := rfl
-  have hReqGe := P.L.bssBounds.reqBuf_ge_decode
   have hRespGe := P.L.bssBounds.respBuf_ge
-  have hSlotPosGe := P.L.bssBounds.slotPos_ge
   have hshm := hinv.shmMapped
   have h4mem := h4_inv.memOk
   have h4code := h4mem.codeLoaded
   let respBase := llmBssAddr P.L P.L.bundle.bss.respBufOff
-  have hCfg6_4 := llmCfg_bss_at h4mem 6 (by decide) (by rw [P.L.cfg_fields_eq]; rfl)
-  have hCfg7_4 := llmCfg_bss_at h4mem 7 (by decide) (by rw [P.L.cfg_fields_eq]; rfl)
   have hCntShl2 : (BitVec.ofNat 64 items.length) <<< 2 = BitVec.ofNat 64 (4 * items.length) :=
     bv64_shl_nat (by omega)
   have hCnt32 : (BitVec.ofNat 64 items.length).truncate 32 = toksFin.length.toUInt32.toBitVec := by
@@ -723,150 +665,51 @@ private theorem dec_batch_write_resp_phase {spec buf srv} {P : CompiledLlmPlan s
     simp only [BitVec.truncate_eq_setWidth, BitVec.toNat_setWidth, BitVec.toNat_ofNat,
       Nat.mod_eq_of_lt (by omega : items.length < 2 ^ 64),
       Nat.mod_eq_of_lt (by omega : items.length < 2 ^ 32)]
-  refine ls_ldr64 477 .x9 (.gpr 19#5) 0x30#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x30#64)
-    (llmBssAddr P.L P.L.bundle.bss.reqBufOff) h4_inv.running h4pc h4code (by rw [h4_inv.x19_eq]) hCfg6_4.1 hCfg6_4.2.1 ?_
-  refine ls_ldr64 478 .x10 (.gpr 19#5) 0x38#64 (BitVec.ofNat 64 LLM_CFG_VADDR + 0x38#64)
-    respBase (by simp [h4_inv.running]) rfl h4code (by simp [readReg64_writeReg64_gpr, h4_inv.x19_eq]) hCfg7_4.1 hCfg7_4.2.1 ?_
-  refine ls_movz 479 .x11 0x83#16 0 0x83#64 (by simp [h4_inv.running]) rfl h4code ?_
-  have hcw0 : s4.cpu.mem.canWrite respBase 4 = true := llmBss_canWrite h4mem (by omega)
-  refine ls_str32 480 .x11 .x10 0#64 respBase TAG_DECODE_TOKENS.toBitVec (by simp [h4_inv.running]) rfl h4code
-    (by simp [readReg64_writeReg64_gpr]) (by simp [readReg64_writeReg64_gpr]; rfl) hcw0 ?_
-  apply srv_with_state; intro s4a hs4a
-  have h4a_mem : s4a.cpu.mem = s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec := by rw [hs4a]; rfl
-  have h4a_os : s4a.cpu.os = s4.cpu.os := by rw [hs4a]; rfl
-  have h4a_dev : s4a.dev = s4.dev := by rw [hs4a]
-  have h4ar : s4a.cpu.status = .Running := by rw [hs4a]; simp [h4_inv.running]
-  have h4a_x9 : s4a.cpu.readReg64 .x9 = llmBssAddr P.L P.L.bundle.bss.reqBufOff := by rw [hs4a]; simp [readReg64_writeReg64_gpr]
-  have h4a_x10 : s4a.cpu.readReg64 .x10 = respBase := by rw [hs4a]; simp [readReg64_writeReg64_gpr]
-  have h4a_x25 : s4a.cpu.readReg64 (.gpr 25#5) = BitVec.ofNat 64 items.length := by rw [hs4a]; simp [readReg64_writeReg64_gpr, h4_x25]
-  have h4a_regs : ∀ r : BitVec 5, r = 19#5 ∨ r = 20#5 ∨ r = 21#5 ∨ r = 22#5 ∨ r = 23#5 ∨ r = 28#5 →
-      s4a.cpu.readReg64 (.gpr r) = s4.cpu.readReg64 (.gpr r) := fun r hr => by
-    rw [hs4a]; rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> simp [readReg64_writeReg64_gpr]
-  have hfw1 := memFramePreserved_write32 TAG_DECODE_TOKENS.toBitVec hcw0
-  have hcw4 : (s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).canWrite (respBase + 4#64) 4 = true := by
-    have h := hfw1.canWrite (llmBss_canWrite h4mem (off := P.L.bundle.bss.respBufOff + 4) (len := 4) (by omega))
-    rwa [show respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) by
-      dsimp only [respBase]; rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, llmBssAddr_add]]
-  refine ls_str32 481 .xzr .x10 4#64 (respBase + 4#64) 0#32 h4ar (by rw [hs4a]; rfl) (h4a_mem ▸ hfw1.codeLoaded h4code)
-    (by simp [h4a_x10]) rfl (h4a_mem ▸ hcw4) ?_
-  apply srv_with_state; intro s4b hs4b
-  have h4b_mem : s4b.cpu.mem = (s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32 := by rw [hs4b, ← h4a_mem]; rfl
-  have h4b_os : s4b.cpu.os = s4.cpu.os := by rw [hs4b]; exact h4a_os
-  have h4b_dev : s4b.dev = s4.dev := by rw [hs4b]; exact h4a_dev
-  have h4br : s4b.cpu.status = .Running := by rw [hs4b]; simp [h4ar]
-  have h4b_x9 : s4b.cpu.readReg64 .x9 = llmBssAddr P.L P.L.bundle.bss.reqBufOff := by rw [hs4b]; exact h4a_x9
-  have h4b_x10 : s4b.cpu.readReg64 .x10 = respBase := by rw [hs4b]; exact h4a_x10
-  have h4b_x25 : s4b.cpu.readReg64 (.gpr 25#5) = BitVec.ofNat 64 items.length := by rw [hs4b]; exact h4a_x25
-  have h4b_regs : ∀ r : BitVec 5, r = 19#5 ∨ r = 20#5 ∨ r = 21#5 ∨ r = 22#5 ∨ r = 23#5 ∨ r = 28#5 →
-      s4b.cpu.readReg64 (.gpr r) = s4.cpu.readReg64 (.gpr r) := fun r hr => by rw [hs4b]; exact h4a_regs r hr
-  have hfw2 := hfw1.trans (memFramePreserved_write32 0#32 hcw4)
-  have hReqId_w2 : ((s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32).read64
-      (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 8)) = reqId.toBitVec := by
-    rw [← h4_reqId]; refine read64_eq_of_read8 fun k hk => ?_
-    have h4p : respBase + 4#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 4) := by
-      dsimp only [respBase]; rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, llmBssAddr_add]
-    rw [h4p, llmBssAddr_add,
-        read8_write32_ne _ _ (fun j hj => by rw [llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-        read8_write32_ne _ _ (fun j hj => by dsimp only [respBase]; rw [llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-  refine ls_ldr64 482 .x11 .x9 8#64 (llmBssAddr P.L (P.L.bundle.bss.reqBufOff + 8)) reqId.toBitVec
-    h4br (by rw [hs4b]; rfl) (h4b_mem ▸ hfw2.codeLoaded h4code) (by simp [h4b_x9, llmBssAddr_add])
-    (h4b_mem ▸ hfw2.canRead (llmBss_canRead h4mem (by omega))) (h4b_mem ▸ hReqId_w2) ?_
-  have hcw8 : ((s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32).canWrite (respBase + 8#64) 8 = true := by
-    have h := hfw2.canWrite (llmBss_canWrite h4mem (off := P.L.bundle.bss.respBufOff + 8) (len := 8) (by omega))
-    rwa [show respBase + 8#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 8) by
-      dsimp only [respBase]; rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, llmBssAddr_add]]
-  refine ls_str64 483 .x11 .x10 8#64 (respBase + 8#64) reqId.toBitVec
-    (by simp [h4br]) rfl (h4b_mem ▸ hfw2.codeLoaded h4code) (by simp [readReg64_writeReg64_gpr, h4b_x10])
-    (by simp [readReg64_writeReg64_gpr]) (h4b_mem ▸ hcw8) ?_
-  apply srv_with_state; intro s4c hs4c
-  have h4c_mem : s4c.cpu.mem = ((s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32).write64 (respBase + 8#64) reqId.toBitVec := by
-    rw [hs4c, ← h4b_mem]; rfl
-  have h4c_os : s4c.cpu.os = s4.cpu.os := by rw [hs4c]; exact h4b_os
-  have h4c_dev : s4c.dev = s4.dev := by rw [hs4c]; exact h4b_dev
-  have h4cr : s4c.cpu.status = .Running := by rw [hs4c]; simp [h4br]
-  have h4c_x10 : s4c.cpu.readReg64 .x10 = respBase := by rw [hs4c]; simp [readReg64_writeReg64_gpr, h4b_x10]
-  have h4c_x25 : s4c.cpu.readReg64 (.gpr 25#5) = BitVec.ofNat 64 items.length := by rw [hs4c]; simp [readReg64_writeReg64_gpr, h4b_x25]
-  have h4c_regs : ∀ r : BitVec 5, r = 19#5 ∨ r = 20#5 ∨ r = 21#5 ∨ r = 22#5 ∨ r = 23#5 ∨ r = 28#5 →
-      s4c.cpu.readReg64 (.gpr r) = s4.cpu.readReg64 (.gpr r) := fun r hr => by
-    rw [hs4c]; rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;>
-      · simp [readReg64_writeReg64_gpr]; exact h4b_regs _ (by simp)
-  have hfw3 := hfw2.trans (memFramePreserved_write64 reqId.toBitVec hcw8)
-  have hcw16 : (((s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32).write64 (respBase + 8#64) reqId.toBitVec).canWrite (respBase + 16#64) 4 = true := by
-    have h := hfw3.canWrite (llmBss_canWrite h4mem (off := P.L.bundle.bss.respBufOff + 16) (len := 4) (by omega))
-    rwa [show respBase + 16#64 = llmBssAddr P.L (P.L.bundle.bss.respBufOff + 16) by
-      dsimp only [respBase]; rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, llmBssAddr_add]]
-  refine ls_str32 484 (.gpr 25#5) .x10 16#64 (respBase + 16#64) toksFin.length.toUInt32.toBitVec
-    h4cr (by rw [hs4c]; rfl) (h4c_mem ▸ hfw3.codeLoaded h4code) (by simp [h4c_x10])
-    (by simp [h4c_x25, hCnt32]) (h4c_mem ▸ hcw16) ?_
-  have hfw4 := hfw3.trans (memFramePreserved_write32 toksFin.length.toUInt32.toBitVec hcw16)
-  refine ls_movReg 485 .x0 .x10 respBase (by simp [h4cr]) rfl (h4c_mem ▸ hfw4.codeLoaded h4code)
-    (by simp [h4c_x10]) ?_
+  refine llm_pack_resp20_hdr (idx0 := 477) (tmp := 11#5) (v16 := 25#5) (imm := 0x83#16)
+    (tag := TAG_DECODE_TOKENS) (v16Val := toksFin.length.toUInt32) (reqId := reqId)
+    h4_inv.running h4pc h4mem h4_inv.x19_eq h4_reqId (by rw [h4_x25, hCnt32]) ?_
+  intro s4d h4dr h4dpc _ hfw4 h4dBytes h4dUnch h4dos h4ddev h4d_x10 h4d_regs
+  have h4d_x25 : s4d.cpu.readReg64 (.gpr 25#5) = BitVec.ofNat 64 items.length := by
+    rw [h4d_regs 25#5 (by decide) (by decide) (by decide), h4_x25]
+  have h4dcode := hfw4.codeLoaded h4code
+  refine ls_movReg 485 .x0 .x10 respBase h4dr h4dpc h4dcode h4d_x10 ?_
   refine ls_addRegLsl 486 .x1 .xzr (.gpr 25#5) 2 (BitVec.ofNat 64 (4 * items.length))
-    (by simp [h4cr]) rfl (h4c_mem ▸ hfw4.codeLoaded h4code)
-    (by simp [readReg64_writeReg64_gpr, h4c_x25, hCntShl2]; rfl) ?_
+    (by simp [h4dr]) rfl h4dcode (by simp [readReg64_writeReg64_gpr, h4d_x25, hCntShl2]; rfl) ?_
   refine ls_addImm 487 .x1 .x1 20#12 false (BitVec.ofNat 64 (20 + 4 * items.length))
-    (by simp [h4cr]) rfl (h4c_mem ▸ hfw4.codeLoaded h4code)
+    (by simp [h4dr]) rfl h4dcode
     (by simp [readReg64_writeReg64_gpr, show BitVec.zeroExtend 64 20#12 = BitVec.ofNat 64 20 from rfl, bv64_add_ofNat_pack, Nat.add_comm]) ?_
-  refine ls_b 488 502 0x38#64 (by simp [h4cr]) rfl (h4c_mem ▸ hfw4.codeLoaded h4code) ?_
+  refine ls_b 488 502 0x38#64 (by simp [h4dr]) rfl h4dcode ?_
   apply srv_with_state; intro sEnd hsEnd
-  have hEnd_mem : sEnd.cpu.mem =
-      ((((s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32).write64
-        (respBase + 8#64) reqId.toBitVec).write32 (respBase + 16#64) toksFin.length.toUInt32.toBitVec) := by
-    rw [hsEnd, ← h4c_mem]; rfl
+  have hEnd_mem : sEnd.cpu.mem = s4d.cpu.mem := by rw [hsEnd]; rfl
   have hEnd_unch : ∀ a, (∀ k < 20, a ≠ llmBssAddr P.L (P.L.bundle.bss.respBufOff + k)) →
-      sEnd.cpu.mem.read8 a = s4.cpu.mem.read8 a := fun a ha => by
-    rw [hEnd_mem,
-        read8_write32_ne _ _ (fun j hj => by
-          dsimp only [respBase]; rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, llmBssAddr_add, llmBssAddr_add, Nat.add_assoc]
-          exact ha (16 + j) (by omega)),
-        read8_write64_ne _ _ (fun j hj => by
-          dsimp only [respBase]; rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, llmBssAddr_add, llmBssAddr_add, Nat.add_assoc]
-          exact ha (8 + j) (by omega)),
-        read8_write32_ne _ _ (fun j hj => by
-          dsimp only [respBase]; rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, llmBssAddr_add, llmBssAddr_add, Nat.add_assoc]
-          exact ha (4 + j) (by omega)),
-        read8_write32_ne _ _ (fun j hj => by
-          dsimp only [respBase]; rw [llmBssAddr_add]; exact ha j (by omega))]
-  have hEnd_inv : LlmExecInv P ctx σFin sEnd P.L.bundle.numProgs wBase shmBase := by
-    refine llmExecInv_of_frame h4_inv (by rw [hsEnd]; simp [h4cr]) (hEnd_mem ▸ hfw4)
-      (by rw [hsEnd]; exact congrArg (·.fs) h4c_os)
-      (by rw [hsEnd]; exact congrArg VaneDeviceState.ane h4c_dev)
-      (fun r hr => by
-        rw [hsEnd]; rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;>
-          · simp [readReg64_writeReg64_gpr]; exact h4c_regs _ (by simp))
-      (fun j hj => by
-        rw [← h4_inv.slotFdsMem j hj]; refine read64_eq_of_read8 fun k hk => ?_
-        rw [llmBssAddr_add]; exact hEnd_unch _ fun m hm => llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
-      h4_inv.slotsSize
-      (fun slotIdx hs => by
-        have hSlotMul : (slotIdx + 1) * P.L.bundle.bss.kvSlotStride ≤ spec.maxSlots * P.L.bundle.bss.kvSlotStride :=
-          Nat.mul_le_mul_right _ (by omega)
-        rw [Nat.add_mul, Nat.one_mul] at hSlotMul
-        exact llmSlotMatchesMem_of_eq (h4_inv.slotsMatch slotIdx hs)
-          (fun k hk => hEnd_unch _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm)
-          (fun o ho => hEnd_unch _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm))
+      sEnd.cpu.mem.read8 a = s4.cpu.mem.read8 a := fun a ha => by rw [hEnd_mem]; exact h4dUnch a ha
+  have ⟨hEnd_inv, _⟩ := llmExecInv_of_write_respBuf (n := 20) h4_inv (by omega)
+    (by rw [hsEnd]; simp [h4dr]) (hEnd_mem ▸ hfw4) hEnd_unch
+    (by rw [hsEnd]; exact congrArg (·.fs) h4dos) (by rw [hsEnd]; exact congrArg VaneDeviceState.ane h4ddev)
+    (fun r hr => by
+      rw [hsEnd]; rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;>
+        · simp [readReg64_writeReg64_gpr]; exact h4d_regs _ (by decide) (by decide) (by decide))
   have hEnd_respBytes : sEnd.cpu.mem.readBytes respBase (20 + 4 * items.length) =
       encodeVaneResponse (.decodeTokens reqId toksFin) := by
-    rw [← hToksLen]
-    refine readBytes_decodeTokens_eq ?_ ?_ ?_ ?_ ?_
-    · rw [hEnd_mem]
-      refine (read32_eq_of_read8 (m2 := s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec) fun k hk => ?_).trans (read32_write32_self _ _ _)
-      rw [read8_write32_ne _ _ (fun j hj => by dsimp only [respBase]; rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-          read8_write64_ne _ _ (fun j hj => by dsimp only [respBase]; rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-          read8_write32_ne _ _ (fun j hj => by dsimp only [respBase]; rw [show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-    · rw [hEnd_mem]
-      refine (read32_eq_of_read8 (m2 := (s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32) fun k hk => ?_).trans (read32_write32_self _ _ _)
-      rw [read8_write32_ne _ _ (fun j hj => by dsimp only [respBase]; rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)),
-          read8_write64_ne _ _ (fun j hj => by dsimp only [respBase]; rw [show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))]
-    · rw [hEnd_mem]
-      refine (read64_eq_of_read8 (m2 := ((s4.cpu.mem.write32 respBase TAG_DECODE_TOKENS.toBitVec).write32 (respBase + 4#64) 0#32).write64 (respBase + 8#64) reqId.toBitVec) fun k hk => ?_).trans (read64_write64_self _ _ _)
-      exact read8_write32_ne _ _ (fun j hj => by dsimp only [respBase]; rw [show (16#64 : BitVec 64) = BitVec.ofNat 64 16 from rfl, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add, llmBssAddr_add]; exact llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega))
-    · rw [hEnd_mem, read32_write32_self]
-    · intro k hk
-      dsimp only [respBase]
-      rw [llmBssAddr_add, ← Nat.add_assoc, ← h4_respToks k (by omega)]
-      refine read32_eq_of_read8 fun b hb => ?_
-      rw [llmBssAddr_add]; exact hEnd_unch _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm
+    have hTokBytes : ∀ (ts : List UInt32) (base : BitVec 64),
+        (∀ i (hi : i < ts.length), sEnd.cpu.mem.read32 (base + BitVec.ofNat 64 (4 * i)) = (ts[i]'hi).toBitVec) →
+        sEnd.cpu.mem.readBytes base (4 * ts.length) = ts.flatMap encodeU32LE := by
+      intro ts
+      induction ts with
+      | nil => intro _ _; rfl
+      | cons t rest ih =>
+        intro base ht
+        rw [List.length_cons, show 4 * (rest.length + 1) = 4 + 4 * rest.length by omega, readBytes_add, List.flatMap_cons]
+        congr 1
+        · exact readBytes4_eq_encodeU32LE _ _ t (by simpa using ht 0 (Nat.zero_lt_succ _))
+        · exact ih (base + BitVec.ofNat 64 4) fun i hi => by
+            rw [bv64_add_ofNat_eq, show 4 + 4 * i = 4 * (i + 1) by omega]; exact ht (i + 1) (Nat.succ_lt_succ hi)
+    unfold encodeVaneResponse
+    rw [← hToksLen, readBytes_add, hEnd_mem, h4dBytes, ← hEnd_mem, hTokBytes toksFin (respBase + BitVec.ofNat 64 20)]
+    intro k hk
+    dsimp only [respBase]; rw [llmBssAddr_add, llmBssAddr_add, ← h4_respToks k (by omega)]
+    refine read32_eq_of_read8 fun b hb => ?_
+    rw [llmBssAddr_add]; exact hEnd_unch _ fun m hm => (llmBss_addr_ne_of_lt P.L (by omega) (by omega) (by omega)).symm
   have hShmPost : llmServerShmPost spec srv.execCounts P.L.bundle.shmLayout σ (.decodeBatch reqId seed items)
       (.decodeTokens reqId toksFin) s sEnd := by
     unfold llmServerShmPost; dsimp only; rw [hStepEq]; dsimp only
@@ -886,27 +729,20 @@ private theorem dec_batch_write_resp_phase {spec buf srv} {P : CompiledLlmPlan s
       congr 1; apply List.ext_getElem (by rw [readBytes_len, readBytes_len])
       intro b hb1 _; have hb : b < P.L.bundle.shmLayout.outBytes := by rw [readBytes_len] at hb1; exact hb1
       rw [readBytes_getElem _ _ _ b hb, readBytes_getElem _ _ _ b hb, bv64_add_ofNat_eq]
-      have hTotLe := hShmWf.2.2.2.2.2.2.1; have hOutLe := hShmWf.2.2.2.2.2.1
-      have h1 : (p.1.kvSlot.toNat + 1) * P.L.bundle.shmLayout.slotStride ≤ P.L.bundle.shmLayout.numSlots * P.L.bundle.shmLayout.slotStride :=
-        Nat.mul_le_mul_right _ (by omega)
-      rw [Nat.add_mul, Nat.one_mul] at h1
-      exact hEndShmEq _ (by omega)
+      have hOutLe := hShmWf.2.2.2.2.2.1
+      simpa [Nat.add_assoc] using hEndShmEq _ (dec_shmSlotOff_lt_total P (hNumSlots ▸ hPLt) (by omega : P.L.bundle.shmLayout.outOffset + b < P.L.bundle.shmLayout.slotStride))
     · rw [llmReadShmSlice_mapped hEnd_inv hj (by omega), llmReadShmSlice_mapped hinv hj (by omega)]
       congr 1; apply List.ext_getElem (by rw [readBytes_len, readBytes_len])
       intro off hoff1 _; have hoff : off < P.L.bundle.shmLayout.slotStride := by rw [readBytes_len] at hoff1; exact hoff1
       rw [readBytes_getElem _ _ _ off hoff, readBytes_getElem _ _ _ off hoff, Nat.add_zero, bv64_add_ofNat_eq]
-      have hTotLe := hShmWf.2.2.2.2.2.2.1
-      have h1 : (j + 1) * P.L.bundle.shmLayout.slotStride ≤ P.L.bundle.shmLayout.numSlots * P.L.bundle.shmLayout.slotStride :=
-        Nat.mul_le_mul_right _ (by omega)
-      rw [Nat.add_mul, Nat.one_mul] at h1
-      exact (hEndShmEq _ (by omega)).trans (h4_unt j (hNumSlots ▸ hj) hNotMem off hoff)
+      exact (hEndShmEq _ (dec_shmSlotOff_lt_total P (hNumSlots ▸ hj) hoff)).trans (h4_unt j (hNumSlots ▸ hj) hNotMem off hoff)
   refine hcont sEnd tr4 (by
     rw [hStepEq]
     exact ⟨by rw [hsEnd]; rfl, hEnd_inv,
       by rw [hsEnd]; simp [readReg64_writeReg64_gpr]; rfl,
       by rw [hsEnd]; simp [readReg64_writeReg64_gpr],
       hEnd_respBytes, hShmPost,
-      by rw [hsEnd]; exact h4c_os.trans h4os, by rw [hsEnd]; exact h4c_dev.trans h4dev,
+      by rw [hsEnd]; exact h4dos.trans h4os, by rw [hsEnd]; exact h4ddev.trans h4dev,
       h4ex, h4op, h4ld, h4cl⟩)
 
 -- ============================================================================
@@ -977,46 +813,33 @@ theorem llm_handle_decode_body_spec {spec buf srv} {P : CompiledLlmPlan spec buf
     (by simp [readReg64_writeReg64_gpr, llmBssAddr_add]) (llmBss_canRead hmem (by omega)) hReqCnt ?_
   by_cases hEmpty : items.length = 0
   · have hNil : items = [] := List.eq_nil_of_length_eq_zero hEmpty
-    have hStepEq : llmServerSpecStep spec srv.execCounts σ (.decodeBatch reqId seed items) = .reject ERR_BAD_SLOT := by
-      rw [hNil]; rfl
-    refine ls_cbz_true 294 489 (.gpr 25#5) 0x30c#64 (by simp [hrun]) rfl hcode
-      (by simp [readReg64_writeReg64_gpr, hEmpty]) ?_
-    refine hcont _ tr (by
-      rw [hStepEq]
-      refine ⟨Or.inl ⟨rfl, rfl⟩, llmExecInv_of_unchanged hinv (by simp [hrun]) rfl rfl rfl (fun r hr => by
-        rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> simp [readReg64_writeReg64_gpr]),
-        hReqId, llmShmUnchanged_of_readBytes hinv (llmExecInv_of_unchanged hinv (by simp [hrun]) rfl rfl rfl (fun r hr => by
-          rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> simp [readReg64_writeReg64_gpr])) (fun _ _ => rfl),
-        rfl, rfl, rfl⟩)
-  · have hCntNe0 : BitVec.ofNat 64 items.length ≠ 0#64 := by
-      intro h; apply hEmpty; have h1 := congrArg BitVec.toNat h
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h1; exact h1
-    have hIsEmptyF : items.isEmpty = false := by
-      cases items with
-      | nil => simp at hEmpty
-      | cons _ _ => rfl
-    refine ls_cbz_false 294 (.gpr 25#5) 0x30c#64 (by simp [hrun]) rfl hcode
-      (by simp [readReg64_writeReg64_gpr, hCntZE, hCntNe0]) ?_
+    have hStepEq : llmServerSpecStep spec srv.execCounts σ (.decodeBatch reqId seed items) = .reject ERR_BAD_SLOT := by rw [hNil]; rfl
+    refine ls_cbz_true 294 489 (.gpr 25#5) 0x30c#64 (by simp [hrun]) rfl hcode (by simp [readReg64_writeReg64_gpr, hEmpty]) ?_
+    apply srv_with_state; intro sE hsE
+    have hEmptyInv : LlmExecInv P ctx σ sE P.L.bundle.numProgs wBase shmBase :=
+      llmExecInv_of_unchanged hinv (by rw [hsE]; simp [hrun]) (by rw [hsE]; rfl) (by rw [hsE]; rfl) (by rw [hsE])
+        (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsE, readReg64_writeReg64_gpr])
+    exact hcont sE tr (by rw [hStepEq]; exact ⟨Or.inl ⟨rfl, by rw [hsE]; rfl⟩, hEmptyInv, by rw [hsE]; exact hReqId,
+      llmShmUnchanged_of_readBytes hinv hEmptyInv (fun _ _ => by rw [hsE]; rfl), by rw [hsE]; rfl, by rw [hsE], rfl⟩)
+  · have hCntNe0 : BitVec.ofNat 64 items.length ≠ 0#64 := fun h => hEmpty <| by
+      have h1 := congrArg BitVec.toNat h; rwa [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at h1
+    have hIsEmptyF : items.isEmpty = false := by cases items with | nil => simp at hEmpty | cons _ _ => rfl
+    refine ls_cbz_false 294 (.gpr 25#5) 0x30c#64 (by simp [hrun]) rfl hcode (by simp [readReg64_writeReg64_gpr, hCntZE, hCntNe0]) ?_
     apply srv_with_state; intro s0 hs0
-    -- Phase 1: clear seenSlots & validate slots/distinctness (295..318)
     refine dec_batch_val_slots_phase hLenLe hinv (by rw [hs0]; simp [hrun]) (by rw [hs0]; rfl)
       (by rw [hs0]; rfl) (by rw [hs0]; rfl) (by rw [hs0])
-      (by rw [hs0]; simp [readReg64_writeReg64_gpr])
-      (by rw [hs0]; simp [readReg64_writeReg64_gpr, hCntZE])
+      (by rw [hs0]; simp [readReg64_writeReg64_gpr]) (by rw [hs0]; simp [readReg64_writeReg64_gpr, hCntZE])
       (fun r hr1 hr2 hr25 => by
-        have hne9 : r ≠ 9#5 := by intro h; subst h; simp at hr1
-        have hne31 : r ≠ 31#5 := by intro h; subst h; simp at hr2
-        rw [hs0]; simp [readReg64_writeReg64_gpr, beq_false_of_ne hne31, beq_false_of_ne hr25, beq_false_of_ne hne9])
+        rw [hs0]; simp [readReg64_writeReg64_gpr, beq_false_of_ne (show r ≠ 31#5 from fun h => by subst h; simp at hr2),
+          beq_false_of_ne hr25, beq_false_of_ne (show r ≠ 9#5 from fun h => by subst h; simp at hr1)])
       hReqId hReqItems ?_
     intro s2 h2_inv hOut2 h2_shmUnch h2_reqId h2os h2dev h2_x9 h2_x25 h2_items hPass1
     have hAnyEq : items.any (fun it => decide (it.kvSlot.toNat ≥ spec.maxSlots) || (σ.getSlot? it.kvSlot.toNat).isNone) =
         items.any (fun it => decide (it.kvSlot.toNat ≥ spec.maxSlots)) := by
-      congr 1; funext it
-      by_cases hge : it.kvSlot.toNat ≥ spec.maxSlots
+      congr 1; funext it; by_cases hge : it.kvSlot.toNat ≥ spec.maxSlots
       · simp [hge]
-      · have hlt : it.kvSlot.toNat < spec.maxSlots := by omega
-        have hget : (σ.getSlot? it.kvSlot.toNat).isNone = false := by
-          unfold LlmServerState.getSlot?; rw [Array.getElem?_eq_getElem (hinv.slotsSize.symm ▸ hlt)]; rfl
+      · have hget : (σ.getSlot? it.kvSlot.toNat).isNone = false := by
+          unfold LlmServerState.getSlot?; rw [Array.getElem?_eq_getElem (hinv.slotsSize.symm ▸ (by omega : it.kvSlot.toNat < spec.maxSlots))]; rfl
         simp [hge, hget]
     cases hP1 : (items.any (fun it => decide (it.kvSlot.toNat ≥ spec.maxSlots))) || !hasDistinctDecodeSlots items with
     | true =>
@@ -1066,14 +889,7 @@ theorem llm_handle_decode_body_spec {spec buf srv} {P : CompiledLlmPlan spec buf
           (fun _ hp => by simp at hp)
           (fun j hj _ off hoff => by
             rw [h3b_mem]
-            have hTotLe := (P.L.shmLayout_eq ▸ P.shmWf).2.2.2.2.2.2.1
-            have hNumSlots : P.L.bundle.shmLayout.numSlots = spec.maxSlots := by rw [← P.L.shmLayout_eq, P.shmEqSpec]; rfl
-            rw [hNumSlots] at hTotLe
-            have hjFit : j * P.L.bundle.shmLayout.slotStride + off < P.L.bundle.shmLayout.totalSize := by
-              have h1 : (j + 1) * P.L.bundle.shmLayout.slotStride ≤ spec.maxSlots * P.L.bundle.shmLayout.slotStride :=
-                Nat.mul_le_mul_right _ (by omega)
-              rw [Nat.add_mul, Nat.one_mul] at h1; omega
-            exact hOut2 _ fun k hk => (llmBss_addr_ne_shm hshm (by omega) hjFit).symm) ?_
+            exact hOut2 _ fun k hk => (llmBss_addr_ne_shm hshm (by omega) (dec_shmSlotOff_lt_total P hj hoff)).symm) ?_
         intro σFin toksFin execsFin s4 tr4 hRunBatch hToksLen h4_inv h4pc h4_x25 h4_reqUnch h4_respToks
           h4_wr h4_unt h4os' h4dev' h4ex h4op h4ld h4cl
         simp only [List.drop_zero, Nat.add_zero] at hRunBatch h4ex

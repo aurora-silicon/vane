@@ -3,6 +3,7 @@ module
 import Vane.Proofs.Elf.Server.Rodata
 import Vane.Proofs.Elf.Server.LoadLoop
 import all Vane.Proofs.Elf.Llm.StepRules
+import Vane.Proofs.Elf.Core.VaneSep.StructPack
 public import Vane.Proofs.Elf.Llm.LeafLoopsMem
 public import Vane.Proofs.Elf.Llm.Loader
 public import Vane.Proofs.Elf.Llm.PlanRodata
@@ -45,6 +46,7 @@ open Vane.Proofs.Elf.LlmPlan
 open Vane.Proofs.Elf.LlmLeafLoops
 open Vane.Proofs.Elf.LlmHostPack
 open Vane.Proofs.Elf.LlmInv
+open Vane.Proofs.Elf.Core.VaneSep
 
 -- ============================================================================
 -- 4. Load-Loop Memory Helpers (`writeH16LoadExtSurfaceInfo`, `progTable`, `secScratch`)
@@ -146,50 +148,6 @@ theorem llmReadLoadSections_from_weights {spec buf srv} {L : CompiledLlmLayout s
       hFind vh.sections.procedure p.procRelOff p.procSize SECTION_PROCEDURE hpb.hProcSz hpb.hProcV hpb.hProcAt _ rfl,
       hFind vh.sections.textProperties p.tpropRelOff p.tpropSize SECTION_TEXT_PROPERTIES hpb.hTpropSz hpb.hTpropV hpb.hTpropAt _ rfl]
 
-private theorem llmWriteOneSection_props (m : Arm64.Memory) (secAddr : BitVec 64)
-    (kind sz : Nat) (ptr : BitVec 64)
-    (hcw : m.canWrite secAddr 16 = true) :
-    let m1 := m.write32 secAddr (BitVec.ofNat 32 kind)
-    let m2 := m1.write32 (secAddr + 4#64) (BitVec.ofNat 32 sz)
-    let m3 := m2.write64 (secAddr + 8#64) ptr
-    MemFramePreserved m m3 ∧
-    readH16Section m3 secAddr = { kind := BitVec.ofNat 32 kind, size := BitVec.ofNat 32 sz, dataPtr := ptr } ∧
-    ∀ a, (∀ k < 16, a ≠ secAddr + BitVec.ofNat 64 k) → m3.read8 a = m.read8 a := by
-  have hcw0 : m.canWrite secAddr 4 = true := by simpa using canWrite_subrange hcw (off := 0) (sub := 4) (by omega)
-  have hf1 := memFramePreserved_write32 (BitVec.ofNat 32 kind) hcw0
-  have hcw4 := hf1.canWrite (canWrite_subrange hcw (off := 4) (sub := 4) (by omega))
-  have hf2 := memFramePreserved_write32 (BitVec.ofNat 32 sz) hcw4
-  have hcw8 := (hf1.trans hf2).canWrite (canWrite_subrange hcw (off := 8) (sub := 8) (by omega))
-  have hf3 := memFramePreserved_write64 ptr hcw8
-  have hAddrDisj : ∀ o1 l1 o2 l2, o1 + l1 ≤ 16 → o2 + l2 ≤ 16 → (o1 + l1 ≤ o2 ∨ o2 + l2 ≤ o1) →
-      ∀ k1 < l1, ∀ k2 < l2, secAddr + BitVec.ofNat 64 o1 + BitVec.ofNat 64 k1 ≠ secAddr + BitVec.ofNat 64 o2 + BitVec.ofNat 64 k2 := by
-    intro o1 l1 o2 l2 h1 h2 hd k1 hk1 k2 hk2 heq
-    rw [BitVec.add_assoc, bv64_add_ofNat, BitVec.add_assoc, bv64_add_ofNat] at heq
-    have hsub := congrArg (fun x => (x - secAddr).toNat) heq
-    simp only [BitVec.add_comm secAddr, BitVec.add_sub_cancel, BitVec.toNat_ofNat,
-      Nat.mod_eq_of_lt (show o1 + k1 < 2 ^ 64 by omega),
-      Nat.mod_eq_of_lt (show o2 + k2 < 2 ^ 64 by omega)] at hsub
-    rcases hd with h | h <;> omega
-  refine ⟨(hf1.trans hf2).trans hf3, ?_, fun a ha => ?_⟩
-  · unfold readH16Section
-    have r0 : (((m.write32 secAddr (BitVec.ofNat 32 kind)).write32 (secAddr + 4#64) (BitVec.ofNat 32 sz)).write64 (secAddr + 8#64) ptr).read32 secAddr =
-        BitVec.ofNat 32 kind := by
-      rw [read32_eq_of_read8 (m2 := m.write32 secAddr (BitVec.ofNat 32 kind)) fun k hk => by
-        rw [read8_write64_ne _ _ fun j hj => by simpa using hAddrDisj 0 4 8 8 (by omega) (by omega) (Or.inl (by omega)) k hk j hj,
-            read8_write32_ne _ _ fun j hj => by simpa using hAddrDisj 0 4 4 4 (by omega) (by omega) (Or.inl (by omega)) k hk j hj]]
-      exact read32_write32_self _ _ _
-    have r4 : (((m.write32 secAddr (BitVec.ofNat 32 kind)).write32 (secAddr + 4#64) (BitVec.ofNat 32 sz)).write64 (secAddr + 8#64) ptr).read32 (secAddr + 4#64) =
-        BitVec.ofNat 32 sz := by
-      rw [read32_eq_of_read8 (m2 := (m.write32 secAddr (BitVec.ofNat 32 kind)).write32 (secAddr + 4#64) (BitVec.ofNat 32 sz)) fun k hk =>
-        read8_write64_ne _ _ fun j hj => hAddrDisj 4 4 8 8 (by omega) (by omega) (Or.inl (by omega)) k hk j hj]
-      exact read32_write32_self _ _ _
-    have r8 : (((m.write32 secAddr (BitVec.ofNat 32 kind)).write32 (secAddr + 4#64) (BitVec.ofNat 32 sz)).write64 (secAddr + 8#64) ptr).read64 (secAddr + 8#64) = ptr :=
-      read64_write64_self _ _ _
-    simp only [r0, r4, r8]
-  · rw [read8_write64_ne _ _ fun j hj => by rw [BitVec.add_assoc, show (8#64 : BitVec 64) = BitVec.ofNat 64 8 from rfl, bv64_add_ofNat]; exact ha (8 + j) (by omega),
-        read8_write32_ne _ _ fun j hj => by rw [BitVec.add_assoc, show (4#64 : BitVec 64) = BitVec.ofNat 64 4 from rfl, bv64_add_ofNat]; exact ha (4 + j) (by omega),
-        read8_write32_ne _ _ fun j hj => ha j (by omega)]
-
 -- ============================================================================
 -- 5. Startup Load Loop (`pcAt 20 → 85`)
 -- ============================================================================
@@ -281,14 +239,6 @@ private theorem llm_build_one_section {target : TaskStream.Target} {spec buf srv
     (hcw : s.cpu.mem.canWrite (secAddr + BitVec.ofNat 64 (16 * slot)) 16 = true)
     (hSzFr : FrozenRead64 s.cpu.mem (llmRodataAddr (P.L.progTableOff + 80 * loaded) + szOff) (BitVec.ofNat 64 sz))
     (hRelFr : FrozenRead64 s.cpu.mem (llmRodataAddr (P.L.progTableOff + 80 * loaded) + relOff) (BitVec.ofNat 64 rel))
-    (hImmK : immKind.zeroExtend 64 <<< 0 = BitVec.ofNat 64 kind)
-    (h0lt : idx0 < LLM_START_INSTR_COUNT) (h0e : asmInstrToArm64 (llmServerStartInstrAt idx0) = .moveWide .W64 .MOVZ .x10 immKind 0)
-    (h1lt : idx0 + 1 < LLM_START_INSTR_COUNT) (h1e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 1)) = .str .W32 .x10 (.Offset .x9 (BitVec.ofNat 64 (16 * slot))))
-    (h2lt : idx0 + 2 < LLM_START_INSTR_COUNT) (h2e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 2)) = .ldr .W64 .X64 false .x10 (.Offset (.gpr 25#5) szOff))
-    (h3lt : idx0 + 3 < LLM_START_INSTR_COUNT) (h3e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 3)) = .str .W32 .x10 (.Offset .x9 (BitVec.ofNat 64 (16 * slot) + 4#64)))
-    (h4lt : idx0 + 4 < LLM_START_INSTR_COUNT) (h4e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 4)) = .ldr .W64 .X64 false .x10 (.Offset (.gpr 25#5) relOff))
-    (h5lt : idx0 + 5 < LLM_START_INSTR_COUNT) (h5e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 5)) = .addSubShift .W64 .ADD .x10 .x10 (.gpr 22#5) .LSL 0)
-    (h6lt : idx0 + 6 < LLM_START_INSTR_COUNT) (h6e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 6)) = .str .X64 .x10 (.Offset .x9 (BitVec.ofNat 64 (16 * slot) + 8#64)))
     (hcont : ∀ s',
       s'.cpu.status = .Running →
       s'.cpu.pc = pcAt (idx0 + 7) →
@@ -301,13 +251,21 @@ private theorem llm_build_one_section {target : TaskStream.Target} {spec buf srv
         { kind := BitVec.ofNat 32 kind, size := BitVec.ofNat 32 sz, dataPtr := wBase + BitVec.ofNat 64 rel } →
       (∀ a, (∀ k < 16, a ≠ secAddr + BitVec.ofNat 64 (16 * slot) + BitVec.ofNat 64 k) →
         s'.cpu.mem.read8 a = s.cpu.mem.read8 a) →
-      VaneServerStepReachesTrace target done s' tr) :
+      VaneServerStepReachesTrace target done s' tr)
+    (hImmK : immKind.zeroExtend 64 <<< 0 = BitVec.ofNat 64 kind := by decide)
+    (h0lt : idx0 < LLM_START_INSTR_COUNT := by decide) (h0e : asmInstrToArm64 (llmServerStartInstrAt idx0) = .moveWide .W64 .MOVZ .x10 immKind 0 := by rfl)
+    (h1lt : idx0 + 1 < LLM_START_INSTR_COUNT := by decide) (h1e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 1)) = .str .W32 .x10 (.Offset .x9 (BitVec.ofNat 64 (16 * slot))) := by rfl)
+    (h2lt : idx0 + 2 < LLM_START_INSTR_COUNT := by decide) (h2e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 2)) = .ldr .W64 .X64 false .x10 (.Offset (.gpr 25#5) szOff) := by rfl)
+    (h3lt : idx0 + 3 < LLM_START_INSTR_COUNT := by decide) (h3e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 3)) = .str .W32 .x10 (.Offset .x9 (BitVec.ofNat 64 (16 * slot) + 4#64)) := by rfl)
+    (h4lt : idx0 + 4 < LLM_START_INSTR_COUNT := by decide) (h4e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 4)) = .ldr .W64 .X64 false .x10 (.Offset (.gpr 25#5) relOff) := by rfl)
+    (h5lt : idx0 + 5 < LLM_START_INSTR_COUNT := by decide) (h5e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 5)) = .addSubShift .W64 .ADD .x10 .x10 (.gpr 22#5) .LSL 0 := by rfl)
+    (h6lt : idx0 + 6 < LLM_START_INSTR_COUNT := by decide) (h6e : asmInstrToArm64 (llmServerStartInstrAt (idx0 + 6)) = .str .X64 .x10 (.Offset .x9 (BitVec.ofNat 64 (16 * slot) + 8#64)) := by rfl) :
     VaneServerStepReachesTrace target done s tr := by
   let dst := secAddr + BitVec.ofNat 64 (16 * slot)
   have hcode := hmem.codeLoaded
   have hTrunc : ∀ n : Nat, (BitVec.ofNat 64 n).truncate 32 = BitVec.ofNat 32 n := fun n => by
     apply BitVec.eq_of_toNat_eq; simp [BitVec.truncate]
-  obtain ⟨hfAll, hRead, hOut⟩ := llmWriteOneSection_props s.cpu.mem dst kind sz (wBase + BitVec.ofNat 64 rel) hcw
+  obtain ⟨hfAll, hRead, hOut⟩ := packH16Section_mem s.cpu.mem dst (BitVec.ofNat 32 kind) (BitVec.ofNat 32 sz) (wBase + BitVec.ofNat 64 rel) hcw
   have hcw0 : s.cpu.mem.canWrite dst 4 = true := by simpa using canWrite_subrange hcw (off := 0) (sub := 4) (by omega)
   refine ls_movz idx0 .x10 immKind 0 (BitVec.ofNat 64 kind) hrun hpc hcode ?_ h0lt h0e hImmK
   refine ls_str32 (idx0 + 1) .x10 .x9 (BitVec.ofNat 64 (16 * slot)) dst (BitVec.ofNat 32 kind)
@@ -396,8 +354,6 @@ theorem llm_build_4_sections {target : TaskStream.Target} {spec buf srv}
   have hLoadArgsEnd : P.L.bundle.bss.loadArgsOff + 448 ≤ P.L.seg1MemSz := by
     have h1 := hB.region_le_total .loadArgsBlock; dsimp only [LlmBssBounds.regionRange] at h1; omega
   have hSecAdd : llmBssAddr P.L P.L.bundle.bss.loadArgsOff + 256#64 = secAddr := llmBssAddr_add P.L _ 256
-  have hSecOff : ∀ k : Nat, secAddr + BitVec.ofNat 64 k = llmBssAddr P.L (P.L.bundle.bss.loadArgsOff + 256 + k) :=
-    fun k => llmBssAddr_add P.L _ k
   have hcwSec : s.cpu.mem.canWrite secAddr 64 = true := hmem.canWrite_bss (by omega)
   have hSeg0Len : srv.elfBytes.length = P.L.seg0Len := by rw [P.L.elfBytes_eq, baBytes_length, P.L.buf_size]
   have hPtEnd : P.L.progTableOff + 80 * loaded + 80 ≤ P.L.seg0Len := by
@@ -420,98 +376,61 @@ theorem llm_build_4_sections {target : TaskStream.Target} {spec buf srv}
   have hFr56 := hPtFr 56 p.procSize (by omega) hpt.2.2.2.2.2.2.2.1
   have hFr64 := hPtFr 64 p.tpropRelOff (by omega) hpt.2.2.2.2.2.2.2.2.1
   have hFr72 := hPtFr 72 p.tpropSize (by omega) hpt.2.2.2.2.2.2.2.2.2
-  have hcode := hmem.codeLoaded
-  refine ls_addImm 38 .x9 (.gpr 23#5) 256#12 false secAddr hrun hpc hcode (by simp [hx23, hSecAdd]) ?_
-  -- Section 0 (39..45)
-  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr)
-    (idx0 := 39) (kind := 1) (sz := p.genSize) (rel := p.genRelOff)
+  refine ls_addImm 38 .x9 (.gpr 23#5) 256#12 false secAddr hrun hpc hmem.codeLoaded (by simp [hx23, hSecAdd]) ?_
+  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr) (idx0 := 39) (kind := 1) (sz := p.genSize) (rel := p.genRelOff)
     (loaded := loaded) (slot := 0) (szOff := 24#64) (relOff := 16#64) (immKind := 1#16)
     (by simp [hrun]) rfl hmem (by simp [readReg64_writeReg64_gpr])
     (by simp [readReg64_writeReg64_gpr, hx22]) (by simp [readReg64_writeReg64_gpr, hx25])
-    (canWrite_subrange hcwSec (off := 0) (sub := 16) (by omega)) hFr24 hFr16
-    (by decide)
-    (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl ?_
+    (canWrite_subrange hcwSec (off := 0) (sub := 16) (by omega)) hFr24 hFr16 ?_
   intro s0 h0_run h0_pc hf0 h0_os h0_dev h0_x9 h0_reg h0_r0 h0_out
-  have h0_mem := llmMemOk_of_frame hmem hf0
   have h0_x22 : s0.cpu.readReg64 (.gpr 22#5) = wBase := by rw [h0_reg 22#5 (by decide) (by decide)]; simp [readReg64_writeReg64_gpr, hx22]
   have h0_x25 : s0.cpu.readReg64 (.gpr 25#5) = llmRodataAddr (P.L.progTableOff + 80 * loaded) := by rw [h0_reg 25#5 (by decide) (by decide)]; simp [readReg64_writeReg64_gpr, hx25]
-  -- Section 1 (46..52)
-  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr)
-    (idx0 := 46) (kind := 2) (sz := p.opSize) (rel := p.opRelOff)
+  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr) (idx0 := 46) (kind := 2) (sz := p.opSize) (rel := p.opRelOff)
     (loaded := loaded) (slot := 1) (szOff := 40#64) (relOff := 32#64) (immKind := 2#16)
-    h0_run h0_pc h0_mem h0_x9 h0_x22 h0_x25
-    (hf0.canWrite (canWrite_subrange hcwSec (off := 16) (sub := 16) (by omega)))
-    (hFr40.of_frame hf0) (hFr32.of_frame hf0)
-    (by decide)
-    (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl ?_
+    h0_run h0_pc (llmMemOk_of_frame hmem hf0) h0_x9 h0_x22 h0_x25
+    (hf0.canWrite (canWrite_subrange hcwSec (off := 16) (sub := 16) (by omega))) (hFr40.of_frame hf0) (hFr32.of_frame hf0) ?_
   intro s1 h1_run h1_pc hf1 h1_os h1_dev h1_x9 h1_reg h1_r1 h1_out
   have hf01 := hf0.trans hf1
-  have h1_mem := llmMemOk_of_frame hmem hf01
   have h1_x22 : s1.cpu.readReg64 (.gpr 22#5) = wBase := by rw [h1_reg 22#5 (by decide) (by decide), h0_x22]
   have h1_x25 : s1.cpu.readReg64 (.gpr 25#5) = llmRodataAddr (P.L.progTableOff + 80 * loaded) := by rw [h1_reg 25#5 (by decide) (by decide), h0_x25]
-  -- Section 2 (53..59)
-  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr)
-    (idx0 := 53) (kind := 3) (sz := p.procSize) (rel := p.procRelOff)
+  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr) (idx0 := 53) (kind := 3) (sz := p.procSize) (rel := p.procRelOff)
     (loaded := loaded) (slot := 2) (szOff := 56#64) (relOff := 48#64) (immKind := 3#16)
-    h1_run h1_pc h1_mem h1_x9 h1_x22 h1_x25
-    (hf01.canWrite (canWrite_subrange hcwSec (off := 32) (sub := 16) (by omega)))
-    (hFr56.of_frame hf01) (hFr48.of_frame hf01)
-    (by decide)
-    (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl ?_
+    h1_run h1_pc (llmMemOk_of_frame hmem hf01) h1_x9 h1_x22 h1_x25
+    (hf01.canWrite (canWrite_subrange hcwSec (off := 32) (sub := 16) (by omega))) (hFr56.of_frame hf01) (hFr48.of_frame hf01) ?_
   intro s2 h2_run h2_pc hf2 h2_os h2_dev h2_x9 h2_reg h2_r2 h2_out
   have hf02 := hf01.trans hf2
-  have h2_mem := llmMemOk_of_frame hmem hf02
-  have h2_x22 : s2.cpu.readReg64 (.gpr 22#5) = wBase := by rw [h2_reg 22#5 (by decide) (by decide), h1_x22]
-  have h2_x25 : s2.cpu.readReg64 (.gpr 25#5) = llmRodataAddr (P.L.progTableOff + 80 * loaded) := by rw [h2_reg 25#5 (by decide) (by decide), h1_x25]
-  -- Section 3 (60..66)
-  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr)
-    (idx0 := 60) (kind := 4) (sz := p.tpropSize) (rel := p.tpropRelOff)
+  refine llm_build_one_section (wBase := wBase) (secAddr := secAddr) (idx0 := 60) (kind := 4) (sz := p.tpropSize) (rel := p.tpropRelOff)
     (loaded := loaded) (slot := 3) (szOff := 72#64) (relOff := 64#64) (immKind := 4#16)
-    h2_run h2_pc h2_mem h2_x9 h2_x22 h2_x25
-    (hf02.canWrite (canWrite_subrange hcwSec (off := 48) (sub := 16) (by omega)))
-    (hFr72.of_frame hf02) (hFr64.of_frame hf02)
-    (by decide)
-    (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl (by decide) rfl ?_
+    h2_run h2_pc (llmMemOk_of_frame hmem hf02) h2_x9 (by rw [h2_reg 22#5 (by decide) (by decide), h1_x22])
+    (by rw [h2_reg 25#5 (by decide) (by decide), h1_x25])
+    (hf02.canWrite (canWrite_subrange hcwSec (off := 48) (sub := 16) (by omega))) (hFr72.of_frame hf02) (hFr64.of_frame hf02) ?_
   intro s3 h3_run h3_pc hf3 h3_os h3_dev h3_x9 h3_reg h3_r3 h3_out
   have hNeSec : ∀ i1 i2, i1 < 4 → i2 < 4 → i1 ≠ i2 → ∀ k1 < 16, ∀ k2 < 16,
       secAddr + BitVec.ofNat 64 (16 * i1) + BitVec.ofNat 64 k1 ≠ secAddr + BitVec.ofNat 64 (16 * i2) + BitVec.ofNat 64 k2 := by
     intro i1 i2 hi1 hi2 hne k1 hk1 k2 hk2
-    rw [BitVec.add_assoc, bv64_add_ofNat, hSecOff, BitVec.add_assoc, bv64_add_ofNat, hSecOff]
-    have hd : BssRangesDisjoint (P.L.bundle.bss.loadArgsOff + 256 + 16 * i1) 16 (P.L.bundle.bss.loadArgsOff + 256 + 16 * i2) 16 := by
-      unfold BssRangesDisjoint
-      rcases Nat.lt_or_gt_of_ne hne with h | h
-      · exact Or.inl (by omega)
-      · exact Or.inr (by omega)
-    have hEq1 : P.L.bundle.bss.loadArgsOff + 256 + (16 * i1 + k1) = (P.L.bundle.bss.loadArgsOff + 256 + 16 * i1) + k1 := by omega
-    have hEq2 : P.L.bundle.bss.loadArgsOff + 256 + (16 * i2 + k2) = (P.L.bundle.bss.loadArgsOff + 256 + 16 * i2) + k2 := by omega
-    rw [hEq1, hEq2]
-    exact llmBss_addr_ne_of_disj P.L (by omega) (by omega) hd hk1 hk2
+    rw [BitVec.add_assoc, bv64_add_ofNat, BitVec.add_assoc, bv64_add_ofNat]
+    exact bv64_add_ne_of_lt (by omega) (by omega) (by omega)
   refine hcont s3 h3_run h3_pc (hf02.trans hf3)
-    (h3_os.trans (h2_os.trans (h1_os.trans h0_os)))
-    (h3_dev.trans (h2_dev.trans (h1_dev.trans h0_dev)))
-    h3_x9 ?_ ?_ ?_ ?_ h3_r3 ?_
-  · intro r hr1 hr2
-    rw [h3_reg r hr1 hr2, h2_reg r hr1 hr2, h1_reg r hr1 hr2, h0_reg r hr1 hr2]
-    have hne9 : r ≠ 9#5 := fun h => by subst h; simp at hr1
-    have hne31 : r ≠ 31#5 := fun h => by subst h; simp at hr2
-    simp [readReg64_writeReg64_gpr, beq_false_of_ne hne9, beq_false_of_ne hne31]
-  · rw [readH16Section_eq_of_read8 (m2 := s0.cpu.mem) fun k hk => by
-      rw [h3_out _ fun j hj => by simpa using hNeSec 0 3 (by omega) (by omega) (by omega) k hk j hj,
-          h2_out _ fun j hj => by simpa using hNeSec 0 2 (by omega) (by omega) (by omega) k hk j hj,
-          h1_out _ fun j hj => by simpa using hNeSec 0 1 (by omega) (by omega) (by omega) k hk j hj]]
-    simpa using h0_r0
-  · rw [readH16Section_eq_of_read8 (m2 := s1.cpu.mem) fun k hk => by
-      rw [h3_out _ fun j hj => hNeSec 1 3 (by omega) (by omega) (by omega) k hk j hj,
-          h2_out _ fun j hj => hNeSec 1 2 (by omega) (by omega) (by omega) k hk j hj]]
-    exact h1_r1
-  · rw [readH16Section_eq_of_read8 (m2 := s2.cpu.mem) fun k hk => h3_out _ fun j hj => hNeSec 2 3 (by omega) (by omega) (by omega) k hk j hj]
-    exact h2_r2
-  · intro a ha
-    rw [h3_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (48 + k) (by omega),
-        h2_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (32 + k) (by omega),
-        h1_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (16 + k) (by omega),
-        h0_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; simpa [secAddr] using ha k (by omega)]
-    rfl
+    (h3_os.trans (h2_os.trans (h1_os.trans h0_os))) (h3_dev.trans (h2_dev.trans (h1_dev.trans h0_dev)))
+    h3_x9 (fun r hr1 hr2 => by
+      rw [h3_reg r hr1 hr2, h2_reg r hr1 hr2, h1_reg r hr1 hr2, h0_reg r hr1 hr2]
+      simp [readReg64_writeReg64_gpr, beq_false_of_ne (show r ≠ 9#5 from fun h => by subst h; simp at hr1),
+            beq_false_of_ne (show r ≠ 31#5 from fun h => by subst h; simp at hr2)])
+    (by rw [readH16Section_eq_of_read8 (m2 := s0.cpu.mem) fun k hk => by
+          rw [h3_out _ fun j hj => by simpa using hNeSec 0 3 (by omega) (by omega) (by omega) k hk j hj,
+              h2_out _ fun j hj => by simpa using hNeSec 0 2 (by omega) (by omega) (by omega) k hk j hj,
+              h1_out _ fun j hj => by simpa using hNeSec 0 1 (by omega) (by omega) (by omega) k hk j hj]]
+        simpa using h0_r0)
+    (by rw [readH16Section_eq_of_read8 (m2 := s1.cpu.mem) fun k hk => by
+          rw [h3_out _ fun j hj => hNeSec 1 3 (by omega) (by omega) (by omega) k hk j hj,
+              h2_out _ fun j hj => hNeSec 1 2 (by omega) (by omega) (by omega) k hk j hj]]; exact h1_r1)
+    (by rw [readH16Section_eq_of_read8 (m2 := s2.cpu.mem) fun k hk => h3_out _ fun j hj => hNeSec 2 3 (by omega) (by omega) (by omega) k hk j hj]; exact h2_r2)
+    h3_r3
+    (fun a ha => by
+      rw [h3_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (48 + k) (by omega),
+          h2_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (32 + k) (by omega),
+          h1_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; exact ha (16 + k) (by omega),
+          h0_out a fun k hk => by rw [BitVec.add_assoc, bv64_add_ofNat]; simpa [secAddr] using ha k (by omega)]; rfl)
 
 
 end Vane.Proofs.Elf.LlmStartupShutdown
