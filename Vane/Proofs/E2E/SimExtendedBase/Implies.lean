@@ -28,34 +28,6 @@ open Vane.Proofs.ProofHelpers
 -- 1. Lightweight root-only `Except` / `have` / `ite` peelers
 -- ============================================================================
 
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
-    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
-
-private theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
-    (throw e >>= k) = .ok r → P :=
-  fun h => nomatch h
-
-private theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : c = false → k () = .ok r → P) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  cases c with | true => exact except_throw_cps | false => exact hk rfl
-
-private theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : ¬p → k () = .ok r → P) :
-    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  intro h
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; cases h
-  · rw [ite_eq_right hp] at h; exact hk hp h
-
-private theorem except_bind_cps {ε α β : Type} {m : Except ε α}
-    {k : α → Except ε β} {r : β} {P : Prop}
-    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
-    (m >>= k) = .ok r → P := by
-  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
-
 private theorem except_map_cps {ε α β : Type} {m : Except ε α} {f : α → β} {r : β} {P : Prop}
     (hk : ∀ a, m = .ok a → f a = r → P) :
     (f <$> m) = .ok r → P := by
@@ -82,7 +54,7 @@ private theorem evalOnnxSoftmax_out {opset : Int} {env env' : OnnxValEnv} {nd : 
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h5 => ?_; try dsimp -zetaHave only at h5
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h5
@@ -101,7 +73,7 @@ private theorem evalOnnxLayerNorm_out {opset : Int} {env env' : OnnxValEnv} {nd 
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h5 => ?_; try dsimp -zetaHave only at h5
   have hOut := bool_or_bne_out1 hIO
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
@@ -141,7 +113,7 @@ private theorem evalOnnxRmsNorm_out {opset : Int} {env env' : OnnxValEnv} {nd : 
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h5 => ?_; try dsimp -zetaHave only at h5
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h5
@@ -162,7 +134,7 @@ private theorem evalOnnxPool_out {name : String} {kind : Pool.PoolKind} {env env
     (h : evalOnnxPool name kind env nd = .ok env') : SingleOutPost env env' nd := by
   unfold evalOnnxPool at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h3 => ?_; try dsimp -zetaHave only at h3
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h3
@@ -178,7 +150,7 @@ private theorem evalOnnxTranspose_out {env env' : OnnxValEnv} {nd : OnnxNode}
   unfold evalOnnxTranspose at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h4 => ?_; try dsimp -zetaHave only at h4
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h4
@@ -194,7 +166,7 @@ private theorem evalOnnxSigmoid_out {env env' : OnnxValEnv} {nd : OnnxNode}
   unfold evalOnnxSigmoid at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   have hOut := bool_or_bne_out1 hIO
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
@@ -213,7 +185,7 @@ private theorem evalOnnxTanh_out {opset : Int} {env env' : OnnxValEnv} {nd : Onn
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -226,7 +198,7 @@ private theorem evalOnnxHardSigmoid_out {env env' : OnnxValEnv} {nd : OnnxNode}
   unfold evalOnnxHardSigmoid at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -242,7 +214,7 @@ private theorem evalOnnxHardSwish_out {env env' : OnnxValEnv} {nd : OnnxNode}
   unfold evalOnnxHardSwish at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -261,7 +233,7 @@ private theorem evalOnnxGelu_out {opset : Int} {env env' : OnnxValEnv} {nd : Onn
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -274,7 +246,7 @@ private theorem evalOnnxReciprocal_out {env env' : OnnxValEnv} {nd : OnnxNode}
   unfold evalOnnxReciprocal at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -287,7 +259,7 @@ private theorem evalOnnxSqrt_out {env env' : OnnxValEnv} {nd : OnnxNode}
   unfold evalOnnxSqrt at h; revert h
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -301,7 +273,7 @@ private theorem evalOnnxNeg_out {opset : Int} {env env' : OnnxValEnv} {nd : Onnx
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
   cases hX : onnxValEnvLookup env nd.inputs[0]! with
   | none => simp [hX] at h8
@@ -416,7 +388,7 @@ private theorem evalOnnxNode_dequantize_implies {opset fp16 q i64 i64' deq deq' 
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (except_ite_throw_jp fun hNe => ?_); try dsimp -zetaHave only
+  refine have_elim_cps (except_ite_throw_jp fun hNe => ?_); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hNotDup _ => ?_
   have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1
@@ -483,7 +455,7 @@ private theorem evalOnnxNode_cast_implies {opset fp16 q i64 i64' deq deq' env en
   have hCastUnf := hCast; unfold evalOnnxCastQuantToInt64 at hCastUnf; revert hCastUnf
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ hTo => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hNotDup h9 => ?_; try dsimp -zetaHave only at h9
   have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1.1
@@ -523,7 +495,7 @@ private theorem evalOnnxNode_gather_implies {opset fp16 q i64 i64' deq deq' env 
   have hGUnf := hG; unfold evalOnnxGatherPal at hGUnf; revert hGUnf
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hNotDup h8 => ?_; try dsimp -zetaHave only at h8
   have hNotEnv : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hNotDup; exact hNotDup.1.1.1
@@ -662,7 +634,7 @@ private theorem evalOnnxNode_concat_implies {opset fp16 q i64 i64' deq deq' env 
   have hCUnf := hC; unfold evalOnnxConcat at hCUnf; revert hCUnf
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (except_ite_throw_jp fun hNe => ?_); try dsimp -zetaHave only
+  refine have_elim_cps (except_ite_throw_jp fun hNe => ?_); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun ts hLu h9 => ?_; try dsimp -zetaHave only at h9
   have hNotI64 : (onnxInt64EnvLookup i64 nd.inputs[0]!).isSome = false := by
@@ -708,7 +680,7 @@ private theorem evalOnnxNode_reshape_implies {opset fp16 q i64 i64' deq deq' env
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
   have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hND; exact hND.1
@@ -742,7 +714,7 @@ private theorem evalOnnxNode_slice_implies {opset fp16 q i64 i64' deq deq' env e
   refine except_ite_prop_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
   have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hND; exact hND.1
@@ -807,8 +779,8 @@ private theorem evalOnnxNode_split_implies {opset fp16 q i64 i64' deq deq' env e
   cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8b | some x =>
   simp only [hX] at h8b; revert h8b
   refine except_ite_throw_jp fun hRank => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hAxRng => ?_)); try dsimp -zetaHave only
-  refine have_elim (except_ite_throw_jp fun _ h10b => ?_); try dsimp -zetaHave only at h10b
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hAxRng => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (except_ite_throw_jp fun _ h10b => ?_); try dsimp -zetaHave only at h10b
   obtain ⟨hFr, hMemOut⟩ := checkSplitOutputsFresh_implies_state (fp16 := fp16) [] nd.outputs.toList hSpFr
   have hRankOk : (x.shape.length == 0 || !x.shape.all (· > 0)) = false := by
     cases hD : onnxShapeToDims? x.shape with
@@ -857,7 +829,7 @@ private theorem evalOnnxNode_unsqueeze_implies {opset fp16 q i64 i64' deq deq' e
   refine except_ite_prop_throw_jp fun hOp13 => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hAttr0 => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_))); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
   have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hND; exact hND.1
@@ -870,9 +842,9 @@ private theorem evalOnnxNode_unsqueeze_implies {opset fp16 q i64 i64' deq deq' e
   unfold resolveOnnxUnsqueezeShape at hResSh; revert hResSh
   refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hAxNe => ?_; try dsimp -zetaHave only
-  refine have_elim (except_ite_throw_jp fun _ => ?_); try dsimp -zetaHave only
+  refine have_elim_cps (except_ite_throw_jp fun _ => ?_); try dsimp -zetaHave only
   refine except_bind_cps fun sorted hSort => ?_; try dsimp -zetaHave only
-  refine have_elim (except_ite_throw_jp fun _ hR5 => ?_)
+  refine have_elim_cps (except_ite_throw_jp fun _ hR5 => ?_)
   cases hR5
   cases hEr : evalReshape (insertUnitAxesAux 0 sorted (x.shape.length + axSpec.values.size) x.shape).toArray x with
   | none => simp [hEr] at h11
@@ -902,7 +874,7 @@ private theorem evalOnnxNode_squeeze_implies {opset fp16 q i64 i64' deq deq' env
   refine except_ite_prop_throw_jp fun hOp13 => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
   refine except_ite_throw_jp fun hAttr0 => ?_; try dsimp -zetaHave only
-  refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+  refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
   refine except_ite_throw_jp fun hND h9 => ?_; try dsimp -zetaHave only at h9
   have hND' : (onnxValEnvLookup env nd.outputs[0]!).isSome = false := by
     simp only [Bool.or_eq_false_iff] at hND; exact hND.1
@@ -1010,7 +982,7 @@ private theorem evalOnnxNode_implies_extended
   · revert h4
     refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
     refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-    refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+    refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
     refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h8
@@ -1020,7 +992,7 @@ private theorem evalOnnxNode_implies_extended
   · revert h4
     refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
     refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-    refine have_elim (have_elim (have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)))); try dsimp -zetaHave only
+    refine have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)))); try dsimp -zetaHave only
     refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX] at h8
@@ -1029,7 +1001,7 @@ private theorem evalOnnxNode_implies_extended
     cases hMx : onnxValEnvLookup env nd.inputs[2]! with | none => simp [hMx] at h8 | some _ =>
     simp only [hMx] at h8
     split at h8
-    · revert h8; refine have_elim (have_elim (except_bind_cps fun _ _ hP => ?_)); cases hP
+    · revert h8; refine have_elim_cps (have_elim_cps (except_bind_cps fun _ _ hP => ?_)); cases hP
       exact evalOnnxNode_wild_direct ctx ⟨bool_or_bne_out1 hIO, hNe, hND, _, rfl⟩ (by rw [hOp]; decide)
     · cases h8
   · exact evalOnnxNode_binary_implies ctx (Or.inr (Or.inl ⟨hOp, rfl, rfl⟩)) h4
@@ -1053,7 +1025,7 @@ private theorem evalOnnxNode_implies_extended
   · revert h4
     refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
     refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-    refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+    refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
     refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX] at h8
@@ -1076,14 +1048,14 @@ private theorem evalOnnxNode_implies_extended
   · revert h4
     refine except_ite_throw_jp fun hIO => ?_; try dsimp -zetaHave only
     refine except_bind_cps fun _ _ => ?_; try dsimp -zetaHave only
-    refine have_elim (have_elim (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
+    refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hNe => ?_)); try dsimp -zetaHave only
     refine except_ite_throw_jp fun hND h8 => ?_; try dsimp -zetaHave only at h8
     cases hX : onnxValEnvLookup env nd.inputs[0]! with | none => simp [hX] at h8 | some _ =>
     simp only [hX] at h8
     split at h8
     · revert h8
       refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-      refine have_elim (except_ite_throw_jp fun _ h10 => ?_); try dsimp -zetaHave only at h10
+      refine have_elim_cps (except_ite_throw_jp fun _ h10 => ?_); try dsimp -zetaHave only at h10
       split at h10
       · rename_i y _; cases h10
         exact evalOnnxNode_wild_direct ctx ⟨bool_or_bne_out1 hIO, hNe, hND, y, rfl⟩ (by rw [hOp]; decide)
@@ -1142,7 +1114,7 @@ theorem evalOnnxGraph_of_extended {opset : Int} {g : OnnxGraph}
     refine except_bind_cps fun inSpecs hInSpecs => ?_; try dsimp -zetaHave only
     refine except_ite_throw_jp fun hOutsNe => ?_; try dsimp -zetaHave only
     refine except_bind_cps fun envIn hBuildIn => ?_; try dsimp -zetaHave only
-    refine have_elim (have_elim (except_bind_cps fun stF hNodesExt => ?_))
+    refine have_elim_cps (have_elim_cps (except_bind_cps fun stF hNodesExt => ?_))
     refine except_bind_cps fun outList hCollect hPure => ?_
     cases hPure
     simp only [bind, Except.bind, hInSpecs, hOutsNe, Bool.false_eq_true, ↓reduceIte, hBuildIn]
@@ -1168,7 +1140,7 @@ theorem evalOnnxGraph_of_extended {opset : Int} {g : OnnxGraph}
           rw [hF32] at hInSpecs; revert hInSpecs
           refine except_bind_cps fun _ hEq => ?_; cases hEq
           refine except_ite_throw_jp fun _ => ?_; try dsimp -zetaHave only
-          refine have_elim (except_bind_cps fun inL hInAux hInP => ?_)
+          refine have_elim_cps (except_bind_cps fun inL hInAux hInP => ?_)
           cases hInP
           have hNotInSpecs : nm ∉ inL.map (·.name) :=
             extractOnnxInputSpecsAux_disjoint _ _ hInAux nm (by simp [hMemI64])

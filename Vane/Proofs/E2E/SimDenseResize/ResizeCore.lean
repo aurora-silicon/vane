@@ -2,7 +2,7 @@ module
 
 
 import Vane.Proofs.E2E.SimExtendedHelpers.MaterializeCoords
-import Vane.Proofs.E2E.SimDenseResize.StepHelpers
+import Vane.Proofs.E2E.SimViewHelpers.SliceConcat
 public import Vane.Proofs.E2E.SimExtendedHelpers.StateRel
 
 public section
@@ -164,54 +164,23 @@ theorem evalConcat_replicate_4d_ax2 {c f w : Nat}
           (h2 : flatIndex [1, c, 1, w] [0, ci, 0, wi] < shapeProd t.shape),
           y.data ⟨flatIndex [1, c, f, w] [0, ci, fi, wi], h1⟩ =
             t.data ⟨flatIndex [1, c, 1, w] [0, ci, 0, wi], h2⟩ := by
-  have hRepCons : List.replicate f t = t :: List.replicate (f - 1) t := by
-    cases f with | zero => omega | succ k => rfl
-  have hT0Pos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hc, hw]
-  have hN0Pos : 0 < shapeProd t.shape := by rw [hSh]; simp [shapeProd, hc, hw]
-  have hCompat : (List.replicate f t).all (fun x =>
-      x.shape.length == t.shape.length &&
-      x.shape.all (· > 0) &&
-      (List.range t.shape.length).all fun i => i == 2 || x.shape.getD i 0 == t.shape.getD i 0) = true := by
-    simp only [List.all_eq_true, List.mem_replicate]
-    rintro x ⟨_, rfl⟩
-    simp only [beq_self_eq_true, hT0Pos, Bool.true_and, List.all_eq_true, Bool.or_true, implies_true]
+  have hNE : List.replicate f t ≠ [] := by cases f with | zero => omega | succ _ => simp
   have hSum : (List.replicate f t).foldl (fun acc x => acc + x.shape.getD 2 0) 0 = f := by
     have hEq : (List.replicate f t).foldl (fun acc x => acc + x.shape.getD 2 0) 0 =
         (List.replicate f t).foldl (fun acc _ => acc + 1) 0 := by
-      clear hRepCons hT0Pos hN0Pos hCompat
       suffices ∀ n init, (List.replicate n t).foldl (fun acc x => acc + x.shape.getD 2 0) init =
           (List.replicate n t).foldl (fun acc _ => acc + 1) init from this f 0
       intro n; induction n with
       | zero => intro _; rfl
       | succ k ih => intro init; simp only [List.replicate_succ, List.foldl_cons, hSh]; exact ih _
     rw [hEq, foldl_add_const_rsz]; simp
-  have hOutSh : ((List.range t.shape.length).map fun i =>
-      if i == 2 then (List.replicate f t).foldl (fun acc x => acc + x.shape.getD 2 0) 0
-      else t.shape.getD i 0) = [1, c, f, w] := by
-    rw [hSum, hSh]; rfl
-  have hDim1 : t.shape.getD 2 0 = 1 := by rw [hSh]; rfl
-  have hNotGe : decide (2 ≥ t.shape.length) = false := by rw [hSh]; rfl
-  have hRkEq : t.shape.length = 4 := by rw [hSh]; rfl
-  unfold evalConcat
-  rw [hRepCons]; dsimp only; rw [← hRepCons]
-  simp only [hNotGe, hT0Pos, hCompat, Bool.not_true, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
-    dite_eq_left hN0Pos]
-  refine ⟨_, rfl, hOutSh, fun ci fi wi hCi hFi hWi h1 h2 => ?_⟩
-  dsimp only
-  have hUnf : unflatten ((List.range t.shape.length).map fun i =>
-      if i == 2 then (List.replicate f t).foldl (fun acc x => acc + x.shape.getD 2 0) 0
-      else t.shape.getD i 0) (flatIndex [1, c, f, w] [0, ci, fi, wi]) = [0, ci, fi, wi] := by
-    rw [hOutSh]; exact unflatten_flatIndex_4d' hCi hFi hWi
-  rw [hUnf]
-  have hGet2 : ([0, ci, fi, wi] : List Nat).getD 2 0 = fi := rfl
-  rw [hGet2, concatLookup_replicate_unit_rsz 2 t hDim1 f fi hFi]
-  dsimp only
-  have hInCoords : ((List.range t.shape.length).map fun i =>
-      if i == 2 then 0 else ([0, ci, fi, wi] : List Nat).getD i 0) = [0, ci, 0, wi] := by
-    rw [hRkEq]; rfl
-  rw [hInCoords]
-  have hIdxEq : flatIndex t.shape [0, ci, 0, wi] = flatIndex [1, c, 1, w] [0, ci, 0, wi] := by rw [hSh]
-  simp only [hIdxEq, h2, ↓reduceDIte]
+  have hShs : ∀ x ∈ List.replicate f t, ∃ d, 0 < d ∧ x.shape = [1, c, d, w] := by
+    intro x hx; obtain ⟨_, rfl⟩ := List.mem_replicate.mp hx; exact ⟨1, by decide, hSh⟩
+  obtain ⟨y, hEv, hYSh, hYAt⟩ := evalConcat_ax2_4d_ext hc hf hw (List.replicate f t) hNE hSum hShs
+  refine ⟨y, hEv, hYSh, fun ci fi wi hCi hFi hWi h1 h2 => ?_⟩
+  have hCL := concatLookup_replicate_unit_rsz 2 t (by rw [hSh]; rfl) f fi hFi
+  have hAt := hYAt ci fi wi hCi hFi hWi t 0 hCL h1 (by simpa [hSh] using h2)
+  refine hAt.trans ?_; congr 1; apply Fin.ext; simp [hSh]
 
 theorem evalSlice_ax1_4d {c h w off chunk : Nat}
     (hc : 0 < c) (hh : 0 < h) (hw : 0 < w) (hChunk : 0 < chunk) (hLe : off + chunk ≤ c)
@@ -223,80 +192,8 @@ theorem evalSlice_ax1_4d {c h w off chunk : Nat}
         ∀ (h1 : flatIndex [1, chunk, h, w] [0, di, hi, wi] < shapeProd tSl.shape)
           (h2 : flatIndex [1, c, h, w] [0, off + di, hi, wi] < shapeProd t.shape),
           tSl.data ⟨flatIndex [1, chunk, h, w] [0, di, hi, wi], h1⟩ =
-            t.data ⟨flatIndex [1, c, h, w] [0, off + di, hi, wi], h2⟩ := by
-  have hR4 : List.range ([1, c, h, w] : List Nat).length = [0, 1, 2, 3] := rfl
-  have hVal : validSliceParams t.shape #[0, off, 0, 0] #[1, off + chunk, h, w] #[1, 1, 1, 1] = true := by
-    rw [hSh]; unfold validSliceParams; rw [hR4]
-    simp only [List.length_cons, List.length_nil, List.all_cons, List.all_nil, Bool.and_true,
-      Bool.and_eq_true, decide_eq_true_eq, List.getD_cons_zero, List.getD_cons_succ,
-      show (#[0, off, 0, 0] : Array Nat).size = 4 from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).size = 4 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).size = 4 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 1 0 = off from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 2 0 = 0 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 3 0 = 0 from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 1 0 = off + chunk from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 2 0 = h from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 3 0 = w from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 2 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 3 0 = 1 from rfl]
-    refine ⟨⟨⟨rfl, rfl⟩, rfl⟩, ?_⟩; omega
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hc, hh, hw]
-  have hNInPos : 0 < shapeProd t.shape := by
-    rw [hSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    exact Nat.mul_pos hc (Nat.mul_pos hh hw)
-  have hOutSh : sliceShape t.shape #[0, off, 0, 0] #[1, off + chunk, h, w] #[1, 1, 1, 1] = [1, chunk, h, w] := by
-    rw [hSh]; unfold sliceShape; rw [hR4]
-    have hD1 : sliceAxisDim off (off + chunk) 1 = chunk := by
-      unfold sliceAxisDim
-      have hF : (1 == 0 || decide (off + chunk ≤ off)) = false := by
-        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact ⟨by decide, by omega⟩
-      simp only [hF, Bool.false_eq_true, ↓reduceIte]; omega
-    simp only [List.map_cons, List.map_nil,
-      show (#[0, off, 0, 0] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 1 0 = off from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 2 0 = 0 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 3 0 = 0 from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 1 0 = off + chunk from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 2 0 = h from rfl,
-      show (#[1, off + chunk, h, w] : Array Nat).getD 3 0 = w from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 2 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 3 0 = 1 from rfl,
-      sliceAxisDim_zero_one (by decide : 0 < 1), hD1,
-      sliceAxisDim_zero_one hh, sliceAxisDim_zero_one hw]
-  unfold evalSlice
-  simp only [hVal, hPos, Bool.and_self, ↓reduceIte, dite_eq_left hNInPos]
-  refine ⟨_, rfl, hOutSh, fun di hi wi hDi hHi hWi h1 h2 => ?_⟩
-  dsimp only
-  have hUnf : unflatten (sliceShape t.shape #[0, off, 0, 0] #[1, off + chunk, h, w] #[1, 1, 1, 1])
-      (flatIndex [1, chunk, h, w] [0, di, hi, wi]) = [0, di, hi, wi] := by
-    rw [hOutSh]; exact unflatten_flatIndex_4d' hDi hHi hWi
-  have hInIdx : flatIndex t.shape
-      ((List.range t.shape.length).map fun i =>
-        (#[0, off, 0, 0] : Array Nat).getD i 0 +
-          (unflatten (sliceShape t.shape #[0, off, 0, 0] #[1, off + chunk, h, w] #[1, 1, 1, 1])
-            (flatIndex [1, chunk, h, w] [0, di, hi, wi])).getD i 0 *
-          (#[1, 1, 1, 1] : Array Nat).getD i 0) =
-      flatIndex [1, c, h, w] [0, off + di, hi, wi] := by
-    rw [hUnf, hSh, hR4]
-    simp only [List.map_cons, List.map_nil, List.getD_cons_zero, List.getD_cons_succ,
-      show (#[0, off, 0, 0] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 1 0 = off from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 2 0 = 0 from rfl,
-      show (#[0, off, 0, 0] : Array Nat).getD 3 0 = 0 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 2 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 3 0 = 1 from rfl,
-      Nat.zero_add, Nat.mul_one]
-  simp only [hInIdx, h2, ↓reduceDIte]
+            t.data ⟨flatIndex [1, c, h, w] [0, off + di, hi, wi], h2⟩ :=
+  evalSlice_ax1_4d_ext hc hh hw hChunk hLe t hSh
 
 theorem evalSlice_ax2_4d {c h w off chunk : Nat}
     (hc : 0 < c) (hh : 0 < h) (hw : 0 < w) (hChunk : 0 < chunk) (hLe : off + chunk ≤ h)
@@ -308,82 +205,10 @@ theorem evalSlice_ax2_4d {c h w off chunk : Nat}
         ∀ (h1 : flatIndex [1, c, chunk, w] [0, ci, di, wi] < shapeProd tSl.shape)
           (h2 : flatIndex [1, c, h, w] [0, ci, off + di, wi] < shapeProd t.shape),
           tSl.data ⟨flatIndex [1, c, chunk, w] [0, ci, di, wi], h1⟩ =
-            t.data ⟨flatIndex [1, c, h, w] [0, ci, off + di, wi], h2⟩ := by
-  have hR4 : List.range ([1, c, h, w] : List Nat).length = [0, 1, 2, 3] := rfl
-  have hVal : validSliceParams t.shape #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1] = true := by
-    rw [hSh]; unfold validSliceParams; rw [hR4]
-    simp only [List.length_cons, List.length_nil, List.all_cons, List.all_nil, Bool.and_true,
-      Bool.and_eq_true, decide_eq_true_eq, List.getD_cons_zero, List.getD_cons_succ,
-      show (#[0, 0, off, 0] : Array Nat).size = 4 from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).size = 4 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).size = 4 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 1 0 = 0 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 2 0 = off from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 3 0 = 0 from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 1 0 = c from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 2 0 = off + chunk from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 3 0 = w from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 2 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 3 0 = 1 from rfl]
-    refine ⟨⟨⟨rfl, rfl⟩, rfl⟩, ?_⟩; omega
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hc, hh, hw]
-  have hNInPos : 0 < shapeProd t.shape := by
-    rw [hSh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-    exact Nat.mul_pos hc (Nat.mul_pos hh hw)
-  have hOutSh : sliceShape t.shape #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1] = [1, c, chunk, w] := by
-    rw [hSh]; unfold sliceShape; rw [hR4]
-    have hD2 : sliceAxisDim off (off + chunk) 1 = chunk := by
-      unfold sliceAxisDim
-      have hF : (1 == 0 || decide (off + chunk ≤ off)) = false := by
-        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; exact ⟨by decide, by omega⟩
-      simp only [hF, Bool.false_eq_true, ↓reduceIte]; omega
-    simp only [List.map_cons, List.map_nil,
-      show (#[0, 0, off, 0] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 1 0 = 0 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 2 0 = off from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 3 0 = 0 from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 1 0 = c from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 2 0 = off + chunk from rfl,
-      show (#[1, c, off + chunk, w] : Array Nat).getD 3 0 = w from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 2 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 3 0 = 1 from rfl,
-      sliceAxisDim_zero_one (by decide : 0 < 1), sliceAxisDim_zero_one hc,
-      hD2, sliceAxisDim_zero_one hw]
-  unfold evalSlice
-  simp only [hVal, hPos, Bool.and_self, ↓reduceIte, dite_eq_left hNInPos]
-  refine ⟨_, rfl, hOutSh, fun ci di wi hCi hDi hWi h1 h2 => ?_⟩
-  dsimp only
-  have hUnf : unflatten (sliceShape t.shape #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1])
-      (flatIndex [1, c, chunk, w] [0, ci, di, wi]) = [0, ci, di, wi] := by
-    rw [hOutSh]; exact unflatten_flatIndex_4d' hCi hDi hWi
-  have hInIdx : flatIndex t.shape
-      ((List.range t.shape.length).map fun i =>
-        (#[0, 0, off, 0] : Array Nat).getD i 0 +
-          (unflatten (sliceShape t.shape #[0, 0, off, 0] #[1, c, off + chunk, w] #[1, 1, 1, 1])
-            (flatIndex [1, c, chunk, w] [0, ci, di, wi])).getD i 0 *
-          (#[1, 1, 1, 1] : Array Nat).getD i 0) =
-      flatIndex [1, c, h, w] [0, ci, off + di, wi] := by
-    rw [hUnf, hSh, hR4]
-    simp only [List.map_cons, List.map_nil, List.getD_cons_zero, List.getD_cons_succ,
-      show (#[0, 0, off, 0] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 1 0 = 0 from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 2 0 = off from rfl,
-      show (#[0, 0, off, 0] : Array Nat).getD 3 0 = 0 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 0 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 2 0 = 1 from rfl,
-      show (#[1, 1, 1, 1] : Array Nat).getD 3 0 = 1 from rfl,
-      Nat.zero_add, Nat.mul_one]
-  simp only [hInIdx, h2, ↓reduceDIte]
+            t.data ⟨flatIndex [1, c, h, w] [0, ci, off + di, wi], h2⟩ :=
+  evalSlice_ax2_4d_ext hc hh hw hChunk hLe t hSh
 
-theorem evalConcat_ax1_4d {c h w : Nat} (_hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
+theorem evalConcat_ax1_4d {c h w : Nat} (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
     (ts : List (TensorVal UInt16))
     (hNE : ts ≠ [])
     (hSum : ts.foldl (fun acc t => acc + t.shape.getD 1 0) 0 = c)
@@ -396,49 +221,10 @@ theorem evalConcat_ax1_4d {c h w : Nat} (_hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
           ∀ (h1 : flatIndex [1, c, h, w] [0, ci, hi, wi] < shapeProd y.shape)
             (h2 : flatIndex t.shape [0, loc, hi, wi] < shapeProd t.shape),
             y.data ⟨flatIndex [1, c, h, w] [0, ci, hi, wi], h1⟩ =
-              t.data ⟨flatIndex t.shape [0, loc, hi, wi], h2⟩ := by
-  cases ts with
-  | nil => exact absurd rfl hNE
-  | cons t0 rest =>
-    obtain ⟨d0, hd0, hT0Sh⟩ := hShs t0 (List.mem_cons_self ..)
-    have hCond1 : (decide (1 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-      rw [hT0Sh]; simp [hd0, hh, hw]
-    have hCompat : (t0 :: rest).all (fun t =>
-        t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
-        (List.range t0.shape.length).all fun i => i == 1 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-      rw [List.all_eq_true]
-      intro t ht
-      obtain ⟨dt, hdt, hTSh⟩ := hShs t ht
-      rw [hTSh, hT0Sh]
-      have hR4 : List.range ([1, d0, h, w] : List Nat).length = [0, 1, 2, 3] := rfl
-      rw [hR4]; simp [hdt, hh, hw]
-    have hOutSh : ((List.range t0.shape.length).map fun i =>
-        if i == 1 then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
-        else t0.shape.getD i 0) = [1, c, h, w] := by
-      rw [hSum, hT0Sh]
-      have hR4 : List.range ([1, d0, h, w] : List Nat).length = [0, 1, 2, 3] := rfl
-      rw [hR4]; simp
-    have hN0Pos : 0 < shapeProd t0.shape := by
-      rw [hT0Sh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-      exact Nat.mul_pos hd0 (Nat.mul_pos hh hw)
-    unfold evalConcat
-    simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
-    refine ⟨_, rfl, hOutSh, fun ci hi wi hCi hHi hWi t loc hCL h1 h2 => ?_⟩
-    dsimp only
-    have hUnf : unflatten ((List.range t0.shape.length).map fun i =>
-        if i == 1 then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD 1 0) 0
-        else t0.shape.getD i 0) (flatIndex [1, c, h, w] [0, ci, hi, wi]) = [0, ci, hi, wi] := by
-      rw [hOutSh]; exact unflatten_flatIndex_4d' hCi hHi hWi
-    rw [hUnf]
-    have hGet1 : ([0, ci, hi, wi] : List Nat).getD 1 0 = ci := rfl
-    rw [hGet1, hCL]
-    dsimp only
-    have hInC : ((List.range t0.shape.length).map fun j =>
-        if j == 1 then loc else ([0, ci, hi, wi] : List Nat).getD j 0) = [0, loc, hi, wi] := by
-      rw [hT0Sh]; rfl
-    rw [hInC]; simp only [h2, ↓reduceDIte]
+              t.data ⟨flatIndex t.shape [0, loc, hi, wi], h2⟩ :=
+  evalConcat_ax1_4d_ext hc hh hw ts hNE hSum hShs
 
-theorem evalConcat_ax2_4d {c h w : Nat} (hc : 0 < c) (_hh : 0 < h) (hw : 0 < w)
+theorem evalConcat_ax2_4d {c h w : Nat} (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
     (ts : List (TensorVal UInt16))
     (hNE : ts ≠ [])
     (hSum : ts.foldl (fun acc t => acc + t.shape.getD 2 0) 0 = h)
@@ -451,47 +237,8 @@ theorem evalConcat_ax2_4d {c h w : Nat} (hc : 0 < c) (_hh : 0 < h) (hw : 0 < w)
           ∀ (h1 : flatIndex [1, c, h, w] [0, ci, hi, wi] < shapeProd y.shape)
             (h2 : flatIndex t.shape [0, ci, loc, wi] < shapeProd t.shape),
             y.data ⟨flatIndex [1, c, h, w] [0, ci, hi, wi], h1⟩ =
-              t.data ⟨flatIndex t.shape [0, ci, loc, wi], h2⟩ := by
-  cases ts with
-  | nil => exact absurd rfl hNE
-  | cons t0 rest =>
-    obtain ⟨d0, hd0, hT0Sh⟩ := hShs t0 (List.mem_cons_self ..)
-    have hCond1 : (decide (2 ≥ t0.shape.length) || !t0.shape.all (· > 0)) = false := by
-      rw [hT0Sh]; simp [hc, hd0, hw]
-    have hCompat : (t0 :: rest).all (fun t =>
-        t.shape.length == t0.shape.length && t.shape.all (· > 0) &&
-        (List.range t0.shape.length).all fun i => i == 2 || t.shape.getD i 0 == t0.shape.getD i 0) = true := by
-      rw [List.all_eq_true]
-      intro t ht
-      obtain ⟨dt, hdt, hTSh⟩ := hShs t ht
-      rw [hTSh, hT0Sh]
-      have hR4 : List.range ([1, c, d0, w] : List Nat).length = [0, 1, 2, 3] := rfl
-      rw [hR4]; simp [hc, hdt, hw]
-    have hOutSh : ((List.range t0.shape.length).map fun i =>
-        if i == 2 then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD 2 0) 0
-        else t0.shape.getD i 0) = [1, c, h, w] := by
-      rw [hSum, hT0Sh]
-      have hR4 : List.range ([1, c, d0, w] : List Nat).length = [0, 1, 2, 3] := rfl
-      rw [hR4]; simp
-    have hN0Pos : 0 < shapeProd t0.shape := by
-      rw [hT0Sh]; simp only [shapeProd, Nat.one_mul, Nat.mul_one]
-      exact Nat.mul_pos hc (Nat.mul_pos hd0 hw)
-    unfold evalConcat
-    simp only [hCond1, Bool.false_eq_true, ↓reduceIte, hCompat, Bool.not_true, dite_eq_left hN0Pos]
-    refine ⟨_, rfl, hOutSh, fun ci hi wi hCi hHi hWi t loc hCL h1 h2 => ?_⟩
-    dsimp only
-    have hUnf : unflatten ((List.range t0.shape.length).map fun i =>
-        if i == 2 then (t0 :: rest).foldl (fun acc t => acc + t.shape.getD 2 0) 0
-        else t0.shape.getD i 0) (flatIndex [1, c, h, w] [0, ci, hi, wi]) = [0, ci, hi, wi] := by
-      rw [hOutSh]; exact unflatten_flatIndex_4d' hCi hHi hWi
-    rw [hUnf]
-    have hGet2 : ([0, ci, hi, wi] : List Nat).getD 2 0 = hi := rfl
-    rw [hGet2, hCL]
-    dsimp only
-    have hInC : ((List.range t0.shape.length).map fun j =>
-        if j == 2 then loc else ([0, ci, hi, wi] : List Nat).getD j 0) = [0, ci, loc, wi] := by
-      rw [hT0Sh]; rfl
-    rw [hInC]; simp only [h2, ↓reduceDIte]
+              t.data ⟨flatIndex t.shape [0, ci, loc, wi], h2⟩ :=
+  evalConcat_ax2_4d_ext hc hh hw ts hNE hSum hShs
 
 theorem evalTranspose_0132_4d_rsz {c h w : Nat}
     (hc : 0 < c) (hh : 0 < h) (hw : 0 < w)
@@ -503,31 +250,7 @@ theorem evalTranspose_0132_4d_rsz {c h w : Nat}
         ∀ (h1 : flatIndex [1, c, w, h] [0, ci, wi, hi] < shapeProd y.shape)
           (h2 : flatIndex [1, c, h, w] [0, ci, hi, wi] < shapeProd t.shape),
           y.data ⟨flatIndex [1, c, w, h] [0, ci, wi, hi], h1⟩ =
-            t.data ⟨flatIndex [1, c, h, w] [0, ci, hi, wi], h2⟩ := by
-  have hPerm : isValidPerm #[0, 1, 3, 2] = true := by
-    unfold isValidPerm; rw [← Array.all_toList]; rfl
-  have hPos : t.shape.all (· > 0) = true := by rw [hSh]; simp [hc, hh, hw]
-  have hProdPos : 0 < shapeProd t.shape := by rw [hSh]; simp [shapeProd, hc, hh, hw]
-  have hCond : (isValidPerm #[0, 1, 3, 2] && (#[0, 1, 3, 2] : Array Nat).size == t.shape.length &&
-      t.shape.all (· > 0)) = true := by rw [hPerm, hPos, hSh]; simp
-  have hTrSh : transposeShape t.shape #[0, 1, 3, 2] = [1, c, w, h] := by rw [hSh]; rfl
-  unfold evalTranspose
-  simp only [hCond, ↓reduceIte, dite_eq_left hProdPos]
-  refine ⟨_, rfl, hTrSh, fun ci wi hi hCi hWi hHi h1 h2 => ?_⟩
-  dsimp only
-  have hInv : invPerm #[0, 1, 3, 2] = #[0, 1, 3, 2] := by decide
-  have hInIdx : flatIndex t.shape
-      ((List.range t.shape.length).map fun a =>
-        (unflatten (transposeShape t.shape #[0, 1, 3, 2]) (flatIndex [1, c, w, h] [0, ci, wi, hi])).getD
-          ((invPerm #[0, 1, 3, 2]).getD a 0) 0) =
-      flatIndex [1, c, h, w] [0, ci, hi, wi] := by
-    rw [hInv, hTrSh, unflatten_flatIndex_4d' hCi hWi hHi, hSh]
-    rw [show List.range ([1, c, h, w] : List Nat).length = [0, 1, 2, 3] from rfl]
-    simp only [List.map_cons, List.map_nil, List.getD_cons_zero, List.getD_cons_succ,
-      show (#[0, 1, 3, 2] : Array Nat).getD 0 0 = 0 from rfl,
-      show (#[0, 1, 3, 2] : Array Nat).getD 1 0 = 1 from rfl,
-      show (#[0, 1, 3, 2] : Array Nat).getD 2 0 = 3 from rfl,
-      show (#[0, 1, 3, 2] : Array Nat).getD 3 0 = 2 from rfl]
-  simp only [hInIdx, h2, ↓reduceDIte]
+            t.data ⟨flatIndex [1, c, h, w] [0, ci, hi, wi], h2⟩ :=
+  evalTranspose_0132_4d_ext hc hh hw t hSh
 
 end Vane.Proofs.E2E

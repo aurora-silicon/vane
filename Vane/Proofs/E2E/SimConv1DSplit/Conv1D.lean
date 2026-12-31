@@ -1,6 +1,7 @@
 module
 
 import all Vane.Frontend.Lower
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimTensorOpsHelpers
 import Vane.Proofs.E2E.SimConv1DSplit.Shared
 public import Vane.Proofs.E2E.SimHelpers.LookupConcat
@@ -25,54 +26,13 @@ open Vane.IR
 open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
+open Vane.Proofs.ProofHelpers
 
 -- ============================================================================
 -- 0. Lightweight root-only peelers and CoreIR node evaluation helpers
 -- ============================================================================
 
 private theorem cps_trans {A B P : Prop} (hAB : A → B) (hBP : B → P) : A → P := fun a => hBP (hAB a)
-
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
-    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
-
-private theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
-    (throw e >>= k) = .ok r → P :=
-  fun h => nomatch h
-
-private theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : c = false → k () = .ok r → P) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  cases c with | true => exact except_throw_cps | false => exact hk rfl
-
-private theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : ¬p → k () = .ok r → P) :
-    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  intro h
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; cases h
-  · rw [ite_eq_right hp] at h; exact hk hp h
-
-private theorem except_bind_cps {ε α β : Type} {m : Except ε α}
-    {k : α → Except ε β} {r : β} {P : Prop}
-    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
-    (m >>= k) = .ok r → P := by
-  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
-
-private theorem except_have_eq {α β : Type} {a : α} {f : α → β} {r : β}
-    (h : f a = r) : (have x := a; f x) = r := h
-
-private theorem except_ite_throw_false_eq {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : Except ε β}
-    (hc : c = false) (hk : k () = r) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = r := by
-  rw [hc]; exact hk
-
-private theorem except_bind_ok_eq {ε α β : Type} {m : Except ε α} {a : α}
-    {k : α → Except ε β} {r : Except ε β} (hm : m = .ok a) (hk : k a = r) :
-    (m >>= k) = r := by
-  rw [hm]; exact hk
 
 private theorem env_set_same {α : Type} (env : Env α) (k : Nat) (v : TensorVal α) :
     Env.set env k v k = some v := by
@@ -252,7 +212,7 @@ theorem resolveOnnxConv1D_props
       | true => exact except_throw_cps
       | false => exact id
   · intro hJpK; dsimp -zetaHave only [jpK] at hJpK; clear jpK; revert hJpK
-    refine have_elim (except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
+    refine have_elim_cps (except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
     extract_lets -underBinder +onlyGivenNames jpB
     refine cps_trans (B := (∀ bSh, bSh? = some bSh → bSh = [cout]) ∧ jpB () = .ok rc) ?_ ?_
     · clear_value jpB
@@ -264,10 +224,10 @@ theorem resolveOnnxConv1D_props
         | true => exact except_throw_cps
         | false => exact fun h => ⟨(fun _ heq => by cases heq; simpa [bne_eq_false_iff_eq] using hEq), h⟩
     · rintro ⟨hBiasOk, hJpB⟩; dsimp -zetaHave only [jpB] at hJpB; clear jpB; revert hJpB
-      refine have_elim (except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
+      refine have_elim_cps (except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
       refine except_conv1d_autopad_cps fun pl pr => ?_; dsimp -zetaHave only
       refine except_ite_throw_jp fun _ => except_ite_prop_throw_jp fun _ =>
-        have_elim (have_elim (have_elim (have_elim (have_elim ?_))))
+        have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps ?_))))
       have hPos : 0 < cin ∧ 0 < win ∧ 0 < cout ∧ 0 < cinW ∧ 0 < k ∧ k ≤ 8 := by
         simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not, Nat.not_lt] at hPosNeg
         omega
@@ -284,7 +244,7 @@ theorem resolveOnnxConv1D_props
       | some gRes =>
         rcases gRes with ⟨pt', pl', isDw⟩
         dsimp -zetaHave only
-        refine have_elim (except_ite_throw_jp fun hCinWNe => ?_)
+        refine have_elim_cps (except_ite_throw_jp fun hCinWNe => ?_)
         intro hPure; cases hPure
         have hCinWEq : cinW = (if isDw then 1 else cin) := by simpa [bne_eq_false_iff_eq] using hCinWNe
         have hGrp1Imp : attrs.group?.getD 1 = 1 → isDw = false ∧ cinW = cin := by
@@ -420,7 +380,7 @@ private theorem resolveOnnxConv1DExtended_props
       | true => exact except_throw_cps
       | false => exact id
   · intro hJpK; dsimp -zetaHave only [jpK] at hJpK; clear jpK; revert hJpK
-    refine have_elim (except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
+    refine have_elim_cps (except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
     extract_lets -underBinder +onlyGivenNames jpB
     refine cps_trans (B := (∀ bSh, bSh? = some bSh → bSh = [cout]) ∧ jpB () = .ok rc) ?_ ?_
     · clear_value jpB
@@ -432,11 +392,11 @@ private theorem resolveOnnxConv1DExtended_props
         | true => exact except_throw_cps
         | false => exact fun h => ⟨(fun _ heq => by cases heq; simpa [bne_eq_false_iff_eq] using hEq), h⟩
     · rintro ⟨hBiasOk, hJpB⟩; dsimp -zetaHave only [jpB] at hJpB; clear jpB; revert hJpB
-      refine have_elim (except_ite_throw_jp fun hSZero => except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
+      refine have_elim_cps (except_ite_throw_jp fun hSZero => except_ite_throw_jp fun _ => ?_); dsimp -zetaHave only
       refine except_conv1d_autopad_cps fun pl pr => ?_; dsimp -zetaHave only
       refine except_ite_throw_jp fun _ => except_ite_prop_throw_jp fun _ =>
-        have_elim (have_elim (except_ite_throw_jp fun _ => except_ite_throw_jp fun _ =>
-          have_elim (have_elim (have_elim (have_elim (have_elim (have_elim ?_)))))))
+        have_elim_cps (have_elim_cps (except_ite_throw_jp fun _ => except_ite_throw_jp fun _ =>
+          have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps ?_)))))))
       have hPos : 0 < cin ∧ 0 < win ∧ 0 < cout ∧ 0 < cinW ∧ 0 < k ∧ k ≤ 16 := by
         simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not, Nat.not_lt] at hPosNeg
         omega
@@ -460,7 +420,7 @@ private theorem resolveOnnxConv1DExtended_props
       | some gRes =>
         rcases gRes with ⟨pt', pl', isDw⟩
         dsimp -zetaHave only
-        refine have_elim (except_ite_throw_jp fun hCinWNe => ?_)
+        refine have_elim_cps (except_ite_throw_jp fun hCinWNe => ?_)
         intro hPure; cases hPure
         have hCinWEq : cinW = (if isDw then 1 else cin) := by simpa [bne_eq_false_iff_eq] using hCinWNe
         have hSliceLe : (hout - 1) * s + 1 ≤ hfull := by
@@ -540,7 +500,7 @@ private theorem evalOnnxConv1DExtended_ok
     evalOnnxConv1DExtended attrs cin win cout cinW tvX tvW tvB? outName envOnnx =
       .ok ((outName, yOnnx) :: envOnnx) := by
   unfold evalOnnxConv1DExtended
-  refine except_bind_ok_eq hRc ?_
+  refine except_bind_ok_r hRc ?_
   rw [hRshX4]; dsimp -zetaHave only
   rw [hTrX]; dsimp -zetaHave only
   rw [hRshW4]; dsimp -zetaHave only
@@ -601,7 +561,7 @@ private theorem evalOnnxConv1D_ok
       refine except_ite_throw_false_eq (by rw [hBSp]; rfl) ?_
       rw [hOnnxB]; rfl
   dsimp -zetaHave only [jpBias]; clear jpBias
-  refine except_bind_ok_eq hAttrs ?_
+  refine except_bind_ok_r hAttrs ?_
   cases tvX with | mk xSh xData =>
   cases tvW with | mk wSh wData =>
   dsimp only at hTvXSh hTvWSh
@@ -633,7 +593,7 @@ private theorem evalOnnxNode_conv1D_ok
       .ok (((nd.outputs[0]!, yOnnx) :: envOnnx), int64Inits, deqEnv) := by
   unfold evalOnnxNode
   refine except_ite_throw_false_eq hDomOk
-    (except_bind_ok_eq hDisjI64 (except_bind_ok_eq hDisjQ (except_bind_ok_eq hDisjD ?_)))
+    (except_bind_ok_r hDisjI64 (except_bind_ok_r hDisjQ (except_bind_ok_r hDisjD ?_)))
   rw [hOp]
   change (let is3D := if nd.inputs.size >= 1 then match onnxValEnvLookup envOnnx nd.inputs[0]! with
       | some x => x.shape.length == 3 | none => false else false
@@ -651,7 +611,7 @@ private theorem evalOnnxNode_conv1D_ok
     rw [ite_eq_left hInGe1, hOnnxX]; dsimp only; rw [hTvXSh]; rfl
   dsimp only
   rw [hIs3D, ite_eq_left rfl, hNotQuantOnnx, ite_eq_right Bool.false_ne_true]
-  exact except_bind_ok_eq hEv rfl
+  exact except_bind_ok_r hEv rfl
 
 -- ============================================================================
 -- 3. Fast and Extended 1D-`Conv` Branch Simulation Lemmas
@@ -1062,10 +1022,10 @@ theorem lowerConv1D_sim
     LowerOnnxNodeResult opset inits quantInits int64Inits nd nextVid nv1 mp mp1 coreNds
       deqEnv envOnnx envCore := by
   revert hStep; unfold lowerConv1D
-  refine except_ite_throw_jp fun hArity => have_elim (except_bind_cps fun _ hFresh =>
+  refine except_ite_throw_jp fun hArity => have_elim_cps (except_bind_cps fun _ hFresh =>
     except_bind_cps fun pX hXAct => ?_)
   rcases pX with ⟨xVid, xShape⟩; dsimp -zetaHave only
-  refine have_elim ?_
+  refine have_elim_cps ?_
   generalize hWSpec : onnxFp16InitLookup inits nd.inputs[1]! = wSp?
   cases wSp? with
   | none => exact fun h => nomatch h
@@ -1082,7 +1042,7 @@ theorem lowerConv1D_sim
       revert hJp
       refine except_bind_cps fun attrs hAttrs =>
         conv1d_shape_match_cps fun cin win cout cinW k hXSh3 hWShEq => ?_
-      refine have_elim ?_
+      refine have_elim_cps ?_
       obtain ⟨hOutNe, hNotDupMp⟩ := checkOutFresh_ok hFresh
       obtain ⟨_, tvX, hOnnxX, hCoreX, hShX, _⟩ :=
         hRel.2.1 nd.inputs[0]! xVid xShape false (lookupActivation_ok hXAct)
@@ -1118,7 +1078,7 @@ theorem lowerConv1D_sim
           hBiasRel hBShEq hAttrs hFast hRel
       | error fastErr =>
         dsimp -zetaHave only
-        refine have_elim ?_
+        refine have_elim_cps ?_
         by_cases hExtCond : ((9 <= k && k <= 16) || attrs.stride?.getD 1 >= 3) = true
         · rw [ite_eq_left hExtCond]; intro hExt
           exact lowerConv1D_ext_sim hDomOk hDisjI64 hDisjQ hDisjDeq hOp hArity hOutNe hNotDupOnnx

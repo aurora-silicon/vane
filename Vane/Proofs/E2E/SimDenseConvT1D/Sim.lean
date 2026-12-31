@@ -31,14 +31,6 @@ open Vane.Spec
 open Vane.Spec.Machine
 open Vane.Proofs.ProofHelpers
 
-private theorem match_shape3D {α : Type} {xs ws : List Nat} {cin win cinW coutPerG kW : Nat}
-    {f : Nat → Nat → Nat → Nat → Nat → α} {g : List Nat → List Nat → α}
-    (hx : xs = [1, cin, win]) (hw : ws = [cinW, coutPerG, kW]) :
-    (match (generalizing := false) xs, ws with
-     | [1, cin, win], [cinW, coutPerG, kW] => f cin win cinW coutPerG kW
-     | x_1, x_2 => g x_1 x_2) = f cin win cinW coutPerG kW := by
-  subst hx; subst hw; rfl
-
 private theorem except_ite_true_eq {ε α : Type} {c : Bool} {t e : Except ε α} {v : α}
     (hc : c = true) (h : (if c = true then t else e) = .ok v) : t = .ok v := by
   rw [hc] at h; exact h

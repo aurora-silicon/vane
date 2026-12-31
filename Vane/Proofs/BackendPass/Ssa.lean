@@ -29,7 +29,8 @@ theorem ge_of_not_lt_bool {a b : Nat} (h : decide (a < b) = false) : b ≤ a :=
 theorem ite_bool_cases {α : Type} {c : Bool} {t f r : α}
     (h : (if c = true then t else f) = r) : (c = true ∧ t = r) ∨ (c = false ∧ f = r) := by
   cases c with | true => exact Or.inl ⟨rfl, h⟩ | false => exact Or.inr ⟨rfl, h⟩
-theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} (h : (have x := a; f x) = r) : f a = r := h
+theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} (h : (have x := a; f x) = r) : f a = r :=
+  ProofHelpers.have_elim h
 
 theorem nil_void {α : Type} {P : α → Prop} : ∀ v ∈ ([] : List α), P v :=
   fun _ h => False.elim (List.not_mem_nil h)

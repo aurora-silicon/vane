@@ -4,6 +4,7 @@ import Vane.Proofs.E2E.SimHelpers.EnvRel
 public import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.CoreToHwx.Extract
 import Vane.Proofs.E2E.Surface
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -436,14 +437,6 @@ theorem evalCoreConvVal_of_geom
   · rename_i hContra
     exact False.elim (hContra inD outD .none hInD hOutD rfl)
 
-private theorem except_ite_throw_jp {β : Type} {c : Bool} {e : String}
-    {jp : Unit → Except String β} {r : β}
-    (h : (if c = true then (throw e >>= jp) else jp ()) = .ok r) :
-    c = false ∧ jp () = .ok r := by
-  cases c with
-  | true => simp [throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
-  | false => exact ⟨rfl, by simpa using h⟩
-
 theorem resolveOnnxConv_props
     {attrs : OnnxConvAttrs} {xSh wSh : List Nat} {bSh? : Option (List Nat)}
     {rc : ResolvedOnnxConv}
@@ -467,20 +460,20 @@ theorem resolveOnnxConv_props
   split at hRes
   · rename_i cin hin win cout cinW kh kw
     extract_lets groups jpBias jpGrp jpKS jp0 at hRes
-    obtain ⟨_, hRes⟩ := except_ite_throw_jp hRes
+    obtain ⟨_, hRes⟩ := ProofHelpers.except_ite_throw_ok hRes
     dsimp only [jp0] at hRes
     have hRes : jpKS () = .ok rc := by
       cases hKS : attrs.kernelShape? with
       | none => rw [hKS] at hRes; exact hRes
-      | some ks => rcases ks with ⟨khA, kwA⟩; rw [hKS] at hRes; exact (except_ite_throw_jp hRes).2
+      | some ks => rcases ks with ⟨khA, kwA⟩; rw [hKS] at hRes; exact (ProofHelpers.except_ite_throw_ok hRes).2
     dsimp only [jpKS] at hRes
-    obtain ⟨_, hRes⟩ := except_ite_throw_jp hRes
+    obtain ⟨_, hRes⟩ := ProofHelpers.except_ite_throw_ok hRes
     dsimp only [jpGrp] at hRes
     have hBiasRes : (∀ bSh, bSh? = some bSh → bSh = [cout]) ∧ jpBias () = .ok rc := by
       cases bSh? with
       | none => exact ⟨(fun _ h => by cases h), hRes⟩
       | some bSh =>
-        obtain ⟨hBNe, hNext⟩ := except_ite_throw_jp hRes
+        obtain ⟨hBNe, hNext⟩ := ProofHelpers.except_ite_throw_ok hRes
         exact ⟨(fun bSh' hEq => by cases hEq; simpa [bne_eq_false_iff_eq] using hBNe), hNext⟩
     obtain ⟨hBiasShape, hRes⟩ := hBiasRes
     dsimp -zeta -zetaHave only [jpBias] at hRes
@@ -501,7 +494,7 @@ theorem resolveOnnxConv_props
     obtain ⟨pt, pl, pb, pr, hRes⟩ := hPadRes
     dsimp -zeta -zetaHave only [jpPad] at hRes
     extract_lets hout wout outSh pads jpEnd jpPadChk at hRes
-    obtain ⟨_, hRes⟩ := except_ite_throw_jp hRes
+    obtain ⟨_, hRes⟩ := ProofHelpers.except_ite_throw_ok hRes
     dsimp -zeta -zetaHave only [jpPadChk] at hRes
     cases hInD : logicalToDims? [1, cin, hin, win] with
     | none => rw [hInD] at hRes; simp [throw, throwThe, MonadExceptOf.throw] at hRes
@@ -517,7 +510,7 @@ theorem resolveOnnxConv_props
           rcases cg with ⟨pt', pl', isDw⟩
           rw [hGeom] at hRes; dsimp -zeta -zetaHave only at hRes
           extract_lets expectedCinW at hRes
-          obtain ⟨hCinW, hPure⟩ := except_ite_throw_jp hRes
+          obtain ⟨hCinW, hPure⟩ := ProofHelpers.except_ite_throw_ok hRes
           dsimp -zeta -zetaHave only [jpEnd] at hPure
           cases hPure
           have hInDEq : inD = { c := cin, h := hin, w := win } := by

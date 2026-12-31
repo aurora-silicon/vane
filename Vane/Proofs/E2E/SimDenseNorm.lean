@@ -1,7 +1,7 @@
 module
 
 import Vane.Proofs.E2E.SimDenseAct
-import Vane.Proofs.LayoutLift
+import Vane.Proofs.LayoutLift.Scalar
 import Vane.Proofs.CoreToHwx.ConstBinary
 import all Vane.Pe
 import all Vane.Frontend.Lower

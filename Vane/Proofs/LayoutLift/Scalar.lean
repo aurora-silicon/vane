@@ -208,7 +208,7 @@ theorem round16_normal_mul1024 (neg : Bool) (e f : Nat) (hePos : 0 < e) (heLt : 
   rw [hToNat, hSubF]
 
 /-- For every `neNorm`-invariant FP16 word `u`, `nePoolScaleMul u 0x3c00 = u`. -/
-private theorem nePoolScaleMul_one_of_neNorm (u : UInt16) (hNorm : neNorm u = u) :
+theorem nePoolScaleMul_one_of_neNorm (u : UInt16) (hNorm : neNorm u = u) :
     nePoolScaleMul u 0x3c00 = u := by
   unfold nePoolScaleMul
   by_cases h31 : (u &&& 0x7c00) = 0x7c00

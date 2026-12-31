@@ -35,34 +35,6 @@ open Vane.Proofs.ProofHelpers
 -- Lightweight root-only `Except` / `have` / `ite` peelers
 -- ============================================================================
 
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
-    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
-
-private theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
-    (throw e >>= k) = .ok r → P :=
-  fun h => nomatch h
-
-private theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : c = false → k () = .ok r → P) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  cases c with | true => exact except_throw_cps | false => exact hk rfl
-
-private theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : ¬p → k () = .ok r → P) :
-    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  intro h
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; cases h
-  · rw [ite_eq_right hp] at h; exact hk hp h
-
-private theorem except_bind_cps {ε α β : Type} {m : Except ε α}
-    {k : α → Except ε β} {r : β} {P : Prop}
-    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
-    (m >>= k) = .ok r → P := by
-  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
-
 private theorem env_set_same {α : Type} (env : Env α) (k : Nat) (v : TensorVal α) :
     Env.set env k v k = some v := by
   simp [Env.set]
@@ -82,20 +54,6 @@ private theorem logicalToDims?_3d {c t : Nat} (hc : 0 < c) (ht : 0 < t) :
   change (if (decide (1 > 0) && decide (c > 0) && decide (t > 0)) = true
     then some ({ c := 1 * c, h := 1, w := t } : TensorDims) else none) = _
   rw [ite_eq_left (by simp [hc, ht]), Nat.one_mul]
-
-private theorem except_have_eq {α β : Type} {a : α} {f : α → β} {r : β}
-    (h : f a = r) : (have x := a; f x) = r := h
-
-private theorem except_bind_ok_eq {ε α β : Type} {m : Except ε α} {a : α}
-    {k : α → Except ε β} {r : Except ε β} (hm : m = .ok a) (hk : k a = r) :
-    (m >>= k) = r := by
-  rw [hm]; exact hk
-
-private theorem except_ite_throw_false_eq {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : Except ε β}
-    (hc : c = false) (hk : k () = r) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = r := by
-  rw [hc]; exact hk
 
 private theorem except_ite_prop_throw_false_eq {ε β : Type} {p : Prop} [Decidable p] {e : ε}
     {k : Unit → Except ε β} {r : Except ε β}
@@ -482,7 +440,7 @@ private theorem emitGroupNormBranch_sim
           hMu, hSub, hSq, hVar, hEps, hRsq, hNorm, (fun hF => by cases hF), fun _ => hRsh3⟩⟩
       rw [hRes1, hRes2]; simpa [List.append_assoc] using stOut
   · rw [beq_false_of_ne hG1, ite_eq_right Bool.false_ne_true]
-    refine have_elim (except_ite_prop_throw_jp fun hGHLe => except_ite_throw_jp fun hG384 => ?_)
+    refine have_elim_cps (except_ite_prop_throw_jp fun hGHLe => except_ite_throw_jp fun hG384 => ?_)
     intro hNB; cases hNB
     let gH := (c / g) * h
     have hGHBounds : 0 < gH ∧ gH ≤ 65535 := ⟨Nat.mul_pos hGSizePos hhB.1, by dsimp only [gH]; omega⟩
@@ -599,16 +557,16 @@ private theorem evalOnnxGroupNorm_ok
       ⟨hG1, mu, diff, sq, var, varEps, invStd, norm4, hMu, hSub, hSq, hVar, hEps, hRsq, hNorm, hEq4, hUn3⟩ |
       ⟨hGNe1, hGHLe, hG384, xG, mu, diff, sq, var, varEps, invStd, normG, hRshG, hMu, hSub, hSq, hVar, hEps, hRsq, hNorm, hUnG⟩
     · rw [beq_iff_eq.mpr hG1, ite_eq_left rfl]
-      refine except_bind_ok_eq hMu (except_bind_ok_eq hSub (except_bind_ok_eq hSq
-        (except_bind_ok_eq hVar (except_bind_ok_eq hEps (except_bind_ok_eq hRsq (except_bind_ok_eq hNorm ?_))))))
+      refine except_bind_ok_r hMu (except_bind_ok_r hSub (except_bind_ok_r hSq
+        (except_bind_ok_r hVar (except_bind_ok_r hEps (except_bind_ok_r hRsq (except_bind_ok_r hNorm ?_))))))
       cases is3D with
       | false => rw [ite_eq_right Bool.false_ne_true, hEq4 rfl]; rfl
       | true => rw [ite_eq_left rfl, hUn3 rfl]; rfl
     · rw [beq_false_of_ne hGNe1, ite_eq_right Bool.false_ne_true]
       refine except_have_eq (except_ite_prop_throw_false_eq hGHLe (except_ite_throw_false_eq hG384 ?_))
       rw [hRshG]; dsimp -zetaHave only
-      refine except_bind_ok_eq hMu (except_bind_ok_eq hSub (except_bind_ok_eq hSq
-        (except_bind_ok_eq hVar (except_bind_ok_eq hEps (except_bind_ok_eq hRsq (except_bind_ok_eq hNorm ?_))))))
+      refine except_bind_ok_r hMu (except_bind_ok_r hSub (except_bind_ok_r hSq
+        (except_bind_ok_r hVar (except_bind_ok_r hEps (except_bind_ok_r hRsq (except_bind_ok_r hNorm ?_))))))
       rw [hUnG]; rfl
   dsimp -zetaHave only [jpNorm]; clear jpNorm
   refine except_have_eq ?_
@@ -824,7 +782,7 @@ theorem lowerGroupNorm_sim
   refine except_ite_prop_throw_jp fun hOpset => except_ite_throw_jp fun hArity =>
     except_bind_cps fun pA hAttrs => ?_
   rcases pA with ⟨attrs, epsBits⟩; dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (have_elim (except_bind_cps fun _ hFresh => ?_))))
+  refine have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (except_bind_cps fun _ hFresh => ?_))))
   refine except_bind_cps fun pX hXIn => ?_
   rcases pX with ⟨xVid, xShape⟩; dsimp -zetaHave only
   generalize hSc : lookupOnnxInitSpec inits nd.inputs[1]! = sc?
@@ -840,9 +798,9 @@ theorem lowerGroupNorm_sim
       refine except_bind_cps fun pSh hShapeRes => ?_
       rcases pSh with ⟨is3D, c, h, w⟩; dsimp -zetaHave only
       refine except_ite_throw_jp fun hScShNe => except_ite_throw_jp fun hBiShNe =>
-        have_elim (except_ite_throw_jp fun hModNe => have_elim (except_ite_throw_jp fun hGSizeZero =>
+        have_elim_cps (except_ite_throw_jp fun hModNe => have_elim_cps (except_ite_throw_jp fun hGSizeZero =>
           except_bind_cps fun _ hRsqrtLut => ?_))
-      refine have_elim (except_bind_cps fun pN hNormBranch => ?_)
+      refine have_elim_cps (except_bind_cps fun pN hNormBranch => ?_)
       rcases pN with ⟨nvNorm, vNorm, normNds⟩; dsimp -zetaHave only
       intro hPure; cases hPure
       exact lowerGroupNorm_body_sim hDomOk hDisjI64 hDisjQ hDisjD hOp hOpset hArity hAttrs hFresh hXIn
@@ -1156,7 +1114,7 @@ theorem lowerBatchNorm_sim
   refine except_ite_prop_throw_jp fun hOpset => except_ite_throw_jp fun hArity =>
     except_bind_cps fun pA hAttrs => ?_
   rcases pA with ⟨bnAttrs, epsBits⟩; dsimp -zetaHave only
-  refine have_elim (have_elim (have_elim (have_elim (have_elim (have_elim (except_bind_cps fun _ hFresh => ?_))))))
+  refine have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (except_bind_cps fun _ hFresh => ?_))))))
   refine except_bind_cps fun pX hXIn => ?_
   rcases pX with ⟨xVid, xShape⟩; dsimp -zetaHave only
   generalize hSc : lookupOnnxInitSpec inits nd.inputs[1]! = sc?
@@ -1183,7 +1141,7 @@ theorem lowerBatchNorm_sim
           rcases pSh with ⟨is3D, c, h, w⟩; dsimp -zetaHave only
           refine except_ite_throw_jp fun hScShNe => except_ite_throw_jp fun hBShNe =>
             except_ite_throw_jp fun hMeanShNe => except_ite_throw_jp fun hVarShNe =>
-            have_elim (have_elim (have_elim (have_elim (have_elim (have_elim (
+            have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (
               except_bind_cps fun varEps hVarEps => except_bind_cps fun invStd hInvStd =>
               except_bind_cps fun fusedScale hFusedScale => except_ite_throw_jp fun hFusedShNe => ?_))))))
           intro hPure; cases hPure

@@ -19,14 +19,6 @@ open Vane.Frontend.Onnx
 open Vane.Spec
 open Vane.Proofs.ProofHelpers
 
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β}
-    (h : (have x := a; f x) = r) : f a = r := h
-
-private theorem except_ite_branch_ok {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
-    (h : (if c = true then t else e) = .ok r)
-    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
-  cases c with | true => exact ht h | false => exact he h
-
 private theorem except_ite_prop_ite_throw_ok {ε α : Type} {p : Prop} [Decidable p]
     {c1 c2 : Bool} {e1 e2 : ε} {k : Unit → Except ε α} {r : α}
     (h : (if p then (if c1 = true then throw e1 >>= k else k ())
@@ -35,60 +27,6 @@ private theorem except_ite_prop_ite_throw_ok {ε α : Type} {p : Prop} [Decidabl
   by_cases hp : p
   · rw [ite_eq_left hp] at h; exact (except_ite_throw_any h).2
   · rw [ite_eq_right hp] at h; exact (except_ite_throw_any h).2
-
-private abbrev LiftEq (outName : String) (env1 env1' env2 : OnnxValEnv)
-    (rhs : Except String OnnxValEnv) : Prop :=
-  ∃ y, env1' = (outName, y) :: env1 ∧ rhs = .ok ((outName, y) :: env2)
-
-private theorem liftEq_ite_throw {α : Type} {outName : String} {env1 env1' env2 : OnnxValEnv}
-    {c : Bool} {e : String} {k1 k2 : α → Except String OnnxValEnv} {r1 r2 : Except String OnnxValEnv}
-    (h : (if c = true then throw e >>= k1 else r1) = .ok env1')
-    (hk : r1 = .ok env1' → LiftEq outName env1 env1' env2 r2) :
-    LiftEq outName env1 env1' env2 (if c = true then throw e >>= k2 else r2) := by
-  cases c with
-  | true => cases h
-  | false => exact hk h
-
-private theorem liftEq_ite_prop_throw {α : Type} {p : Prop} [Decidable p]
-    {outName : String} {env1 env1' env2 : OnnxValEnv}
-    {e : String} {k1 k2 : α → Except String OnnxValEnv} {r1 r2 : Except String OnnxValEnv}
-    (h : (if p then throw e >>= k1 else r1) = .ok env1')
-    (hk : r1 = .ok env1' → LiftEq outName env1 env1' env2 r2) :
-    LiftEq outName env1 env1' env2 (if p then throw e >>= k2 else r2) := by
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; cases h
-  · rw [ite_eq_right hp] at h ⊢; exact hk h
-
-private theorem liftEq_ite_branch {outName : String} {env1 env1' env2 : OnnxValEnv}
-    {c : Bool} {t1 e1 t2 e2 : Except String OnnxValEnv}
-    (h : (if c = true then t1 else e1) = .ok env1')
-    (ht : t1 = .ok env1' → LiftEq outName env1 env1' env2 t2)
-    (he : e1 = .ok env1' → LiftEq outName env1 env1' env2 e2) :
-    LiftEq outName env1 env1' env2 (if c = true then t2 else e2) := by
-  cases c with
-  | true => exact ht h
-  | false => exact he h
-
-private theorem liftEq_bind {α : Type} {outName : String} {env1 env1' env2 : OnnxValEnv}
-    {m : Except String α} {k1 k2 : α → Except String OnnxValEnv}
-    (h : (m >>= k1) = .ok env1')
-    (hk : ∀ a, k1 a = .ok env1' → LiftEq outName env1 env1' env2 (k2 a)) :
-    LiftEq outName env1 env1' env2 (m >>= k2) := by
-  obtain ⟨a, hm, h1⟩ := except_bind_ok h
-  obtain ⟨y, hy, h2⟩ := hk a h1
-  exact ⟨y, hy, except_bind_eq_ok hm h2⟩
-
-private theorem liftEq_pure_cons {outName : String} {env1 env1' env2 : OnnxValEnv}
-    {y : TensorVal UInt16}
-    (h : (pure ((outName, y) :: env1) : Except String OnnxValEnv) = .ok env1') :
-    LiftEq outName env1 env1' env2 (pure ((outName, y) :: env2)) := by
-  cases h; exact ⟨y, rfl, rfl⟩
-
-private theorem liftEq_ite_bool_false {outName : String} {env1 env1' env2 : OnnxValEnv}
-    {c : Bool} {a b : Except String OnnxValEnv}
-    (hc : c = false) (hb : LiftEq outName env1 env1' env2 b) :
-    LiftEq outName env1 env1' env2 (if c = true then a else b) := by
-  rw [hc]; exact hb
 
 private theorem liftEq_opt_reshape_jp {outName : String} {env1 env1' env2 : OnnxValEnv}
     {c : Bool} {o : Option (TensorVal UInt16)} {fallback : TensorVal UInt16} {err : String}
@@ -140,7 +78,7 @@ theorem evalOnnxReduceMean_out {opset : Int} {i64 : OnnxInt64InitMap}
       by_cases h18 : opset < 18
       · rw [ite_eq_left h18] at h5; exact ⟨_, except_bind_pure_ok h5⟩
       · rw [ite_eq_right h18] at h5
-        refine except_ite_branch_ok h5 (fun hA2 => ?_) (fun hNoA2 => ⟨_, except_bind_pure_ok hNoA2⟩)
+        refine eite_branch h5 (fun hA2 => ?_) (fun hNoA2 => ⟨_, except_bind_pure_ok hNoA2⟩)
         replace hA2 := have_elim hA2
         cases hAx : onnxInt64EnvLookup i64 nd.inputs[1]! with
         | none => rw [hAx] at hA2; cases hA2
@@ -149,22 +87,22 @@ theorem evalOnnxReduceMean_out {opset : Int} {i64 : OnnxInt64InitMap}
           have hAx2 := (except_ite_throw_any hA2).2; dsimp -zeta only at hAx2
           exact ⟨_, except_bind_pure_ok hAx2⟩
     clear h5; obtain ⟨rawAxes, h7⟩ := hRaw; dsimp -zeta only [jpRaw] at h7; clear jpRaw
-    refine except_ite_branch_ok h7 (fun hNoop => ?_) (fun hRed => ?_)
+    refine eite_branch h7 (fun hNoop => ?_) (fun hRed => ?_)
     · cases hNoop; exact ⟨hOut1, hNe, hND', x, rfl⟩
     · extract_lets -underBinder +onlyGivenNames _ jpSort at hRed
       have hSort : ∃ sa, jpSort sa = .ok env' := by
         clear_value jpSort
-        refine except_ite_branch_ok hRed (fun hE => ⟨_, except_bind_pure_ok hE⟩) (fun hNE => ?_)
+        refine eite_branch hRed (fun hE => ⟨_, except_bind_pure_ok hE⟩) (fun hNE => ?_)
         obtain ⟨sa, _, hSa⟩ := except_bind_ok hNE; exact ⟨sa, hSa⟩
       clear hRed; obtain ⟨sa, h8⟩ := hSort; dsimp -zeta only [jpSort] at h8; clear jpSort
       have h9 := (except_ite_throw_any h8).2; clear h8; dsimp -zeta only at h9
       extract_lets -underBinder +onlyGivenNames _ jpY at h9
       have hY : ∃ yKeep, jpY yKeep = .ok env' := by
         clear_value jpY
-        refine except_ite_branch_ok h9 (fun hE => ⟨_, except_bind_pure_ok hE⟩) (fun hNE => ?_)
+        refine eite_branch h9 (fun hE => ⟨_, except_bind_pure_ok hE⟩) (fun hNE => ?_)
         obtain ⟨yK, _, hYK⟩ := except_bind_ok hNE; exact ⟨yK, hYK⟩
       clear h9; obtain ⟨yKeep, h10⟩ := hY; dsimp -zeta only [jpY] at h10; clear jpY
-      refine except_ite_branch_ok h10 (fun hKd => ?_) (fun hSq => ?_)
+      refine eite_branch h10 (fun hKd => ?_) (fun hSq => ?_)
       · cases hKd; exact ⟨hOut1, hNe, hND', yKeep, rfl⟩
       · replace hSq := have_elim hSq
         cases hR : evalReshape (dropAxesFromShapeAux 0 sa x.shape).toArray yKeep with
@@ -213,7 +151,7 @@ theorem evalOnnxGroupNorm_out {opset : Int} {fp16 : List OnnxInitSpec}
   extract_lets -underBinder +onlyGivenNames jpNorm at h10
   have hNorm : ∃ norm, jpNorm norm = .ok env' := by
     clear_value jpNorm
-    refine except_ite_branch_ok h10 (fun hG1 => ?_) (fun hGn => ?_)
+    refine eite_branch h10 (fun hG1 => ?_) (fun hGn => ?_)
     · obtain ⟨_, _, hG1⟩ := except_bind_ok hG1
       obtain ⟨_, _, hG1⟩ := except_bind_ok hG1
       obtain ⟨_, _, hG1⟩ := except_bind_ok hG1
@@ -221,7 +159,7 @@ theorem evalOnnxGroupNorm_out {opset : Int} {fp16 : List OnnxInitSpec}
       obtain ⟨_, _, hG1⟩ := except_bind_ok hG1
       obtain ⟨_, _, hG1⟩ := except_bind_ok hG1
       obtain ⟨norm4, _, hG1⟩ := except_bind_ok hG1
-      refine except_ite_branch_ok hG1 (fun h3D => ?_) (fun h4D => ⟨_, except_bind_pure_ok h4D⟩)
+      refine eite_branch hG1 (fun h3D => ?_) (fun h4D => ⟨_, except_bind_pure_ok h4D⟩)
       split at h3D
       · exact ⟨_, except_bind_pure_ok h3D⟩
       · cases h3D

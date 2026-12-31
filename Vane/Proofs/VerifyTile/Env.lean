@@ -1,6 +1,7 @@
 module
 
 import Vane.Proofs.ProofHelpers
+import Vane.Proofs.MachinePortHelpers
 public import Vane.Proofs.VerifyTile.Axis
 import Vane.Proofs.VerifyTile.Partition
 import Vane.Proofs.BackendDag.Conv
@@ -183,28 +184,6 @@ theorem evalNeConvPixel_zeroWeights_eq
       unfold macProd; simp [hw0]
     rw [hMp, hMp]
 
-private theorem pePoolSumAxis_congr (k : Nat) (f g : Nat → F16Exact)
-    (h : ∀ i < k, f i = g i) : pePoolSumAxis k f = pePoolSumAxis k g := by
-  cases k with
-  | zero => rfl
-  | succ k1 =>
-    cases k1 with
-    | zero => simp [pePoolSumAxis, h 0 (by omega)]
-    | succ k2 =>
-      cases k2 with
-      | zero => simp [pePoolSumAxis, h 0 (by omega), h 1 (by omega)]
-      | succ k3 =>
-        cases k3 with
-        | zero => simp [pePoolSumAxis, h 0 (by omega), h 1 (by omega), h 2 (by omega)]
-        | succ k4 =>
-          cases k4 with
-          | zero => simp [pePoolSumAxis, h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega)]
-          | succ k5 =>
-            cases k5 with
-            | zero =>
-              simp [pePoolSumAxis, h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega), h 4 (by omega)]
-            | succ _ => rfl
-
 theorem evalPePoolPixel_window_eq
     {hT wT hF wF kh kw sy sx ptT plT ptF plF : Nat} {kind : PePoolKind}
     {readT readF : Nat → Nat → Nat → UInt16}
@@ -295,13 +274,13 @@ theorem evalPePoolPixel_window_eq
               if 0 ≤ ixInt ∧ ixInt < (wF : Int) then F16Exact.ofBits (readF ch iyInt.toNat ixInt.toNat)
               else ⟨false, 0, 0⟩
           else ⟨false, 0, 0⟩) := by
-      apply pePoolSumAxis_congr; intro ky hky
+      apply MachinePortHelpers.pePoolSumAxis_congr; intro ky hky
       by_cases hy1 : 0 ≤ ((oyT * sy + ky : Nat) : Int) - (ptT : Int) ∧
           ((oyT * sy + ky : Nat) : Int) - (ptT : Int) < (hT : Int)
       · have hy2 := (hY ky hky).mp hy1
         dsimp only
         rw [ite_pos' hy1, ite_pos' hy2]
-        apply pePoolSumAxis_congr; intro kx hkx
+        apply MachinePortHelpers.pePoolSumAxis_congr; intro kx hkx
         by_cases hx1 : 0 ≤ ((oxT * sx + kx : Nat) : Int) - (plT : Int) ∧
             ((oxT * sx + kx : Nat) : Int) - (plT : Int) < (wT : Int)
         · have hx2 := (hX kx hkx).mp hx1

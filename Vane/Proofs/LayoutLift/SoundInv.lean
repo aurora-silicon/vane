@@ -697,4 +697,42 @@ theorem evalNode_single_extract {sem : OpSemantics CoreOp CoreQuantScalar}
       simp only [List.map_cons, List.map_nil] at hOpEv
       exact ⟨inVals, outVal, hLu, hOpEv, hSm, by rw [hOutL]⟩
 
+theorem liftSemInv_keep_node_setup {sem : OpSemantics CoreOp CoreQuantScalar}
+    (hsem : LayoutLiftSem sem) {maxId : Nat} {origAvail : List Nat}
+    {envOrig envOrig1 envLift : Env CoreQuantScalar} {st : LayoutLiftState} {nd : IRNode CoreOp}
+    (hInv : LiftSemInv maxId origAvail envOrig envLift st)
+    (hNdNodup : nd.outputIds.Nodup)
+    (hNdDisj : ∀ v : Nat, v ∈ nd.outputIds → v ∉ origAvail)
+    (hNdLt : ∀ v : Nat, v ∈ nd.outputIds → v < maxId)
+    (hNdIn : ∀ v : Nat, v ∈ nd.inputs.toList → v ∈ origAvail)
+    (hEvOrig : evalNode sem envOrig nd = some envOrig1) :
+    ∃ envLift1,
+      evalNode sem envLift nd = some envLift1 ∧
+      LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift1 {
+        st with
+        tyMap := recordNodeTypes st.tyMap nd.outputs.toList
+        staticMap := updateStaticMap st.staticMap nd
+        revNodes := nd :: st.revNodes
+      } ∧
+      (∀ (stFinal : LayoutLiftState),
+        stFinal.revNodes = nd :: st.revNodes →
+        LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift1 stFinal →
+        ∃ newNds envLift',
+          stFinal.revNodes.reverse = st.revNodes.reverse ++ newNds ∧
+          evalNodes sem envLift newNds = some envLift' ∧
+          LiftSemInv maxId (origAvail ++ nd.outputIds) envOrig1 envLift' stFinal) ∧
+      (∀ v : Nat, ValidLiftId maxId origAvail st.nextVid v → envLift1 v = envLift v) ∧
+      (∀ v : Nat, v ∈ origAvail → envLift1 v = envLift v) := by
+  obtain ⟨envLift1, hEvNdLift, hBase⟩ :=
+    liftSemInv_keep_node hsem hInv hNdNodup hNdDisj hNdLt hNdIn hEvOrig
+  have hPresVal1 : ∀ v : Nat, ValidLiftId maxId origAvail st.nextVid v → envLift1 v = envLift v := by
+    intro v hv
+    obtain ⟨inVals, outVals, _, _, _, rfl⟩ := evalNode_some hEvNdLift
+    exact bindOutputs_not_mem envLift nd.outputs.toList outVals v (fun o ho heq =>
+      validLiftId_ne_new_orig hv (hNdLt o.1 (List.mem_map.mpr ⟨o, ho, rfl⟩))
+        (hNdDisj o.1 (List.mem_map.mpr ⟨o, ho, rfl⟩)) heq.symm)
+  exact ⟨envLift1, hEvNdLift, hBase,
+    fun _ hRev hI => ⟨[nd], envLift1, by rw [hRev]; simp, by simp [evalNodes, hEvNdLift], hI⟩,
+    hPresVal1, fun v hv => hPresVal1 v (validLiftId_of_mem_orig hInv.origLt hInv.nextGe hv)⟩
+
 end Vane.Proofs

@@ -33,39 +33,11 @@ open Vane.Proofs.ProofHelpers
 -- 5. `lowerGatherAct_sim`
 -- ============================================================================
 
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
-    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
-
-private theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
-    (throw e >>= k) = .ok r → P :=
-  fun h => nomatch h
-
 private theorem except_ite_throw_cps {ε α β : Type} {c : Bool} {e : ε}
     {k : α → Except ε β} {rest : Except ε β} {r : β} {P : Prop}
     (hk : c = false → rest = .ok r → P) :
     (if c = true then throw e >>= k else rest) = .ok r → P := by
   cases c with | true => exact except_throw_cps | false => exact hk rfl
-
-private theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : c = false → k () = .ok r → P) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  cases c with | true => exact except_throw_cps | false => exact hk rfl
-
-private theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : ¬p → k () = .ok r → P) :
-    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  intro h
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; cases h
-  · rw [ite_eq_right hp] at h; exact hk hp h
-
-private theorem except_bind_cps {ε α β : Type} {m : Except ε α}
-    {k : α → Except ε β} {r : β} {P : Prop}
-    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
-    (m >>= k) = .ok r → P := by
-  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
 
 private theorem normalizeGatherIndicesAux_props {axDim : Nat} :
     ∀ (raw : List Int) (norm : List Nat),
@@ -967,7 +939,7 @@ theorem lowerGatherAct_sim
     rw [← hRel.int64InitsEq]
     rw [decide_eq_true (by omega : nd.inputs.size ≥ 1), Bool.true_and] at hNotI64
     exact hNotI64
-  refine have_elim (have_elim (have_elim ?_))
+  refine have_elim_cps (have_elim_cps (have_elim_cps ?_))
   generalize hIdx : onnxInt64EnvLookup st.int64Inits nd.inputs[1]! = idx?
   cases idx? with
   | none => exact fun h => nomatch h
@@ -977,7 +949,7 @@ theorem lowerGatherAct_sim
     have hIdxLe1 : idxSpec.shape.length ≤ 1 := Nat.le_of_not_lt hIdxRk
     have hIdxE : onnxInt64EnvLookup evalSt.int64Inits nd.inputs[1]! = some idxSpec := by
       rw [← hRel.int64InitsEq]; exact hIdx
-    refine have_elim ?_
+    refine have_elim_cps ?_
     generalize hSv : lookupSymView st.symViews nd.inputs[0]! = sv?
     cases sv? with
     | some sv =>
@@ -986,7 +958,7 @@ theorem lowerGatherAct_sim
       | packedReshape _ _ _ _ _ _ | packedSliced _ _ _ _ _ _ _ _ | flatView _ _ _ => exact fun h => nomatch h
       | packedPermuted baseVid baseSh s k h dh batchFirst swapSH =>
         dsimp -zetaHave only
-        refine have_elim (have_elim (except_ite_throw_jp fun hAxBnd => have_elim (have_elim (except_ite_throw_jp fun hExpAx =>
+        refine have_elim_cps (have_elim_cps (except_ite_throw_jp fun hAxBnd => have_elim_cps (have_elim_cps (except_ite_throw_jp fun hExpAx =>
           except_bind_cps fun normIdx hNorm => ?_))))
         cases normIdx with
         | nil => exact fun h => nomatch h
@@ -995,7 +967,7 @@ theorem lowerGatherAct_sim
           | cons _ _ => exact fun h => nomatch h
           | nil =>
             dsimp -zetaHave only
-            refine have_elim (except_ite_throw_jp fun hOutDimsN => except_bind_cps fun pC hEmC => ?_)
+            refine have_elim_cps (except_ite_throw_jp fun hOutDimsN => except_bind_cps fun pC hEmC => ?_)
             rcases pC with ⟨nv1, outVid, ndsC⟩
             intro hPure; cases hPure
             exact lowerGatherAct_sym_sim hDom hFreshEval hFreshEnv hOp hIO hNotI640 hRawAx hIdxE hIdxRk
@@ -1004,10 +976,10 @@ theorem lowerGatherAct_sim
       dsimp -zetaHave only
       refine except_bind_cps fun pIn hAct => ?_
       rcases pIn with ⟨inVid, inShape⟩; dsimp -zetaHave only
-      refine have_elim (except_ite_throw_jp fun hRkNe0 => have_elim (except_ite_throw_jp fun hAxBnd =>
-        have_elim (have_elim (except_bind_cps fun normIdx hNorm => have_elim (have_elim (have_elim (
+      refine have_elim_cps (except_ite_throw_jp fun hRkNe0 => have_elim_cps (except_ite_throw_jp fun hAxBnd =>
+        have_elim_cps (have_elim_cps (except_bind_cps fun normIdx hNorm => have_elim_cps (have_elim_cps (have_elim_cps (
         except_ite_throw_jp fun hOutPosB => except_ite_throw_jp fun hOutDimsN =>
-        except_ite_throw_jp fun hNormNe => have_elim (have_elim ?_))))))))
+        except_ite_throw_jp fun hNormNe => have_elim_cps (have_elim_cps ?_))))))))
       let ax := (if rawAxis < 0 then rawAxis + Int.ofNat inShape.length else rawAxis).toNat
       let outShape := inShape.take ax ++ idxSpec.shape ++ inShape.drop (ax + 1)
       have hOutDimsSome : (onnxShapeToDims? outShape).isSome = true := by

@@ -48,19 +48,6 @@ private theorem canonChw_h1_extent {base c w : Nat} (hc : 0 < c) :
   unfold MemPort.extent; dsimp only; simp only [Nat.sub_self, Nat.zero_mul, Nat.add_zero]
   rw [Nat.add_comm (2 * w), alignUp64_add_left (mul_mod_zero_of_right (alignUp64_dvd _)), Nat.add_comm, add_pred_mul hc]
 
-private theorem ebind {α β : Type} {P : Prop} {m : Except String α} {f : α → Except String β} {r : β}
-    (h : (m >>= f) = .ok r) (k : ∀ a, m = .ok a → f a = .ok r → P) : P := by
-  cases hm : m with | error _ => rw [hm] at h; cases h | ok a => rw [hm] at h; exact k a hm h
-private theorem ebind3 {α β γ δ : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {m3 : α → β → Except String γ} {f : α → β → γ → Except String δ} {r : δ}
-    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => f a b c) = .ok r)
-    (k : ∀ a b c, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → f a b c = .ok r → P) : P :=
-  ebind h fun a h1 h => ebind h fun b h2 h => ebind h fun c h3 h => k a b c h1 h2 h3 h
-private theorem ebind4 {α β γ δ ε : Type} {P : Prop} {m1 : Except String α} {m2 : α → Except String β}
-    {m3 : α → β → Except String γ} {m4 : α → β → γ → Except String δ} {f : α → β → γ → δ → Except String ε} {r : ε}
-    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => m4 a b c >>= fun d => f a b c d) = .ok r)
-    (k : ∀ a b c d, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → m4 a b c = .ok d → f a b c d = .ok r → P) : P :=
-  ebind h fun a h1 h => ebind3 h fun b c d h2 h3 h4 h => k a b c d h1 h2 h3 h4 h
 private theorem ebind_guard {α : Type} {P : Prop} {c : Bool} {msg : String} {k : Unit → Except String α} {r : α}
     (h : (guardOk c msg >>= k) = .ok r) (cont : c = true → k () = .ok r → P) : P :=
   ebind h fun _ hc hr => cont (guardOk_ok_dag hc) hr

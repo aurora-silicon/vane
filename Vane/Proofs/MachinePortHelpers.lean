@@ -99,7 +99,7 @@ theorem evalNeConvPixel_congr_gen
         rw [hRead ci hci _ (clamp_int_lt hPos.1) _ (clamp_int_lt hPos.2), hWeight ci hci tp htpLt]
       · rw [ite_eq_left rfl, ite_eq_left rfl, hWeight ci hci tp htpLt]
 
-private theorem pePoolSumAxis_congr (k : Nat) {f g : Nat → F16Exact}
+theorem pePoolSumAxis_congr (k : Nat) {f g : Nat → F16Exact}
     (h : ∀ i < k, f i = g i) : pePoolSumAxis k f = pePoolSumAxis k g := by
   cases k with | zero => rfl | succ k =>
   cases k with | zero => exact h 0 (Nat.zero_lt_succ 0) | succ k =>

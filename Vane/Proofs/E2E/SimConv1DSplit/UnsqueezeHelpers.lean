@@ -3,6 +3,7 @@ module
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimConv1DSplit.Shared
 import Vane.Proofs.E2E.SimExtendedBase
+import Vane.Proofs.E2E.SimExtendedViews.Helpers
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Bridged
 import Vane.Proofs.E2E.SimTensorOpsHelpers.Concat2D
 public import Vane.Proofs.E2E.SimHelpers.LookupConcat
@@ -30,172 +31,6 @@ open Vane.Proofs.ProofHelpers
 -- ============================================================================
 -- 5. `Unsqueeze` (`lowerUnsqueeze_sim`) & `Squeeze` (`lowerSqueeze_sim`)
 -- ============================================================================
-
-private theorem insertSortedNat_mem (x a : Nat) (xs : List Nat) :
-    a ∈ insertSortedNat x xs ↔ a = x ∨ a ∈ xs := by
-  induction xs with
-  | nil => simp [insertSortedNat]
-  | cons y ys ih =>
-    unfold insertSortedNat
-    split
-    · simp
-    · simp only [List.mem_cons, ih]
-      exact ⟨fun h => by rcases h with rfl | rfl | h <;> simp [*],
-             fun h => by rcases h with rfl | rfl | h <;> simp [*]⟩
-
-private theorem insertSortedNat_length (x : Nat) (xs : List Nat) :
-    (insertSortedNat x xs).length = xs.length + 1 := by
-  induction xs with
-  | nil => rfl
-  | cons y ys ih =>
-    unfold insertSortedNat
-    split
-    · rfl
-    · simp [ih]
-
-private theorem insertSortedNat_nodup {x : Nat} {xs : List Nat}
-    (hx : x ∉ xs) (hNd : xs.Nodup) : (insertSortedNat x xs).Nodup := by
-  induction xs with
-  | nil => exact List.nodup_cons.mpr ⟨by simp, List.nodup_nil⟩
-  | cons y ys ih =>
-    obtain ⟨hyNot, hYsNd⟩ := List.nodup_cons.mp hNd
-    have hxNeY : x ≠ y := fun h => hx (h ▸ List.mem_cons_self)
-    have hxNotYs : x ∉ ys := fun h => hx (List.mem_cons_of_mem _ h)
-    unfold insertSortedNat
-    split
-    · exact List.nodup_cons.mpr ⟨hx, hNd⟩
-    · refine List.nodup_cons.mpr ⟨fun hIn => ?_, ih hxNotYs hYsNd⟩
-      rcases (insertSortedNat_mem x y ys).mp hIn with hEq | hInYs
-      · exact hxNeY hEq.symm
-      · exact hyNot hInYs
-
-private theorem normalizeSortUniqueAxesAux_props {opName : String} {rank : Nat}
-    {seen res : List Nat} {raw : List Int}
-    (hSeenNd : seen.Nodup)
-    (hSeenLt : ∀ a ∈ seen, a < rank)
-    (hOk : normalizeSortUniqueAxesAux opName rank seen raw = .ok res) :
-    res.Nodup ∧ (∀ a ∈ res, a < rank) ∧ res.length = seen.length + raw.length := by
-  induction raw generalizing seen with
-  | nil =>
-    unfold normalizeSortUniqueAxesAux at hOk
-    cases hOk
-    exact ⟨hSeenNd, hSeenLt, by simp⟩
-  | cons aRaw rest ih =>
-    unfold normalizeSortUniqueAxesAux at hOk
-    dsimp only at hOk
-    by_cases hBad : ((if aRaw < 0 then aRaw + (rank : Int) else aRaw) < 0 ||
-        (if aRaw < 0 then aRaw + (rank : Int) else aRaw) >= (rank : Int)) = true
-    · simp [hBad] at hOk
-    · have hBadF : (decide ((if aRaw < 0 then aRaw + (rank : Int) else aRaw) < 0) ||
-          decide ((if aRaw < 0 then aRaw + (rank : Int) else aRaw) ≥ (rank : Int))) = false :=
-        Bool.eq_false_iff.mpr hBad
-      simp only [hBadF, Bool.false_eq_true, ↓reduceIte] at hOk
-      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hBadF
-      by_cases hDup : seen.contains (if aRaw < 0 then aRaw + (rank : Int) else aRaw).toNat = true
-      · simp only [hDup, ↓reduceIte] at hOk; cases hOk
-      · have hDupF : seen.contains (if aRaw < 0 then aRaw + (rank : Int) else aRaw).toNat = false :=
-          Bool.eq_false_iff.mpr hDup
-        simp only [hDupF, Bool.false_eq_true, ↓reduceIte] at hOk
-        have hNotMem : (if aRaw < 0 then aRaw + ↑rank else aRaw).toNat ∉ seen := fun hIn =>
-          hDup (List.contains_iff_mem.mpr hIn)
-        have hAxLt : (if aRaw < 0 then aRaw + ↑rank else aRaw).toNat < rank := by omega
-        have hInsNd := insertSortedNat_nodup hNotMem hSeenNd
-        have hInsLt : ∀ a ∈ insertSortedNat (if aRaw < 0 then aRaw + ↑rank else aRaw).toNat seen, a < rank := by
-          intro a ha
-          rcases (insertSortedNat_mem _ _ _).mp ha with rfl | hM
-          · exact hAxLt
-          · exact hSeenLt a hM
-        obtain ⟨hNd, hLt, hLen⟩ := ih hInsNd hInsLt hOk
-        refine ⟨hNd, hLt, ?_⟩
-        rw [hLen, insertSortedNat_length]
-        simp; omega
-
-private theorem filter_range_step_mem {idx rem : Nat} {axes : List Nat}
-    (hNd : axes.Nodup) (hMem : idx ∈ axes) :
-    (axes.filter (fun a => decide (idx ≤ a) && decide (a < idx + (rem + 1)))).length =
-      (axes.filter (fun a => decide (idx + 1 ≤ a) && decide (a < idx + 1 + rem))).length + 1 := by
-  induction axes with
-  | nil => cases hMem
-  | cons hd tl ih =>
-    obtain ⟨hHdNot, hTlNd⟩ := List.nodup_cons.mp hNd
-    rcases List.mem_cons.mp hMem with rfl | hInTl
-    · have hEqTail : tl.filter (fun a => decide (idx ≤ a) && decide (a < idx + (rem + 1))) =
-          tl.filter (fun a => decide (idx + 1 ≤ a) && decide (a < idx + 1 + rem)) := by
-        apply List.filter_congr
-        intro a ha
-        have hNe : a ≠ idx := fun h => hHdNot (h ▸ ha)
-        by_cases h1 : idx + 1 ≤ a <;> by_cases h2 : a < idx + 1 + rem <;> simp [h1, h2] <;> omega
-      have hT : (decide (idx ≤ idx) && decide (idx < idx + (rem + 1))) = true := by
-        simp
-      have hF : (decide (idx + 1 ≤ idx) && decide (idx < idx + 1 + rem)) = false := by
-        have hN : ¬(idx + 1 ≤ idx) := by omega
-        simp [hN]
-      simp only [List.filter_cons, hT, hF, ↓reduceIte, Bool.false_eq_true, List.length_cons, hEqTail]
-    · have hNe : hd ≠ idx := fun h => hHdNot (h ▸ hInTl)
-      have hSame : (decide (idx ≤ hd) && decide (hd < idx + (rem + 1))) =
-          (decide (idx + 1 ≤ hd) && decide (hd < idx + 1 + rem)) := by
-        by_cases h1 : idx + 1 ≤ hd <;> by_cases h2 : hd < idx + 1 + rem <;> simp [h1, h2] <;> omega
-      simp only [List.filter_cons, hSame]
-      split
-      · simp only [List.length_cons, ih hTlNd hInTl]
-      · exact ih hTlNd hInTl
-
-private theorem filter_nodup_range_le (l : List Nat) (lo n : Nat) (hNd : l.Nodup) :
-    (l.filter (fun a => decide (lo ≤ a) && decide (a < lo + n))).length ≤ n := by
-  induction n generalizing lo with
-  | zero =>
-    have hEmpty : l.filter (fun a => decide (lo ≤ a) && decide (a < lo + 0)) = [] := by
-      rw [List.filter_eq_nil_iff]
-      intro a _; simp
-    rw [hEmpty]; exact Nat.zero_le 0
-  | succ n' ihn =>
-    by_cases hLo : lo ∈ l
-    · rw [filter_range_step_mem (rem := n') hNd hLo]
-      exact Nat.succ_le_succ (ihn (lo + 1))
-    · have hEq : l.filter (fun a => decide (lo ≤ a) && decide (a < lo + (n' + 1))) =
-          l.filter (fun a => decide (lo + 1 ≤ a) && decide (a < lo + 1 + n')) := by
-        apply List.filter_congr
-        intro a ha
-        have hNe : a ≠ lo := fun h => hLo (h ▸ ha)
-        by_cases h1 : lo + 1 ≤ a <;> by_cases h2 : a < lo + 1 + n' <;> simp [h1, h2] <;> omega
-      rw [hEq]
-      exact Nat.le_trans (ihn (lo + 1)) (Nat.le_succ _)
-
-private theorem shapeProd_insertUnitAxesAux (idx : Nat) (axes : List Nat) (rem : Nat)
-    (inDims : List Nat) (hNd : axes.Nodup)
-    (hCnt : (axes.filter (fun a => decide (idx ≤ a) && decide (a < idx + rem))).length + inDims.length = rem) :
-    shapeProd (insertUnitAxesAux idx axes rem inDims) = shapeProd inDims := by
-  induction rem generalizing idx inDims with
-  | zero =>
-    have hNil : inDims = [] := List.eq_nil_of_length_eq_zero (by omega)
-    subst hNil; rfl
-  | succ rem ih =>
-    unfold insertUnitAxesAux
-    by_cases hCont : axes.contains idx = true
-    · simp only [hCont, ↓reduceIte]
-      have hMem : idx ∈ axes := List.contains_iff_mem.mp hCont
-      have hStep := filter_range_step_mem (rem := rem) hNd hMem
-      have hCnt' : (axes.filter (fun a => decide (idx + 1 ≤ a) && decide (a < idx + 1 + rem))).length +
-          inDims.length = rem := by omega
-      simp only [shapeProd, Nat.one_mul]
-      exact ih (idx + 1) inDims hCnt'
-    · have hContF : axes.contains idx = false := Bool.eq_false_iff.mpr hCont
-      simp only [hContF, Bool.false_eq_true, ↓reduceIte]
-      have hNotMem : idx ∉ axes := fun h => hCont (List.contains_iff_mem.mpr h)
-      have hFiltEq : axes.filter (fun a => decide (idx ≤ a) && decide (a < idx + (rem + 1))) =
-          axes.filter (fun a => decide (idx + 1 ≤ a) && decide (a < idx + 1 + rem)) := by
-        apply List.filter_congr
-        intro a ha
-        have hNe : a ≠ idx := fun h => hNotMem (h ▸ ha)
-        by_cases h1 : idx + 1 ≤ a <;> by_cases h2 : a < idx + 1 + rem <;> simp [h1, h2] <;> omega
-      rw [hFiltEq] at hCnt
-      have hLenLe := filter_nodup_range_le axes (idx + 1) rem hNd
-      cases inDims with
-      | nil => simp at hCnt; omega
-      | cons d ds =>
-        simp only [List.length_cons] at hCnt
-        simp only [shapeProd]
-        rw [ih (idx + 1) ds (by omega)]
 
 private theorem shapeProd_dropAxesFromShapeAux_units (idx : Nat) (axes sh : List Nat)
     (hUnits : ∀ a ∈ axes, idx ≤ a → sh.getD (a - idx) 0 = 1) :
@@ -280,14 +115,15 @@ theorem resolveOnnxUnsqueezeShape_props {inShape outShape : List Nat} {axesVals 
     | none => rw [hD] at hOutDimsNone; cases hOutDimsNone
     | some d => exact ⟨d, rfl⟩
   obtain ⟨hNd, hLt, hLen⟩ :=
-    normalizeSortUniqueAxesAux_props List.nodup_nil (fun _ h => by cases h) hSort
+    normalizeSortUniqueAxesAux_props "Unsqueeze" (inShape.length + axesVals.size) [] axesVals.toList
+      List.nodup_nil (fun _ h => by cases h) hSort
   have hFiltAll : sortedAxes.filter (fun a => decide (0 ≤ a) && decide (a < 0 + (inShape.length + axesVals.size))) = sortedAxes := by
     rw [List.filter_eq_self]
     intro a ha
     have := hLt a ha
     simp; omega
   have hProd : shapeProd (insertUnitAxesAux 0 sortedAxes (inShape.length + axesVals.size) inShape) = shapeProd inShape := by
-    apply shapeProd_insertUnitAxesAux 0 sortedAxes (inShape.length + axesVals.size) inShape hNd
+    apply shapeProd_insertUnitAxesAux_v 0 sortedAxes (inShape.length + axesVals.size) inShape hNd
     rw [hFiltAll, hLen]
     simp; omega
   exact ⟨by rw [hDOut]; rfl, onnxShapeToDims?_all_pos hDOut, hProd⟩
