@@ -52,23 +52,6 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 
 namespace OnnxConv1DSplitTests
 
--- ============================================================================
--- Local Protobuf Helpers
--- ============================================================================
-
-private def pbCastToI64 (name inName outName : String) : ProtoBuilder :=
-  pbNode "Cast" name #[inName] #[outName] #[pbAttrInt "to" 7]
-
-private def mkDetPal4Codebook (seed : Nat) : Array UInt16 :=
-  Array.ofFn (n := 16) fun i =>
-    smallFp16Vals.getD ((i.val * 3 + seed) % smallFp16Vals.size) 0x3000
-
-private def mkDetInt8Bytes (n : Nat) (seed : Nat) : ByteArray :=
-  ByteArray.mk (Array.ofFn (n := n) fun i =>
-    -- Values in [-4, 3] encoded as two's-complement INT8 bytes (small to avoid FP16 overflow)
-    let v : Int := ((i.val * 5 + seed * 3) % 8 : Nat) - 4
-    (if v < 0 then (v + 256).toNat else v.toNat).toUInt8)
-
 private def checkHasQuantConv (lbl : String) (fmt : QuantFormat)
     (tgt : Target) (chain : VerifiedUnifiedChain) : Except String Unit := do
   match chain.kind with
@@ -254,7 +237,7 @@ private def testConv1DQuantPal (_ : Unit) : Except String Unit := do
   let scaleInit := pbTensorFp16Raw "ws" #[16] (mkDetFp16Words 16 22 quantScaleFp16Vals)
 
   -- 2a. INT8 pointwise 1D-Conv (per-channel axis=0, with bias)
-  let wqInt8 := pbQuantRawTensor "wq" onnxInt8 #[16, 8, 1] (mkDetInt8Bytes (16 * 8) 23)
+  let wqInt8 := pbQuantRawTensor "wq" onnxInt8 #[16, 8, 1] (mkDetSmallInt8Bytes (16 * 8) 23)
   let deqInt8 := pbNode "DequantizeLinear" "deq_i8" #["wq", "ws"] #["wd"] #[pbAttrInt "axis" 0]
   let convInt8 := pbNode "Conv" "conv_i8" #["x", "wd", "b"] #["y"] conv1Attrs
   let gInt8 := pbGraph "conv1d_int8" #[pbVITyped "x" #[1, 8, 12]] #[pbVITyped "y" #[1, 16, 12]]
@@ -284,7 +267,7 @@ private def testConv1DQuantPal (_ : Unit) : Except String Unit := do
     (checkChain := checkHasQuantConv "conv1d_pal4_k1" (.pal 4))
 
   -- 2d. Negative rejection: K=3 quantized 1D-Conv
-  let wqK3 := pbQuantRawTensor "wq" onnxInt8 #[16, 8, 3] (mkDetInt8Bytes (16 * 8 * 3) 27)
+  let wqK3 := pbQuantRawTensor "wq" onnxInt8 #[16, 8, 3] (mkDetSmallInt8Bytes (16 * 8 * 3) 27)
   let convK3 := pbNode "Conv" "conv_i8_k3" #["x", "wd"] #["y"]
     #[pbAttrInts "kernel_shape" #[3], pbAttrInts "strides" #[1], pbAttrInts "pads" #[1, 1]]
   let gK3 := pbGraph "conv1d_int8_k3" #[pbVITyped "x" #[1, 8, 12]] #[pbVITyped "y" #[1, 16, 12]]

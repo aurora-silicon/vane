@@ -51,14 +51,6 @@ Exercises bit-exact end-to-end `--strict-verified` compilation and execution (`M
 
 namespace VerifiedTests
 
-private def mkF16ConstBytes (ws : Array UInt16) : ByteArray :=
-  Id.run do
-    let mut out := ByteArray.emptyWithCapacity (2 * ws.size)
-    for w in ws do
-      out := out.push (w &&& 0xff).toUInt8
-      out := out.push ((w >>> 8) &&& 0xff).toUInt8
-    return out
-
 private def mkQ15SafeBytes (count seed : Nat) : ByteArray :=
   let pal : Array UInt16 := #[
     0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00,
@@ -162,10 +154,10 @@ private def checkLogical2DPositive (parallel : Bool) : Except String Unit := do
         nodes := #[
           { name := "add_rt", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(3, ty)] },
           { name := "mul_sc_rt", op := .elemBinary .mul, inputs := #[3, 2], outputs := #[(4, ty)] },
-          { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
+          { name := "csc", op := .const (.fp16 (u16ArrayToBytes #[0x3800])),
             inputs := #[], outputs := #[(5, { shape := #[1], dtype := .fp16 })] },
           { name := "mul_csc", op := .elemBinary .mul, inputs := #[4, 5], outputs := #[(6, ty)] },
-          { name := "csc2", op := .const (.fp16 (mkF16ConstBytes #[0x3c00])),
+          { name := "csc2", op := .const (.fp16 (u16ArrayToBytes #[0x3c00])),
             inputs := #[], outputs := #[(7, mkTy2D 1)] },
           { name := "add_csc2", op := .elemBinary .add, inputs := #[6, 7], outputs := #[(8, ty)] }
         ]
@@ -183,10 +175,10 @@ private def checkLogical2DPositive (parallel : Bool) : Except String Unit := do
           { name := "c2d", op := .const (.fp16 (mkQ15SafeBytes 8 6115)),
             inputs := #[], outputs := #[(5, mkTy2D 8)] },
           { name := "sub_c2d_lhs", op := .elemBinary .sub, inputs := #[5, 4], outputs := #[(6, ty)] },
-          { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
+          { name := "csc", op := .const (.fp16 (u16ArrayToBytes #[0x3800])),
             inputs := #[], outputs := #[(7, { shape := #[1], dtype := .fp16 })] },
           { name := "mul_csc", op := .elemBinary .mul, inputs := #[6, 7], outputs := #[(8, ty)] },
-          { name := "csc2", op := .const (.fp16 (mkF16ConstBytes #[0x3c00])),
+          { name := "csc2", op := .const (.fp16 (u16ArrayToBytes #[0x3c00])),
             inputs := #[], outputs := #[(9, mkTy2D 1)] },
           { name := "add_csc2", op := .elemBinary .add, inputs := #[8, 9], outputs := #[(10, ty)] }
         ]
@@ -319,7 +311,7 @@ private def checkLogical3DPositive (parallel : Bool) : Except String Unit := do
           { name := "si", op := .lut (.lut .silu), inputs := #[4], outputs := #[(5, ty)] },
           { name := "add_11k", op := .elemBinary .add, inputs := #[5, 1], outputs := #[(6, ty)] },
           { name := "mul_111", op := .elemBinary .mul, inputs := #[6, 2], outputs := #[(7, ty)] },
-          { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
+          { name := "csc", op := .const (.fp16 (u16ArrayToBytes #[0x3800])),
             inputs := #[], outputs := #[(8, { shape := #[1], dtype := .fp16 })] },
           { name := "add_csc", op := .elemBinary .add, inputs := #[7, 8], outputs := #[(9, ty)] }
         ]
@@ -343,7 +335,7 @@ private def checkLogical3DPositive (parallel : Bool) : Except String Unit := do
           { name := "chmk", op := .const (.fp16 (mkQ15SafeBytes (2 * 4 * 8) 6235)),
             inputs := #[], outputs := #[(10, ty)] },
           { name := "sub_chmk", op := .elemBinary .sub, inputs := #[10, 9], outputs := #[(11, ty)] },
-          { name := "csc", op := .const (.fp16 (mkF16ConstBytes #[0x3800])),
+          { name := "csc", op := .const (.fp16 (u16ArrayToBytes #[0x3800])),
             inputs := #[], outputs := #[(12, { shape := #[1], dtype := .fp16 })] },
           { name := "add_csc", op := .elemBinary .add, inputs := #[11, 12], outputs := #[(13, ty)] }
         ]

@@ -48,17 +48,6 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 
 namespace OnnxRmsNormNegTests
 
--- ============================================================================
--- Local Protobuf Helpers (Palettized / Edge FP16)
--- ============================================================================
-
-private def pbCastToI64 (name inName outName : String) : ProtoBuilder :=
-  pbNode "Cast" name #[inName] #[outName] #[pbAttrInt "to" 7]
-
-private def mkDetPal4Codebook (seed : Nat) : Array UInt16 :=
-  Array.ofFn (n := 16) fun i =>
-    smallFp16Vals.getD ((i.val * 3 + seed) % smallFp16Vals.size) 0x3000
-
 /-- Edge FP16 values covering `+0.0`, `-0.0`, subnormals, normals, and `±inf` (no NaNs). -/
 private def negEdgeFp16Vals : Array UInt16 := #[
   0x0000, -- +0.0

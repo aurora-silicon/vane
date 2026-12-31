@@ -38,7 +38,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   let base3Dw ← awaitFixture base3DwT
 
   -- =========================================================================
-  -- M2.5 Architecture Refactor: Silicon Safety vs Chooser Policy & Program IR
+  -- Silicon Safety vs Chooser Policy & Program IR Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m2.5: Vane.Verify accepts silicon-safe task with relaxed chooser policy (F > ceil_log2(Cout))" (do
@@ -95,7 +95,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M3 Checked Nat -> UInt32/UInt64 Overflow Tests
+  -- Checked Nat -> UInt32/UInt64 Overflow Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkErr "m3 neg: natToU32Checked rejects 1 <<< 32" (do
@@ -588,7 +588,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "64-byte aligned")
 
   -- =========================================================================
-  -- Milestone 3 Tests: Float16, PE, 128B LUTs, Fused Conv+LUT, & M3 Verifier
+  -- Float16, PE, 128B LUTs, Fused Conv+LUT, & PE/LUT Verifier Tests
   -- =========================================================================
 
   -- 1. Float16 / Float32 / math helpers
@@ -1141,7 +1141,7 @@ public def runPeLutTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "exceeds chunk end")
 
   -- =========================================================================
-  -- Milestone 3 Review Hardening Tests (B1+Q1, B2, Q4, Q3, M1, M2, M3, N1-N5)
+  -- PE & LUT Review Hardening Tests (B1+Q1, B2, Q4, Q3, M1, M2, M3, N1-N5)
   -- =========================================================================
 
   -- B1+Q1: PE & standalone NE-act direct-mode L2 output ring reservation & disjointness

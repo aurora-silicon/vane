@@ -22,7 +22,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ============================================================================
--- Milestone C1: Parameterized SSA TensorIR (HighOp -> CoreOp), Rewriter & PTQ
+-- Parameterized SSA TensorIR (HighOp -> CoreOp), Rewriter & PTQ Tests
 -- ============================================================================
 
 namespace TensorIRTests

@@ -2,7 +2,8 @@ module
 
 public import Test.Harness
 import Test.Onnx.Common
-import Vane.Spec.FrozenE2E
+import Vane.Spec.FrozenUnifiedChain
+import Vane.Frontend.Lower
 
 open Vane.Binary
 open Vane.Float16
@@ -55,97 +56,17 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 
 namespace OnnxDenseTests
 
--- ============================================================================
--- Local Zero-Float Protobuf Helpers & Memoized Extended Spec Driver
--- ============================================================================
-
-private def pbF32BitsRawTensor (name : String) (dims : Array Int) (bits : Array UInt32) : ProtoBuilder :=
-  let raw := bits.foldl (init := ByteArray.emptyWithCapacity (4 * bits.size)) fun acc w =>
-    pushU32LE acc w
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 raw
-
-private def materializeTensorValDense (tv : TensorVal UInt16) : TensorVal UInt16 :=
-  let arr := Array.ofFn (n := shapeProd tv.shape) tv.data
-  { shape := tv.shape
-    data := fun idx => arr[idx.val]'(by simp [arr]) }
-
-private def materializeEnvPrefixDense : Nat → OnnxValEnv → OnnxValEnv
-  | 0, env => env
-  | n + 1, (nm, tv) :: rest => (nm, materializeTensorValDense tv) :: materializeEnvPrefixDense n rest
-  | _ + 1, [] => []
-
-private def evalOnnxBytesExtendedMemoized (rawOnnx : ByteArray)
-    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
-  let model ← parseOnnx rawOnnx
-  let opset ← extractDefaultOnnxOpset model.opsetImports.toList
-  let g := model.graph
-  let (fp16Inits, int64Inits, quantInits, f32Inits) ← extractOnnxAllInitSpecsWithF32 g
-  let inSpecs ← extractOnnxInputSpecs g
-  if g.outputs.isEmpty then
-    throw "evalOnnxBytesExtendedMemoized: ONNX graph has 0 outputs"
-  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
-  let mut st : OnnxEvalState := {
-    fp16Inits := fp16Inits.toList
-    quantInits := quantInits
-    int64Inits := int64Inits
-    f32Inits := f32Inits
-    deqEnv := []
-    env := buildOnnxInitEnv fp16Inits.toList envIn
-  }
-  for nd in g.nodes do
-    let prevLen := st.env.length
-    let st' ← evalOnnxNodeExtended opset st nd
-    let envM :=
-      if st'.env.length > prevLen then
-        materializeEnvPrefixDense (st'.env.length - prevLen) st'.env
-      else
-        st'.env
-    st := { st' with env := envM }
-  let outs ← collectOnnxOutputs st.env g.outputs.toList
-  pure outs.toArray
-
 private def checkOnnxDense0Ulp (label : String) (rawOnnx : ByteArray)
     (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
     (outShape : List Nat)
     (opts : CompileOnnxOpts := {})
     (checkChain : Target → VerifiedUnifiedChain → TaskVerifySummary → Except String Unit := fun _ _ _ => pure ()) :
-    Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outD ← dimsOfShape! label outShape
-  let wantSurfs ← evalOnnxBytesExtendedMemoized rawOnnx inSurfs
-  if wantSurfs.size != 1 then
-    throw s!"{label}: expected 1 output from evalOnnxBytesExtendedMemoized, got {wantSurfs.size}"
-  let want := wantSurfs[0]!
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
-    let some (hwx0, info0) := unifiedChainStepHwx? chain 0
-      | throw s!"{label}/{tgt.name}: missing step 0 HWX"
-    let (summary, _) ← verifyHwxTasksWithFootprints hwx0 info0 true
-    checkChain tgt chain summary
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
-    let got := gotSurfs[0]!
-    for hCh : ch in [:outD.c] do
-      for hR : r in [:outD.h] do
-        for hCol : col in [:outD.w] do
-          let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          if gv != wv then
-            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    Except String Unit :=
+  checkOnnxExtended0UlpMulti label rawOnnx inShapes inSurfs #[outShape] opts checkChain
 
 private def expectDenseReject (label : String) (rawOnnx : ByteArray)
-    (inSurfs : Array (Machine.Surface UInt16)) (detail : String) : Except String Unit := do
-  match compileOnnxBytes rawOnnx { target := .h17 } with
-  | .ok _ => throw s!"{label}: expected compileOnnxBytes to reject {detail}"
-  | .error _ => pure ()
-  match evalOnnxBytesExtendedMemoized rawOnnx inSurfs with
-  | .ok _ => throw s!"{label}: expected evalOnnxBytesExtendedMemoized to reject {detail}"
-  | .error _ => pure ()
+    (inSurfs : Array (Machine.Surface UInt16)) (detail : String) : Except String Unit :=
+  expectOnnxExtendedReject label rawOnnx inSurfs detail
 
 -- ============================================================================
 -- 1. LeakyRelu (default 0.01, custom 0.2, negative -0.1, 4D/3D/2D)

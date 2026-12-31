@@ -19,7 +19,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ===========================================================================
--- Milestone 5D Tests: Dynamic MatMul, Multi-Head SDPA, Full Transformer Block,
+-- Dynamic MatMul, Multi-Head SDPA, Full Transformer Block,
 -- and Dedicated Negative Verifier Tamper Tests
 -- ===========================================================================
 

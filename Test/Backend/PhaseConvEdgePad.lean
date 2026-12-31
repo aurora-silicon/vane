@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Backend.Common
 import Vane.Backend.ValidateDag
 import Vane.Backend.SyncAndEmit
 
@@ -23,6 +24,7 @@ open Vane.Backend.ValidateDag
 open Vane.Graph
 open Vane.Spec
 open Vane.Spec.Machine
+open BackendCommon
 
 /-!
 # Phase C1 Tests — NE Phase-Conv (`hx, vy ∈ {1, 2}`) + Edge-Replicate Padding (`edgePad`)
@@ -35,20 +37,13 @@ tests across both `Vane.Verify` and `Vane.Spec.Machine`.
 
 namespace PhaseConvEdgePadTests
 
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
-
 private def mkF16Array (n : Nat) (seed : Nat) : Array UInt16 :=
   Array.ofFn (n := n) fun i =>
     let k : Int := (((i.val * 17 + seed * 11 + 3) % 19) : Int) - 9
     floatToF16CanonicalZero (Float.ofInt k * 0.0625)
 
-private def mkF16Bytes (n : Nat) (seed : Nat) : ByteArray := Id.run do
-  let ws := mkF16Array n seed
-  let mut bs := ByteArray.emptyWithCapacity (2 * n)
-  for w in ws do
-    bs := pushU16LE bs w
-  return bs
+private def mkF16Bytes (n : Nat) (seed : Nat) : ByteArray :=
+  u16ArrayToBytes (mkF16Array n seed)
 
 private def mkNonZeroF16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
   fun ch r col =>
@@ -59,22 +54,6 @@ private def mkNonZeroF16Tensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :
 private def mkDagInputsNonZero (aneIn : AneProgram) (h : MultiDagAneProgram aneIn) (seed : Nat) :
     MultiDagAneInputs aneIn h :=
   fun i => mkNonZeroF16Tensor (multiDagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 13)
-
-private def expectedDagBytes (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
-    (hOut : 0 < (multiDagAneOuts aneIn h).size)
-    (xs : MultiDagAneInputs aneIn h) : ByteArray :=
-  let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, hOut⟩
-  let d := (multiDagAneOuts aneIn h)[oi].dims
-  let surf : Machine.Surface UInt16 := Array.ofFn (n := surfSpan d / 2) fun i =>
-    let b := 2 * i.val
-    let ch := b / surfPlane d
-    let r := b % surfPlane d / surfRow d
-    let xb := b % surfPlane d % surfRow d
-    if hc : ch < d.c ∧ r < d.h ∧ xb / 2 < d.w then
-      some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
-    else
-      none
-  bytesOfSurface surf
 
 private def mkInBytesNonZero (label : String) (aneIn : AneProgram) (seed : Nat) :
     Except String (Array ByteArray) :=

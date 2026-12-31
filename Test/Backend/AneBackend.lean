@@ -23,7 +23,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ============================================================================
--- Milestone C2: AneIR, Rolling L2 Cascades, MachineIR, Selective Spill & Multi-I/O
+-- AneIR, Rolling L2 Cascades, MachineIR, Selective Spill & Multi-I/O Tests
 -- ============================================================================
 
 namespace AneBackendTests

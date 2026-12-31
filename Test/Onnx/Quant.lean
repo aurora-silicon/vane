@@ -52,15 +52,6 @@ private def pbQuantInt32Tensor (name : String) (dataType : Nat) (dims : Array In
   let b2 := b1.writePackedInt32 5 vals
   b2.writeString 8 name
 
-/-- Encode a deterministic `INT8` weight/ZP array as raw two's-complement bytes (`-64..63`). -/
-private def mkDetInt8Bytes (n : Nat) (seed : Nat) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity n
-  for i in [:n] do
-    let v : Int := ((i * 13 + seed * 7 + 5) % 127 : Nat) - 63
-    let b : UInt8 := (if v < 0 then (v + 256).toNat else v.toNat).toUInt8
-    out := out.push b
-  return out
-
 /-- Encode a deterministic `UINT8` weight/ZP array (`0..255`). -/
 private def mkDetUint8Bytes (n : Nat) (seed : Nat) : ByteArray := Id.run do
   let mut out := ByteArray.emptyWithCapacity n
@@ -819,10 +810,7 @@ private def mkDetPalIndices (n numEntries seed : Nat) : Array UInt8 :=
 
 /-- Build a static `Cast(idx_q → idx_i64, to = INT64)` node with optional `saturate` attribute. -/
 private def pbCastToI64 (name : String) (saturate? : Option Int := none) : ProtoBuilder :=
-  let attrs := match saturate? with
-    | some s => #[pbAttrInt "to" 7, pbAttrInt "saturate" s]
-    | none => #[pbAttrInt "to" 7]
-  pbNode "Cast" name #["idx_q"] #["idx_i64"] attrs
+  OnnxCommon.pbCastToI64 name "idx_q" "idx_i64" saturate?
 
 /-- Shorthand for `expectQuantChain` on palettized weights (`scalePexp = 0`, `hasZeroPoint = false`). -/
 private def expectPalChain (lbl : String) (wBits : Nat)

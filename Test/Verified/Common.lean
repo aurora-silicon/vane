@@ -46,27 +46,12 @@ def palette : Array UInt16 := #[
   0x5640, 0xd640, 0x7bff, 0xfbff
 ]
 
-def mkTy (c h w : Nat) (dt : DType := .fp16) : TensorType :=
-  { shape := #[1, c, h, w], dtype := dt }
-
-def mkTy2D (c : Nat) (dt : DType := .fp16) : TensorType :=
-  { shape := #[1, c], dtype := dt }
-
-def mkTy3D (h m k : Nat) (dt : DType := .fp16) : TensorType :=
-  { shape := #[h, m, k], dtype := dt }
-
 def mkF16Bytes (count seed : Nat) : ByteArray :=
   let pal : Array UInt16 := #[
     0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00,
     0x3000, 0xb000, 0x0000, 0x2c00, 0xac00, 0x3600
   ]
-  Id.run do
-    let mut out := ByteArray.emptyWithCapacity (2 * count)
-    for i in [:count] do
-      let w := pal.getD ((i * 7 + seed * 5 + 3) % pal.size) 0x3400
-      out := out.push (w &&& 0xff).toUInt8
-      out := out.push ((w >>> 8) &&& 0xff).toUInt8
-    return out
+  u16ArrayToBytes (Array.ofFn (n := count) fun i => pal.getD ((i.val * 7 + seed * 5 + 3) % pal.size) 0x3400)
 
 def mkTensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
   fun ch r col =>
@@ -198,11 +183,7 @@ def expectStrictRejected (label : String) (g0 : SSAGraph CoreOp)
 
 def expectErrorContains {α : Type} (label needle : String) (res : Except String α) :
     Except String Unit :=
-  match res with
-  | .ok _ => throw s!"{label}: expected error containing {repr needle}, but succeeded"
-  | .error msg =>
-    if (msg.splitOn needle).length > 1 then pure ()
-    else throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
+  expectErrContains label needle res
 
 /-- Verify `Machine.runProgram` (and `runProgramConcurrent` / `runProgramConcurrentDonated` when
     `checkConc = true`) against `evalGraphOutputsMemo` across ALL packed outputs (`outputs.size ≥ 1`). -/
@@ -328,13 +309,89 @@ def patchConvTaskLutWord (hwx : ByteArray) (info : HwxInfo) (taskIdx wordIdx : N
 
 /-- Find the file byte offset of the payload word for `regAddr` in task `taskIdx`. -/
 def findRegFileOffsetAt (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
-    Except String Nat := do
-  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let tasks ← decodeTaskStream info.target text
-  let some t := tasks[taskIdx]? | throw s!"missing task {taskIdx}"
-  let some w := t.writes.find? (·.byteAddr == regAddr)
-    | throw s!"task {taskIdx}: register {toHex regAddr} not found"
-  pure (info.textSection.offset.toNat + w.payloadOffset)
+    Except String Nat :=
+  findTaskRegOffset hwx info taskIdx regAddr
+
+def mkIntQuantSpec (fmt : Vane.Quant.QuantFormat) (cout cin kh kw : Nat)
+    (storedScales : Array UInt16) (scalePexp : Nat := 0)
+    (zeroPoints : Option (Array UInt8) := none) (seed : Nat := 1) : Vane.Quant.QuantWeightSpec :=
+  let n := cout * cin * kh * kw
+  let codes := Id.run do
+    let mut out := ByteArray.emptyWithCapacity n
+    for i in [:n] do
+      let b : UInt8 := match fmt with
+        | .int8 =>
+          let v : Int := ((i * 19 + seed * 7 + 5) % 21 : Nat) - 10
+          if v < 0 then (256 + v).toNat.toUInt8 else v.toNat.toUInt8
+        | .uint8 => ((i * 17 + seed * 11 + 3) % 25).toUInt8
+        | .int4 =>
+          let v : Int := ((i * 13 + seed * 5 + 2) % 15 : Nat) - 7
+          if v < 0 then (256 + v).toNat.toUInt8 else v.toNat.toUInt8
+        | .uint4 => ((i * 11 + seed * 3 + 1) % 16).toUInt8
+        | .pal _ => 0
+      out := out.push b
+    return out
+  { format := fmt
+    codes := codes
+    scales := storedScales.map fun h => ldexp (f16ToFloat h) (-(scalePexp : Int))
+    scalePexp := scalePexp
+    storedScales := storedScales
+    zeroPoints := zeroPoints
+    palette := #[] }
+
+def mkPalQuantSpec (bits : Nat) (cout cin kh kw : Nat) (seed : Nat := 1) : Vane.Quant.QuantWeightSpec :=
+  let numEntries := (1 : Nat) <<< bits
+  let basePal : Array UInt16 := #[
+    0x0000, 0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400, 0xb400, 0x4000,
+    0xc000, 0x3000, 0xb000, 0x3600, 0xb600, 0x0001, 0x8001, 0x3a00
+  ]
+  let pal := Array.ofFn (n := numEntries) fun i =>
+    basePal.getD ((i.val + seed) % basePal.size) 0x3800
+  let n := cout * cin * kh * kw
+  let codes := Id.run do
+    let mut out := ByteArray.emptyWithCapacity n
+    for i in [:n] do
+      out := out.push ((i * 7 + seed * 3 + 1) % numEntries).toUInt8
+    return out
+  { format := .pal bits
+    codes := codes
+    scales := #[]
+    scalePexp := 0
+    storedScales := #[]
+    zeroPoints := none
+    palette := pal }
+
+def mkQuantConvGraph (tgt : Target) (inTy outTy : TensorType)
+    (kh kw : Nat) (pads : Array Nat) (q : Vane.Quant.QuantWeightSpec)
+    (bias? : Option (Array UInt16)) (act : Vane.Conv.ConvActivation := .none) : SSAGraph CoreOp :=
+  let cin := inTy.shape[1]!
+  let cout := outTy.shape[1]!
+  let wShape := #[cout, cin, kh, kw]
+  let baseNodes : Array (IRNode CoreOp) := #[
+    { name := "wq", op := .const (.quant q),
+      inputs := #[], outputs := #[(1, { shape := wShape, dtype := DType.ofQuantFormat q.format })] },
+    { name := "w_deq", op := .dequantize q.format,
+      inputs := #[1], outputs := #[(2, { shape := wShape, dtype := .fp16 })] }
+  ]
+  let (nodes, outId) := match bias? with
+    | none =>
+      (baseNodes.push {
+        name := "qconv", op := .conv kh kw 1 1 pads 1 false act,
+        inputs := #[0, 2], outputs := #[(3, outTy)]
+      }, 3)
+    | some bWords =>
+      let n1 := baseNodes.push {
+        name := "b", op := .const (.fp16 (u16ArrayToBytes bWords)),
+        inputs := #[], outputs := #[(3, { shape := #[cout], dtype := .fp16 })]
+      }
+      (n1.push {
+        name := "qconv", op := .conv kh kw 1 1 pads 1 true act,
+        inputs := #[0, 2, 3], outputs := #[(4, outTy)]
+      }, 4)
+  { target := tgt
+    inputs := #[(0, "x", inTy)]
+    nodes := nodes
+    outputs := #[outId] }
 
 
 /-- Helper: verify `g0` compiled under `--strict-verified` with an explicit `Env UInt16`

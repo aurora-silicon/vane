@@ -42,13 +42,6 @@ broadcast inputs and bundled static constant surfaces on both H16 and H17:
 
 namespace VerifiedTests
 
-private def f16WordsBytes (ws : Array UInt16) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity (2 * ws.size)
-  for w in ws do
-    out := out.push (w &&& 0xff).toUInt8
-    out := out.push ((w >>> 8) &&& 0xff).toUInt8
-  return out
-
 private def mkNonZeroF16Bytes (count seed : Nat) : ByteArray :=
   let pal : Array UInt16 := #[
     0x3800, 0xb800, 0x3c00, 0xbc00, 0x4000, 0xc000,
@@ -191,7 +184,7 @@ private def checkBroadcastInputsAndConstants (parallel : Bool) : Except String U
         target := tgt
         inputs := #[(0, "x", mkTy 32 1 96), (1, "s", mkTy 1 1 1)]
         nodes := #[
-          { name := "c", op := .const (.fp16 (f16WordsBytes #[0x3e00])),
+          { name := "c", op := .const (.fp16 (u16ArrayToBytes #[0x3e00])),
             inputs := #[], outputs := #[(2, mkTy 1 1 1)] },
           { name := "m", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(3, mkTy 32 1 96)] },
           { name := "out", op := .elemBinary .add, inputs := #[3, 2], outputs := #[(4, mkTy 32 1 96)] }
@@ -437,7 +430,7 @@ private def checkWStripBroadcastNegative : Except String Unit := do
     target := .h16
     inputs := #[(0, "x", mkTy 4 1 96)]
     nodes := #[
-      { name := "c", op := .const (.fp16 (f16WordsBytes nanWords)),
+      { name := "c", op := .const (.fp16 (u16ArrayToBytes nanWords)),
         inputs := #[], outputs := #[(1, mkTy 4 1 96)] },
       { name := "out", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 4 1 96)] }
     ]

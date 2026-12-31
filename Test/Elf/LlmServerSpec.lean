@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.Spec.LlmServer
+public import Vane.Spec.Drivers.AneH17Types
 
 /-!
 # Unit Tests for `Vane.Spec.LlmServer` (`Test.LlmServerSpec`)
@@ -40,14 +41,7 @@ open Vane.Spec.VaneMachine
 -- Helpers
 -- ============================================================================
 
-private def mkU16Table (ws : Array UInt16) : ByteArray := Id.run do
-  let mut ba := ByteArray.emptyWithCapacity (ws.size * 2)
-  for w in ws do
-    ba := ba.push (w &&& 0xff).toUInt8
-    ba := ba.push ((w >>> 8) &&& 0xff).toUInt8
-  return ba
-
-private def checkShmWellFormedBool (lay : ShmSlotLayout) : Bool :=
+public def checkShmWellFormedBool (lay : ShmSlotLayout) : Bool :=
   2 ≤ lay.numSlots &&
   0 < lay.inBytes &&
   0 < lay.outBytes &&
@@ -91,9 +85,9 @@ private def mkDummyModelSpec (maxSlots ctxLen vocabSize topK : Nat) : LlmModelSp
     maxSlots         := maxSlots
     topK             := topK
     maxPrefillTokens := ctxLen
-    embedTable       := mkU16Table (Array.replicate (vocabSize * hiddenSize) 0x3c00)
-    cosTable         := mkU16Table (Array.replicate (ctxLen * (headDim / 2)) 0x3c00)
-    sinTable         := mkU16Table (Array.replicate (ctxLen * (headDim / 2)) 0x0000)
+    embedTable       := u16ArrayToBytes (Array.replicate (vocabSize * hiddenSize) 0x3c00)
+    cosTable         := u16ArrayToBytes (Array.replicate (ctxLen * (headDim / 2)) 0x3c00)
+    sinTable         := u16ArrayToBytes (Array.replicate (ctxLen * (headDim / 2)) 0x0000)
     maskFP16         := 0xe3d0
     prefillChunks    := #[]
     decodeChunks     := #[{ rawOnnx := ByteArray.empty, layerStart := 0, layerCount := numLayers }]
@@ -218,7 +212,7 @@ public def runLlmServerSpecTests (parallel : Bool) : IO (Array TestResult) := do
   -- Test 3: PackEmbedDecode / PackEmbedPrefill / PackRoPEDecode / PackRoPEPrefill
   tasks := tasks.push (fun () => checkOk "llm-spec: packEmbed & packRoPE decode/prefill layouts + -0.0 canon" (do
     -- vocab=3, hidden=3 (with -0.0 in token 1 dim 1)
-    let embed := mkU16Table #[
+    let embed := u16ArrayToBytes #[
       0x3c00, 0x4000, 0x4200, -- tok 0
       0x4400, 0x8000, 0x4500, -- tok 1 (dim 1 = -0.0)
       0xbc00, 0xc000, 0x0001  -- tok 2
@@ -246,12 +240,12 @@ public def runLlmServerSpecTests (parallel : Bool) : IO (Array TestResult) := do
       throw "packEmbedPrefill byte offset / -0.0 canon mismatch"
 
     -- RoPE: ctxLen=3, headDim=4 => half=2
-    let cosTab := mkU16Table #[
+    let cosTab := u16ArrayToBytes #[
       0x3c00, 0x3800, -- pos 0
       0x8000, 0x3400, -- pos 1 (j=0 is -0.0)
       0x3000, 0x2c00  -- pos 2
     ]
-    let sinTab := mkU16Table #[
+    let sinTab := u16ArrayToBytes #[
       0x0000, 0x8000, -- pos 0
       0x3c00, 0xbc00, -- pos 1
       0x4000, 0xc000  -- pos 2
@@ -531,9 +525,9 @@ public def runLlmServerSpecTests (parallel : Bool) : IO (Array TestResult) := do
     -- fp16TableCleanBool sanity check
     if !fp16TableCleanBool spec.embedTable then
       throw "clean embedTable failed fp16TableCleanBool"
-    if fp16TableCleanBool (mkU16Table #[0x3c00, 0x8000]) then
+    if fp16TableCleanBool (u16ArrayToBytes #[0x3c00, 0x8000]) then
       throw "table containing -0.0 passed fp16TableCleanBool"
-    if fp16TableCleanBool (mkU16Table #[0x3c00, 0x7e00]) then
+    if fp16TableCleanBool (u16ArrayToBytes #[0x3c00, 0x7e00]) then
       throw "table containing NaN passed fp16TableCleanBool"
   ))
 

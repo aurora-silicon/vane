@@ -133,7 +133,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================
-  -- M0 Positive round-trip tests
+  -- HWX Container & Task Stream Positive Round-Trip Tests
   -- =========================================================================
 
   -- 1. H16 linear program (2 inputs, 1 output, sequential + bitmask records)
@@ -290,7 +290,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   let baseKernSecs ← unwrap "baseKernSecs" (buildSections baseKernHwx)
 
   -- =========================================================================
-  -- M0 Negative validator tests
+  -- HWX Container & Task Stream Negative Validator Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkErr "neg: bad magic" (do
@@ -450,7 +450,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "VM base")
 
   -- =========================================================================
-  -- M1 Register Schema & Bitfield Encoder Tests
+  -- Register Schema & Bitfield Encoder Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m1: register bitfield encode/decode round-trip" (do
@@ -525,7 +525,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "reserved")
 
   -- =========================================================================
-  -- M1 Tiling Legality & Independent Tile Chooser Tests
+  -- 1x1 Conv Tiling Legality & Independent Tile Chooser Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m1: legal H16 & H17 tilings accepted" (do
@@ -665,7 +665,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M1 Kernel Packer Tests
+  -- 1x1 Conv Kernel Packer Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m1: kernel packer exact placement (Cout=1, indivisible, multi-round, H16 rep vs H17)" (do
@@ -762,7 +762,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M1 Full compileConv1x1 Round-Trip & Static Verifier Tests
+  -- Full compileConv1x1 Round-Trip & Static Verifier Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m1: compileConv1x1 round-trip matrix (H16 & H17, bias/relu, Cout=1, staged, 2-round)" (do
@@ -861,7 +861,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M2 Register Schema & Bitfield Tests (0x0030, 0x003c[27], 0x4900[8], 0x5500[5])
+  -- 3x3 Conv Register Schema & Bitfield Tests (0x0030, 0x003c[27], 0x4900[8], 0x5500[5])
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m2: bitfields round-trip (dwGroups, neCommon wide3x3, neCfg sparse, kernelStage sparse)" (do
@@ -930,7 +930,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "fixed bits")
 
   -- =========================================================================
-  -- M2 inRows3x3 O(1) vs Brute-Force Equivalence Tests
+  -- inRows3x3 O(1) vs Brute-Force Equivalence Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m2: inRows3x3 O(1) matches brute-force across diverse (H, s, pad, TH)" (do
@@ -963,7 +963,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M2 Sparse Encoder / Decoder Round-Trip Tests
+  -- 3x3 Sparse Encoder / Decoder Round-Trip Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m2: sparse stream encode/decode round-trip (zeros, -0.0, mixed, non-16, LCG)" (do
@@ -1044,7 +1044,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M2 3x3 Tiling Validator & Independent O(1) Chooser Tests
+  -- 3x3 Tiling Validator & Independent O(1) Chooser Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkErr "m2 neg: 3x3 validator rejects stride=3" (do
@@ -1216,7 +1216,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M2 3x3 Kernel Packer Exact Layout & Sparse Decode Tests
+  -- 3x3 Kernel Packer Exact Layout & Sparse Decode Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m2: 3x3 kernel packer (dense s=1/s=2, depthwise F=4/F<4/C=1, H16 rep vs H17)" (do
@@ -1314,7 +1314,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- =========================================================================
-  -- M2 Full compileConv3x3 Round-Trip & Unified Static Verifier Tests
+  -- Full compileConv3x3 Round-Trip & Unified Static Verifier Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m2: compileConv3x3 round-trip matrix (H16 & H17, dense/dw, s=1/2, same/valid, bias/relu, wide3x3)" (do
@@ -1464,7 +1464,7 @@ public def runCoreTests (parallel : Bool := true) : IO (Array TestResult) := do
   ) "64 KiB")
 
   -- =========================================================================
-  -- M2 Tampered-Task Negative Verifier Tests
+  -- 3x3 Tampered-Task Negative Verifier Tests
   -- =========================================================================
 
   let base3DenseS1T ← spawnFixture parallel "base3DenseS1" fun () => compileConv3x3 .h17

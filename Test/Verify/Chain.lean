@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Verify.Common
 import Vane.UnifiedChain
 import Vane.Spec.FrozenVerifyChain
 
@@ -35,28 +36,13 @@ and tampered stage HWX bytes.
 
 namespace VerifyChainTests
 
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
-
-private def mkConvWeights (cout cin : Nat) (seed : Nat) : ByteArray := Id.run do
-  let n := cout * cin
-  let mut bs := ByteArray.emptyWithCapacity (2 * n)
-  let vals : Array UInt16 := #[0x3400, 0xb400, 0x3000, 0xb000, 0x3800, 0xb800, 0x2c00, 0xac00]
-  for i in [:n] do
-    let w := vals.getD ((i * 5 + seed) % vals.size) 0x3400
-    bs := pushU16LE bs w
-  return bs
+private def mkConvWeights (cout cin : Nat) (seed : Nat) : ByteArray :=
+  VerifyCommon.mkConvWeights (cout * cin) seed
 
 private def expectReject (label : String) (expectedSubstr : String)
     (prog : AneProgram) (part : PartitionedProgram) :
     Except String Unit :=
-  match verifyAndSealChain prog part with
-  | .ok _ => .error s!"{label}: expected verifyAndSealChain to reject tampered chain, but it succeeded"
-  | .error msg =>
-    if !expectedSubstr.isEmpty && (msg.splitOn expectedSubstr).length > 1 then
-      .ok ()
-    else
-      .error s!"{label}: rejected with unexpected error {repr msg} (expected substring {repr expectedSubstr})"
+  expectErrContains label expectedSubstr (verifyAndSealChain prog part)
 
 private def checkBundledConstantsChain : Except String Unit := do
   let tyIn := mkTy 4 7 8

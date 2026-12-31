@@ -19,7 +19,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ===========================================================================
--- Milestone 5C Tests: Views, Large-Channel Output-Split Conv1x1/Linear, S5 Multi-Writer
+-- Views, Large-Channel Output-Split Conv1x1/Linear, S5 Multi-Writer Tests
 -- ===========================================================================
 
 public def runViewsAndSplitsTests (parallel : Bool := true) : IO (Array TestResult) := do

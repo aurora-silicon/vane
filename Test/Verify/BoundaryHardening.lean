@@ -35,39 +35,16 @@ to confirm the 5-module TCB verifier enforces:
 
 namespace VerifyBoundaryHardeningTests
 
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
-
-private def mkTy3D (h m k : Nat) : TensorType :=
-  { shape := #[h, m, k], dtype := .fp16 }
-
-private def expectErrContains {α : Type} (label needle : String) (res : Except String α) :
-    Except String Unit :=
-  match res with
-  | .ok _ => throw s!"{label}: expected error containing {repr needle}, but succeeded"
-  | .error msg =>
-    if (msg.splitOn needle).length > 1 then pure ()
-    else throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
-
 private def compileDram (g : SSAGraph CoreOp) : Except String CompiledMachineProgram := do
   validateGraph g
   let aneProg ← lowerCoreToAne g { placement := .dram }
   let (_, cm) ← compileAneProgram aneProg .off true
   pure cm
 
-private def findRegOffset (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
-    Except String Nat := do
-  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let tasks ← decodeTaskStream info.target text
-  let some t := tasks[taskIdx]? | throw s!"missing task {taskIdx} (size={tasks.size})"
-  let some w := t.writes.find? (·.byteAddr == regAddr)
-    | throw s!"task {taskIdx}: register {toHex regAddr} not found"
-  pure (info.textSection.offset.toNat + w.payloadOffset)
-
 private def patchSrcDep (hwx : ByteArray) (info : HwxInfo)
     (taskIdx regAddr : Nat) (depName : String) (newKind newDist : Nat) :
     Except String (ByteArray × HwxInfo) := do
-  let off ← findRegOffset hwx info taskIdx regAddr
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
   let orig ← readU32LE hwx off
   let layout := srcDepMultiLayout depName
   let code ← decodeFieldChecked layout orig "code"
@@ -82,7 +59,7 @@ private def patchSrcDep (hwx : ByteArray) (info : HwxInfo)
 private def patchSrcDepDist (hwx : ByteArray) (info : HwxInfo)
     (taskIdx regAddr : Nat) (depName : String) (newDist : Nat) :
     Except String (ByteArray × HwxInfo) := do
-  let off ← findRegOffset hwx info taskIdx regAddr
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
   let orig ← readU32LE hwx off
   let layout := srcDepMultiLayout depName
   let depKind ← decodeFieldChecked layout orig "depKind"
@@ -91,7 +68,7 @@ private def patchSrcDepDist (hwx : ByteArray) (info : HwxInfo)
 private def patchRegU32 (hwx : ByteArray) (info : HwxInfo)
     (taskIdx regAddr : Nat) (f : UInt32 → UInt32) :
     Except String (ByteArray × HwxInfo) := do
-  let off ← findRegOffset hwx info taskIdx regAddr
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
   let orig ← readU32LE hwx off
   let patched ← putU32LE hwx off (f orig)
   let newInfo ← validateHwx patched
@@ -111,7 +88,7 @@ private def patchExtProducerTask (hwx : ByteArray) (info : HwxInfo)
 
 private def clearChunkSlotKeepLive (hwx : ByteArray) (info : HwxInfo)
     (taskIdx slotIdx : Nat) : Except String (ByteArray × HwxInfo) := do
-  let off ← findRegOffset hwx info taskIdx (regChunkSlot slotIdx)
+  let off ← findTaskRegOffset hwx info taskIdx (regChunkSlot slotIdx)
   let orig ← readU32LE hwx off
   let kl ← decodeFieldChecked chunkSlotDynLayout orig "keepLive"
   if kl != 1 then

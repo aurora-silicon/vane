@@ -3,6 +3,7 @@ module
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 public import Test.Harness
+import Test.Verify.Common
 import Vane.Backend.SpatialTile
 import Vane.Spec.Machine
 import Vane.Backend.SyncAndEmit
@@ -24,75 +25,13 @@ open Vane.Backend.SpatialTile
 open Vane.Graph
 open Vane.Spec
 open Vane.Spec.Machine
+open VerifyCommon
 
 /-!
 # Track 2b Tests — 2D Spatial Tile Compiler (`Vane.Backend.SpatialTile`)
 -/
 
 namespace SpatialTileTests
-
-/-- Deterministic fp16 value palette covering ±0, subnormals, normals, and signed values. -/
-private def tilePalette : Array UInt16 := #[
-  0x0000, 0x8000, 0x3400, 0xb400, 0x3800, 0xb800, 0x3c00, 0xbc00,
-  0x3e00, 0xbe00, 0x4000, 0xc000, 0x4200, 0xc200, 0x3000, 0xb000,
-  0x2c00, 0xac00, 0x3600, 0xb600
-]
-
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
-
-private def mkSurfaceBytes (d : TensorDims) (seed : Nat) : ByteArray := Id.run do
-  let rowSt := alignUp (2 * d.w) dmaLineBytes
-  let planeSt := d.h * rowSt
-  let span := d.c * planeSt
-  let mut bs := ByteArray.mk (Array.replicate span 0)
-  for ch in [:d.c] do
-    for r in [:d.h] do
-      for col in [:d.w] do
-        let idx := (ch * 31 + r * 17 + col * 7 + seed) % tilePalette.size
-        let v := tilePalette.getD idx 0x3c00
-        let off := ch * planeSt + r * rowSt + 2 * col
-        bs := bs.set! off (v &&& 0xff).toUInt8
-        bs := bs.set! (off + 1) ((v >>> 8) &&& 0xff).toUInt8
-  return bs
-
-private def mkSmallFp16Bytes (count : Nat) (seed : Nat) : ByteArray := Id.run do
-  let vals : Array UInt16 := #[0x3000, 0xb000, 0x2c00, 0xac00, 0x3400, 0xb400, 0x2800, 0xa800]
-  let mut bs := ByteArray.emptyWithCapacity (2 * count)
-  for i in [:count] do
-    let w := vals.getD ((i * 5 + seed) % vals.size) 0x3000
-    bs := pushU16LE bs w
-  return bs
-
-private def mkBiasBytes (cout : Nat) (seed : Nat) : ByteArray := Id.run do
-  let vals : Array UInt16 := #[0x3400, 0xb400, 0x3800, 0xb800, 0x3000, 0xb000, 0x3c00, 0xbc00]
-  let mut bs := ByteArray.emptyWithCapacity (2 * cout)
-  for i in [:cout] do
-    let b := vals.getD ((i * 3 + seed) % vals.size) 0x3400
-    bs := pushU16LE bs b
-  return bs
-
-/-- Extract a 2D `[1, C, tileH, tileW]` patch at `(inY0, inX0)` from a 64B-row-aligned FP16
-    surface `[1, C, fullH, fullW]`, matching `vane-runner run-tiled`. -/
-private def extractTileInput (fullIn : ByteArray) (c fullH fullW inY0 inX0 tileH tileW : Nat) :
-    Except String ByteArray := do
-  if inY0 + tileH > fullH || inX0 + tileW > fullW then
-    throw s!"extractTileInput out of bounds: [{inY0}+{tileH}, {inX0}+{tileW}] > ({fullH}, {fullW})"
-  let fullRowSt := alignUp (2 * fullW) dmaLineBytes
-  let fullPlaneSt := fullH * fullRowSt
-  let tileRowSt := alignUp (2 * tileW) dmaLineBytes
-  let tilePlaneSt := tileH * tileRowSt
-  let mut out := ByteArray.mk (Array.replicate (c * tilePlaneSt) 0)
-  for ch in [:c] do
-    for r in [:tileH] do
-      let srcOff := ch * fullPlaneSt + (inY0 + r) * fullRowSt + 2 * inX0
-      let dstOff := ch * tilePlaneSt + r * tileRowSt
-      for col in [:tileW] do
-        let b0 ← readU8 fullIn (srcOff + 2 * col)
-        let b1 ← readU8 fullIn (srcOff + 2 * col + 1)
-        out := out.set! (dstOff + 2 * col) b0
-        out := out.set! (dstOff + 2 * col + 1) b1
-  pure out
 
 /-- Simulate a `SpatialTiledProgram` end-to-end by independently verifying every distinct HWX
     program via `verifyHwxTasksSummary`, executing each tile through `Machine.runBytes` (`simHwx`),
@@ -160,22 +99,6 @@ private def simulateSpatialTiled (tiled : SpatialTiledProgram) (fullInBytes : By
       throw s!"sim tiled: uncovered output pixel at ({idx / outFullW}, {idx % outFullW})"
 
   pure stitched
-
-/-- Assert 0-ULP bit-exact equality on every `(c, y, x)` FP16 word between stitched and monolithic outputs. -/
-private def assertBitExactSurface (label : String) (sh : Shape4D) (got want : ByteArray) :
-    Except String Unit := do
-  if got.size != want.size then
-    throw s!"{label}: byte size mismatch ({got.size} != {want.size})"
-  let rowSt := alignUp (2 * sh.w) dmaLineBytes
-  let planeSt := sh.h * rowSt
-  for ch in [:sh.c] do
-    for r in [:sh.h] do
-      for col in [:sh.w] do
-        let off := ch * planeSt + r * rowSt + 2 * col
-        let gv ← readU16LE got off
-        let wv ← readU16LE want off
-        if gv != wv then
-          throw s!"{label}: mismatch at (c={ch},h={r},w={col}): got {toHex gv.toNat} != want {toHex wv.toNat}"
 
 /-- Build a 2-layer biased `Conv3x3(same) + ReLU -> Conv3x3(same)` `AneProgram`. -/
 private def mkTwoLayerBiasedConv3x3 (target : Target) (c h w : Nat) : AneProgram :=
@@ -307,7 +230,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
   tasks := tasks.push (fun () => checkOk "spatial-tile: 2-layer biased Conv3x3(same)+ReLU (64x64, 2x2) shares 1 program (34x34), 0-ULP bit-exact on H16 & H17" (do
     let d : TensorDims := { c := 2, h := 64, w := 64 }
     let sh : Shape4D := { n := 1, c := 2, h := 64, w := 64 }
-    let inBytes := mkSurfaceBytes d 19
+    let inBytes := mkTileSurfaceBytes d 19
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       checks := checks.push fun () => do
@@ -344,7 +267,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
     checks := checks.push fun () => do
       let d : TensorDims := { c := 2, h := 64, w := 64 }
       let sh : Shape4D := { n := 1, c := 2, h := 64, w := 64 }
-      let inBytes := mkSurfaceBytes d 31
+      let inBytes := mkTileSurfaceBytes d 31
       let prog := mkTwoLayerBiasedConv3x3 .h17 2 64 64
       let (_, monoCm) ← compileAneProgram prog .off true
       let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
@@ -374,7 +297,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
     checks := checks.push fun () => do
       let d : TensorDims := { c := 2, h := 60, w := 60 }
       let sh : Shape4D := { n := 1, c := 2, h := 60, w := 60 }
-      let inBytes := mkSurfaceBytes d 43
+      let inBytes := mkTileSurfaceBytes d 43
       let prog := mkTwoLayerBiasedConv3x3 .h17 2 60 60
       let (_, monoCm) ← compileAneProgram prog .off true
       let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
@@ -392,7 +315,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
     checks := checks.push fun () => do
       let d : TensorDims := { c := 2, h := 64, w := 64 }
       let sh : Shape4D := { n := 1, c := 2, h := 64, w := 64 }
-      let inBytes := mkSurfaceBytes d 59
+      let inBytes := mkTileSurfaceBytes d 59
       let prog := mkTwoLayerBiasedConv3x3 .h17 2 64 64
       let (_, monoCm) ← compileAneProgram prog .off true
       let monoOut := (← Machine.runBytes monoCm.hwx #[inBytes])[0]!
@@ -420,7 +343,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
       let w := 32
       let d : TensorDims := { c := c, h := h, w := w }
       let sh : Shape4D := { n := 1, c := c, h := h, w := w }
-      let inBytes := mkSurfaceBytes d 89
+      let inBytes := mkTileSurfaceBytes d 89
       let tyFull := mkTy c h w
       let tyHalf := mkTy c (h / 2) (w / 2)
       let wEnc := mkSmallFp16Bytes (c * c * 9) 5
@@ -533,7 +456,7 @@ public def runSpatialTileTests (parallel : Bool := true) : IO (Array TestResult)
       outputNames := #["y"]
     }
     let tiledRedC ← compileSpatialTiledAneProgram redCProg grid2x2 .off true
-    let inRedC := mkSurfaceBytes { c := 4, h := 16, w := 16 } 103
+    let inRedC := mkTileSurfaceBytes { c := 4, h := 16, w := 16 } 103
     let (_, monoRedC) ← compileAneProgram redCProg .off true
     let outRedCMono := (← Machine.runBytes monoRedC.hwx #[inRedC])[0]!
     let outRedCTiled ← simulateSpatialTiled tiledRedC inRedC

@@ -1241,3 +1241,60 @@ def mkDetF32 (count : Nat) (scale : Float := 0.05) : Array Float :=
   Array.ofFn (n := count) fun i =>
     let k := (i.val % 7 : Nat)
     (Float.ofNat k - 3.0) * scale
+
+-- ============================================================================
+-- Shared IR Shape, Error-Assertion & Register-Patch Helpers
+-- ============================================================================
+
+def mkTy (c h w : Nat) (dt : DType := .fp16) : TensorType :=
+  { shape := #[1, c, h, w], dtype := dt }
+
+def mkTy2D (c : Nat) (dt : DType := .fp16) : TensorType :=
+  { shape := #[1, c], dtype := dt }
+
+def mkTy3D (h m k : Nat) (dt : DType := .fp16) : TensorType :=
+  { shape := #[h, m, k], dtype := dt }
+
+def mkTyDims (d : TensorDims) (dt : DType := .fp16) : TensorType :=
+  { shape := #[1, d.c, d.h, d.w], dtype := dt }
+
+def expectErrContains {α : Type} (label needle : String) (res : Except String α) :
+    Except String Unit := do
+  if needle.isEmpty then
+    throw s!"{label}: test bug — needle must be non-empty"
+  match res with
+  | .ok _ => throw s!"{label}: expected error containing {repr needle}, but succeeded"
+  | .error msg =>
+    if (msg.splitOn needle).length > 1 then pure ()
+    else throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
+
+def expectErrContainsAll {α : Type} (label : String) (needles : List String)
+    (res : Except String α) : Except String Unit :=
+  match res with
+  | .ok _ => throw s!"{label}: expected error containing {repr needles}, but succeeded"
+  | .error msg => do
+    for needle in needles do
+      if (msg.splitOn needle).length <= 1 then
+        throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
+    pure ()
+
+def patchTaskRegBytes (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat)
+    (val : UInt32) : Except String ByteArray := do
+  let off ← findTaskRegOffset hwx info taskIdx regAddr
+  putU32LE hwx off val
+
+def patchTaskReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) (val : UInt32) :
+    Except String (ByteArray × HwxInfo) := do
+  let hwx' ← patchTaskRegBytes hwx info taskIdx regAddr val
+  let info' ← validateHwx hwx'
+  pure (hwx', info')
+
+def patchTaskRegs (hwx : ByteArray) (info : HwxInfo)
+    (patches : List (Nat × Nat × UInt32)) : Except String (ByteArray × HwxInfo) := do
+  let mut curHwx := hwx
+  let mut curInfo := info
+  for (ti, addr, val) in patches do
+    let (h', i') ← patchTaskReg curHwx curInfo ti addr val
+    curHwx := h'
+    curInfo := i'
+  pure (curHwx, curInfo)
