@@ -4,7 +4,7 @@ public import Vane.Proofs.Elf.Spatial.Loader
 public import Vane.Proofs.Elf.Core.StepRules
 import all Vane.Proofs.Elf.Spatial.Layout
 import all Vane.Elf.ServerEmit
-import Vane.Proofs.Elf.ServerStepComb
+import Vane.Proofs.Elf.Core.SyscallComb
 import Vane.Proofs.Elf.Server.Inv
 
 public section
@@ -38,7 +38,7 @@ open Vane.Elf
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
-open Vane.Proofs.Elf.ServerStepComb
+open Vane.Proofs.Elf.Core.SyscallComb
 open Vane.Proofs.Elf.ServerInv
 open Vane.Proofs.Elf.SpatialServerLayout
 open Vane.Proofs.Elf.SpatialServerLoader
@@ -449,15 +449,6 @@ theorem spatialExecInv_after_reqBuf_write {chain vt buf srv} {P : SpatialServerP
 -- 3. `step_sp_munmap_shm` & Persistent `SpatialServerInv` (Clause 0)
 -- ============================================================================
 
-private theorem wrapSvcState_eq_ret_sp {cpu : Arm64.State} {m : Arm64.Memory} {os : AsmCore.LinuxOsState}
-    {ret : BitVec 64} (hfr : ∀ a, cpu.mem.Frozen a → m.cells a = cpu.mem.cells a) :
-    wrapSvcState cpu (applySyscallResult cpu (AsmCore.SyscallResult.retVal m os ret)) =
-      applySyscallResult cpu (AsmCore.SyscallResult.retVal m os ret) := by
-  have hm := wrapSvcState_mem_eq cpu (applySyscallResult cpu (AsmCore.SyscallResult.retVal m os ret)) hfr
-  cases cpu
-  simp only [wrapSvcState, applySyscallResult, AsmCore.SyscallResult.retVal] at hm ⊢
-  congr 1
-
 /-- Exact full `munmap(shmBase, shmSize)` on mapped `SHM_SLOT`, syncing CPU bytes back into
     `shm.bytes` and preserving `SpatialMemOk`. -/
 theorem step_sp_munmap_shm {target : TaskStream.Target} {chain vt buf srv}
@@ -488,33 +479,11 @@ theorem step_sp_munmap_shm {target : TaskStream.Target} {chain vt buf srv}
       VaneServerStepReachesTrace target done
         ⟨syscallRetState s.cpu mem' s.cpu.os 0#64 sve' (pcAt (idx + 1)), dev'⟩ tr) :
     VaneServerStepReachesTrace target done s tr := by
+  refine step_munmap_shm hrun hpc hfetch hnr haddr hlen hsizePos hsizeMod hshmOk.aligned16K
+    hshmOk.vaLimit hshmOk.shmPerm (by simpa using hshmOk.canRead_shm (off := 0) (len := shmSize) (by omega))
+    (by simp [hwt]) hshm hmBase hmLen hbytesLen fun sve' hvl hFr => ?_
   have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
   have hVa := hshmOk.vaLimit
-  have hBaseLt : shmBase.toNat < USER_VA_LIMIT := by omega
-  have hUntag : Arm64.untaggedAddr shmBase = shmBase := untaggedAddr_of_lt_user_va hBaseLt
-  have hLenToNat : (BitVec.ofNat 64 shmSize).toNat = shmSize := by
-    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
-  have hAlign : alignUp16K shmSize = shmSize := by
-    unfold alignUp16K; have hP : ANE_PAGE_SIZE_16K = 0x4000 := rfl; rw [hP] at hsizeMod ⊢; omega
-  have hNonFr : s.cpu.mem.allPerm (fun p => !p.frozen) shmBase shmSize = true := by
-    have haux : ∀ k o, o + k ≤ shmSize → s.cpu.mem.allPerm (fun p => !p.frozen) (shmBase + BitVec.ofNat 64 o) k = true := by
-      intro k; induction k with
-      | zero => intro _ _; rfl
-      | succ k ih =>
-        intro o h; unfold Mem.allPerm; simp only [Bool.and_eq_true]
-        refine ⟨by rw [hshmOk.shmPerm o (by omega)]; rfl, ?_⟩
-        rw [BitVec.add_assoc, show BitVec.ofNat 64 o + 1#64 = BitVec.ofNat 64 (o + 1) by
-          rw [show (1#64 : BitVec 64) = BitVec.ofNat 64 1 from rfl, bv64_add_ofNat]]
-        exact ih (o + 1) (by omega)
-    simpa using haux shmSize 0 (by omega)
-  have hCanRd : s.cpu.mem.canRead shmBase shmSize = true := by
-    simpa using hshmOk.canRead_shm (off := 0) (len := shmSize) (by omega)
-  have hOv : rangesOverlap shmBase.toNat shmSize shmBase.toNat shmSize = true := by
-    unfold rangesOverlap; simp; omega
-  have hOver : overwriteDmabufPrefix shm.bytes (s.cpu.mem.readBytes shmBase shmSize) = s.cpu.mem.readBytes shmBase shmSize := by
-    unfold overwriteDmabufPrefix; rw [readBytes_len, List.drop_eq_nil_of_le (by omega), List.append_nil]
-  have hFr : ∀ a, s.cpu.mem.Frozen a → (unmapRangeNonFrozen s.cpu.mem shmBase shmSize).cells a = s.cpu.mem.cells a := by
-    intro a hfr; unfold unmapRangeNonFrozen; dsimp only []; unfold Mem.Frozen at hfr; simp [hfr]
   have hMem' : SpatialMemOk P ctx (unmapRangeNonFrozen s.cpu.mem shmBase shmSize) := by
     have hBssOutside : ∀ off < P.L.seg1MemSz, ¬ ((spBssAddr P.L off - shmBase).toNat < shmSize) := by
       intro off hoff
@@ -532,31 +501,6 @@ theorem step_sp_munmap_shm {target : TaskStream.Target} {chain vt buf srv}
     · unfold Mem.metaReadable unmapRangeNonFrozen; dsimp only []
       simp only [hBssOutside off hoff, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
       exact hmem.bssMeta off hoff
-  let synced := s.cpu.mem.readBytes shmBase shmSize
-  let mem' := unmapRangeNonFrozen s.cpu.mem shmBase shmSize
-  let shm' := { shm with bytes := synced, mappedBase := none, mappedLen := 0 }
-  let dev' := s.dev.setAne (s.dev.ane.setShm (some shm'))
-  let cpu' := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal mem' s.cpu.os 0#64)
-  have hrel_iff : ∀ sRaw effs, vaneServerSvcRel target s sRaw effs ↔
-      sRaw = { cpu := cpu', dev := dev' } ∧ effs = [] := by
-    intro sRaw effs
-    unfold vaneServerSvcRel execMunmapShared
-    simp only [hnr, show (SYS_MUNMAP == SYS_OPENAT) = false by decide,
-      show (SYS_MUNMAP == SYS_IOCTL) = false by decide,
-      show (SYS_MUNMAP == SYS_CLOSE) = false by decide,
-      show (SYS_MUNMAP == SYS_READ) = false by decide,
-      show (SYS_MUNMAP == SYS_WRITE) = false by decide,
-      show (SYS_MUNMAP == SYS_MMAP) = false by decide,
-      beq_self_eq_true, haddr, hlen, hUntag, hLenToNat, hAlign,
-      hshmOk.aligned16K, show (shmSize == 0) = false by simp; omega,
-      hVa, hwt, hshm, hmBase, hmLen, hOv, hNonFr, hCanRd, hOver,
-      bne_self_eq_false, Bool.or_false, Bool.not_true, Bool.false_eq_true, decide_true, ↓reduceIte,
-      synced, mem', shm', dev', cpu']
-    simp
-  apply srv_reaches_svc hrun hfetch ⟨_, _, (hrel_iff _ _).mpr ⟨rfl, rfl⟩⟩
-  intro sRaw sve' effs hrel hvl
-  rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, rfl⟩
-  rw [wrapSvcState_eq_ret_sp hFr, applySyscall_eq_syscallRetState hpc, List.append_nil]
   exact hnext sve' hvl hMem'
 
 /-- Persistent whole-server invariant at `req_loop` (`pcAt 56`) for spatial-tile `VaneServer`. -/

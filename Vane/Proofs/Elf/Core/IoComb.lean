@@ -1,6 +1,5 @@
 module
 
-public import Vane.Proofs.Elf.Core.Plan
 public import Vane.Proofs.Elf.Core.LeafMem
 import Vane.Proofs.Elf.Core.StepComb
 import Vane.Proofs.Elf.Core.SyscallComb
