@@ -4,8 +4,8 @@ import Vane.Proofs.Elf.Core.StartupComb
 import Vane.Proofs.Elf.ServerStepComb
 public import Vane.Proofs.Elf.Llm.Inv
 import all Vane.Proofs.Elf.Llm.Inv
-import Vane.Proofs.Elf.Llm.StartupShutdownLoadLoop
-import Vane.Proofs.Elf.Llm.StartupShutdownSyscalls
+import Vane.Proofs.Elf.Llm.Startup.LoadLoop
+import Vane.Proofs.Elf.Llm.Startup.Syscalls
 
 public section
 

@@ -3,14 +3,14 @@ module
 
 import all Vane.Proofs.Elf.Llm.StepRules
 public import Vane.Proofs.Elf.Llm.Inv
-import Vane.Proofs.Elf.Llm.PrefillHelpers
-import Vane.Proofs.Elf.Llm.PrefillChunk
-import Vane.Proofs.Elf.Llm.PrefillFallback
-import Vane.Proofs.Elf.Llm.PrefillFast
-import all Vane.Proofs.Elf.Llm.TopKProps
+import Vane.Proofs.Elf.Llm.Prefill.Helpers
+import Vane.Proofs.Elf.Llm.Prefill.Chunk
+import Vane.Proofs.Elf.Llm.Prefill.Fallback
+import Vane.Proofs.Elf.Llm.Prefill.Fast
+import all Vane.Proofs.Elf.Llm.TopK.Props
 import Vane.Proofs.Elf.Server.Inv
-import Vane.Proofs.Elf.Llm.DecodeCoreHelpers
-import Vane.Proofs.Elf.Llm.SurfaceBridgeBase
+import Vane.Proofs.Elf.Llm.Decode.CoreHelpers
+import Vane.Proofs.Elf.Llm.SurfaceBridge.Base
 
 public section
 

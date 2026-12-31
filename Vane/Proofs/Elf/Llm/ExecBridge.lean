@@ -5,12 +5,12 @@ import all Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Llm.Inv
 import Vane.Proofs.Elf.Core.StepRules
 
-public import Vane.Proofs.Elf.Llm.ExecBridgeHelpers
+public import Vane.Proofs.Elf.Llm.ExecBridge.Helpers
 
-import Vane.Proofs.Elf.Llm.ExecBridgeDesc
-import Vane.Proofs.Elf.Llm.ExecBridgeStep
-public import Vane.Proofs.Elf.Llm.LeafLoopsMem
-import Vane.Proofs.Elf.Llm.ExecBridgeStage
+import Vane.Proofs.Elf.Llm.ExecBridge.Desc
+import Vane.Proofs.Elf.Llm.ExecBridge.Step
+public import Vane.Proofs.Elf.Llm.LeafLoops.Mem
+import Vane.Proofs.Elf.Llm.ExecBridge.Stage
 
 public section
 

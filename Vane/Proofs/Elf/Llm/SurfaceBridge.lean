@@ -1,12 +1,12 @@
 module
 
-import all Vane.Proofs.Elf.Llm.TopKProps
+import all Vane.Proofs.Elf.Llm.TopK.Props
 import Vane.Proofs.Elf.Core.StepRules
 import Vane.Proofs.Elf.Core.OnnxFramingComb
-public import Vane.Proofs.Elf.Llm.TopKLoopHelpers
-public import Vane.Proofs.Elf.Llm.TopKProps
-import Vane.Proofs.Elf.Llm.SurfaceBridgeBase
-import Vane.Proofs.Elf.Llm.SurfaceBridgeKv
+public import Vane.Proofs.Elf.Llm.TopK.LoopHelpers
+public import Vane.Proofs.Elf.Llm.TopK.Props
+import Vane.Proofs.Elf.Llm.SurfaceBridge.Base
+import Vane.Proofs.Elf.Llm.SurfaceBridge.Kv
 
 public section
 

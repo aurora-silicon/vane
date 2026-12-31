@@ -3,13 +3,13 @@ module
 
 public import Vane.Proofs.Elf.Llm.Inv
 import all Vane.Proofs.Elf.Llm.Inv
-import Vane.Proofs.Elf.Llm.RequestHelpers
+import Vane.Proofs.Elf.Llm.Request.Helpers
 import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Server.Syscalls
-import Vane.Proofs.Elf.Llm.DecodeBatchValidate
-import Vane.Proofs.Elf.Llm.DecodeCoreHelpers
-import Vane.Proofs.Elf.Llm.LeafLoopsIo
-import Vane.Proofs.Elf.Llm.StartupShutdownSyscalls
+import Vane.Proofs.Elf.Llm.Decode.BatchValidate
+import Vane.Proofs.Elf.Llm.Decode.CoreHelpers
+import Vane.Proofs.Elf.Llm.LeafLoops.Io
+import Vane.Proofs.Elf.Llm.Startup.Syscalls
 
 public section
 

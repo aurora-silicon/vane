@@ -1,9 +1,9 @@
 module
 
-import Vane.Proofs.Elf.Llm.LayoutSeg0
+import Vane.Proofs.Elf.Llm.Layout.Seg0
 import all Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Core.Loader
-public import Vane.Proofs.Elf.Llm.LayoutBundle
+public import Vane.Proofs.Elf.Llm.Layout.Bundle
 public section
 
 /-!
