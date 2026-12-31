@@ -529,7 +529,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
     let (nodes, _) := pushResBlock nodes "m_d2_r2" d1 32 21
     let g ← Vane.Graph.compileGraph {
       target := .h17, defaultPlacement := .auto, stripMode := .auto
-      inputs := #[{ name := "p2", shape := { c := 32, h := 128, w := 256 } }]
+      inputs := #[{ name := "p2", shape := { c := 32, h := 128, w := 512 } }]
       nodes := nodes
     }
     let _ ← verifyCompiledGraph g g.taskCount
