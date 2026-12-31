@@ -347,9 +347,11 @@
           # and dead-code check), built-in self-tests, and full kernel replay
           # with leanchecker across Vane, Vane.Proofs, Main, and Arm64.
           # Replay is split across prefix-deduplicated leanchecker processes
-          # (umbrella prefixes sequentially, single-module leaves at -P 2) so
-          # each process exits and releases mmap'd .olean regions instead of
-          # accumulating >16 GiB RSS in one long-lived process.
+          # (umbrella prefixes largest-first at -P 2, single-module leaves
+          # batched at -n 8 -P 2, both with LEAN_NUM_THREADS=1) so each worker
+          # avoids internal multi-thread .olean mmap amplification and exits
+          # cleanly to release mmap'd regions instead of accumulating >12 GiB
+          # RSS in one multi-threaded process.
           proof-audit = pkgs.runCommand "vane-proof-audit" { } ''
             export LEAN_SYSROOT=${pkgs.lean4}
             export LEAN_PATH=${vanePkg}/lib/lean:${arm64Pkg}/lib/lean:${prooflibPkg}/lib/lean:${pkgs.lean4}/lib/lean
@@ -384,34 +386,38 @@
                 if (keep) { seen[$0] = 1; print $0 }
               }
             ')"
-            # Partition minimal roots into sequential (-P 1) for prefix
-            # umbrellas vs parallel (-P 2) for all remaining single-module
-            # leaves (keeping total concurrency within 4 vCPUs when CI runs
-            # checks in parallel under max-jobs = auto).
+            # Partition minimal roots into prefix umbrellas (ordered by child
+            # count descending so the largest umbrella starts immediately on
+            # worker 1 while worker 2 drains the remaining umbrellas) vs
+            # single-module leaves batched in groups of 8 (eliminating ~190
+            # cold leanchecker process startups while limiting tail skew).
+            # Pinning LEAN_NUM_THREADS=1 per worker keeps total concurrency at
+            # 2 vCPUs (within 4-vCPU CI runners under max-jobs = auto) and
+            # bounds combined peak RSS well under 6 GiB instead of >12 GiB.
             seq_roots="$(printf '%s\n' "$roots" | awk -v all="$all_mods" '
               BEGIN {
                 n = split(all, a, "\n"); for (i = 1; i <= n; i++) m[a[i]] = 1
               }
               {
                 pref = $0 "."
-                has_child = 0
+                children = 0
                 for (k in m) {
-                  if (index(k, pref) == 1) { has_child = 1; break }
+                  if (index(k, pref) == 1) children++
                 }
-                if (has_child) print $0
+                if (children > 0) printf "%06d %s\n", children, $0
               }
-            ')"
+            ' | LC_ALL=C sort -rn | awk '{ print $2 }')"
             par_leaves="$(printf '%s\n' "$roots" | awk -v seq="$seq_roots" '
               BEGIN { n = split(seq, a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 }
               !($0 in s) { print $0 }
             ')"
             if [ -n "$seq_roots" ]; then
-              printf '%s\n' "$seq_roots" | xargs -n 1 -P 1 ${pkgs.lean4}/bin/leanchecker
+              printf '%s\n' "$seq_roots" | LEAN_NUM_THREADS=1 xargs -n 1 -P 2 ${pkgs.lean4}/bin/leanchecker
             fi
             if [ -n "$par_leaves" ]; then
-              printf '%s\n' "$par_leaves" | xargs -n 1 -P 2 ${pkgs.lean4}/bin/leanchecker
+              printf '%s\n' "$par_leaves" | LEAN_NUM_THREADS=1 xargs -n 8 -P 2 ${pkgs.lean4}/bin/leanchecker
             fi
-            ${pkgs.lean4}/bin/leanchecker Arm64
+            LEAN_NUM_THREADS=2 ${pkgs.lean4}/bin/leanchecker Arm64
             touch $out
           '';
 
