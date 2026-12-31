@@ -38,11 +38,11 @@ open Vane.Proofs.Elf.Layout
 -- ============================================================================
 
 /-- Instruction PC for `_start` instruction index `idx`. -/
-def pcAt (idx : Nat) : BitVec 64 :=
+@[expose] def pcAt (idx : Nat) : BitVec 64 :=
   BitVec.ofNat 64 (ENTRY_VADDR + 4 * idx)
 
 /-- Segment 0 `.rodata` virtual address at file/segment offset `off`. -/
-def rodataAddr (off : Nat) : BitVec 64 :=
+@[expose] def rodataAddr (off : Nat) : BitVec 64 :=
   BitVec.ofNat 64 (SEG0_VADDR + off)
 
 theorem pcAt_add4 (idx : Nat) : pcAt idx + 4#64 = pcAt (idx + 1) := by
@@ -68,7 +68,7 @@ theorem accelExecCount_append (a b : List VaneEffect) :
 -- ============================================================================
 
 /-- Section byte-size validity enforced by `checkSectionValid` and `AneH17.findSectionByKind`. -/
-def SectionBytesValid (bs : ByteArray) : Prop :=
+@[expose] def SectionBytesValid (bs : ByteArray) : Prop :=
   minSectionSize ≤ bs.size ∧ bs.size ≤ maxSectionSize ∧ bs.size % 4 = 0
 
 /-- Resolved `.bss` slice `(bssOff, sz)` for a non-nested `StageInputLeafRef`. -/

@@ -5,6 +5,7 @@ import Vane.Proofs.Elf.ServerStepComb
 public import Vane.Proofs.Elf.Core.StepRules
 import Vane.Proofs.Elf.Core.SyscallRules
 import Vane.Proofs.Elf.Core.SyscallComb
+import Vane.Proofs.Elf.Core.StartupComb
 
 public section
 
@@ -43,6 +44,8 @@ open Vane.Proofs.Elf.ServerLayout
 open Vane.Proofs.Elf.ServerLoader
 open Vane.Proofs.Elf.ServerStepComb
 open Vane.Proofs.Elf.Core.SyscallComb
+open Vane.Proofs.Elf.Core.LoadLoopComb
+open Vane.Proofs.Elf.Core.StartupComb
 
 -- ============================================================================
 -- 1. Single-Syscall Symbolic Step Rules for `vaneServerMachine target`
@@ -70,24 +73,8 @@ theorem step_srv_openat_ok {target : TaskStream.Target} {done : VaneState → Li
       VaneServerStepReachesTrace target done
         ⟨syscallRetState s.cpu s.cpu.mem (s.cpu.os.setFs fs') fd sve' (pcAt (idx + 1)), dev'⟩
         (tr ++ [.ane (.aneOpen fd)])) :
-    VaneServerStepReachesTrace target done s tr := by
-  let hasCloexec := ((s.cpu.readReg64 Reg.x2).truncate 32 &&& AsmCore.O_CLOEXEC_W32) != 0#32
-  let entry : AsmCore.FdEntry := {
-    path := ANE_DEV_PATH, accMode := .rdwr, append := false,
-    cloexec := hasCloexec, offset := 0, kind := .custom ANE_FD_TAG }
-  let fs' := s.cpu.os.fs.setFd fd (some entry)
-  let dev' := s.dev.setAne (s.dev.ane.setSlot fd (some none))
-  let cpu' := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal s.cpu.mem (s.cpu.os.setFs fs') fd)
-  have hrel_iff : ∀ sRaw effs, vaneServerSvcRel target s sRaw effs ↔
-      sRaw = { cpu := cpu', dev := dev' } ∧ effs = [.ane (.aneOpen fd)] := by
-    intro sRaw effs
-    unfold vaneServerSvcRel execOpenatAneServer
-    simp [hnr, hpath, hfault, hflags_ok, hstdio, halloc, hasCloexec, entry, fs', dev', cpu']
-  apply srv_reaches_svc hrun hfetch ⟨_, _, (hrel_iff _ _).mpr ⟨rfl, rfl⟩⟩
-  intro sRaw sve' effs hrel hvl
-  rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, rfl⟩
-  rw [wrapSvcState_eq_ret (fun _ _ => rfl), applySyscall_eq_syscallRetState hpc]
-  exact hnext sve' hvl
+    VaneServerStepReachesTrace target done s tr :=
+  step_openat_ok hrun hpc hfetch hnr hpath hfault hflags_ok hstdio halloc hnext
 
 /-- `openat(dfd, "/dev/accel/accel0", flags, mode)` on a faulted device (`deviceFault = some err`). -/
 theorem step_srv_openat_fault {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
@@ -100,18 +87,8 @@ theorem step_srv_openat_fault {target : TaskStream.Target} {done : VaneState →
     (hnext : ∀ sve', sve'.vlLen = s.cpu.sve.vlLen →
       VaneServerStepReachesTrace target done
         ⟨syscallRetState s.cpu s.cpu.mem s.cpu.os (-err) sve' (pcAt (idx + 1)), s.dev⟩ tr) :
-    VaneServerStepReachesTrace target done s tr := by
-  let cpu' := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal s.cpu.mem s.cpu.os (-err))
-  have hrel_iff : ∀ sRaw effs, vaneServerSvcRel target s sRaw effs ↔
-      sRaw = { cpu := cpu', dev := s.dev } ∧ effs = [] := by
-    intro sRaw effs
-    unfold vaneServerSvcRel execOpenatAneServer
-    simp [hnr, hpath, hfault, cpu']
-  apply srv_reaches_svc hrun hfetch ⟨_, _, (hrel_iff _ _).mpr ⟨rfl, rfl⟩⟩
-  intro sRaw sve' effs hrel hvl
-  rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, rfl⟩
-  rw [wrapSvcState_eq_ret (fun _ _ => rfl), applySyscall_eq_syscallRetState hpc, List.append_nil]
-  exact hnext sve' hvl
+    VaneServerStepReachesTrace target done s tr :=
+  step_openat_fault hrun hpc hfetch hnr hpath hfault hnext
 
 /-- Target-aware `ioctl(fd, IOCTL_ANE_H16_LOAD_EXT, argPtr)` (`flags = 0`, single output,
     `info.target = target`, and `loadsTotal = 0` when `target = .h16`). -/
@@ -156,39 +133,9 @@ theorem step_srv_ioctl_load_ext {target : TaskStream.Target} {done : VaneState �
       VaneServerStepReachesTrace target done
         ⟨syscallRetState s.cpu mem' s.cpu.os 0#64 sve' (pcAt (idx + 1)), dev'⟩
         (tr ++ [.ane (.aneLoad fd hwxBytes)])) :
-    VaneServerStepReachesTrace target done s tr := by
-  rcases hargs with ⟨hf0, hres, hexp, hexc, hexpad, hbk, hsc, hszPos, hszMax, hhwxRng, hhwxRd, hsecRng, hsecRd⟩
-  let prog : AneLoadedProg := { hwx := hwxBytes, info := info, summary := summary, fps := fps, sections := secs }
-  let mem' := writeH16LoadExtSurfaceInfo s.cpu.mem argPtr info.surfaces
-  let dev' := s.dev.setAne (s.dev.ane.withLoadedProg fd prog)
-  let cpu' := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal mem' s.cpu.os 0#64)
-  have hrel_iff : ∀ sRaw effs, vaneServerSvcRel target s sRaw effs ↔
-      sRaw = { cpu := cpu', dev := dev' } ∧ effs = [.ane (.aneLoad fd hwxBytes)] := by
-    intro sRaw effs
-    unfold vaneServerSvcRel execIoctlAneServerRel execIoctlH16LoadExtFor
-    have htgtB : (info.target != target) = false := by rw [htgt]; cases target <;> rfl
-    have hH16F : ¬ (target == .h16 && decide (s.dev.ane.loadsTotal > 0)) = true := by rw [hH16Ok]; decide
-    simp only [hnr, show (SYS_IOCTL == SYS_OPENAT) = false by decide, beq_self_eq_true,
-      hfd_nonneg, hfd_eq, hisAne, hcmd, harg, hslot, hH16F, hargRange, hargRd, hargWr,
-      hf0, hres, hexp, hexc, hexpad, hsc, hhwxRng, hhwxRd, hsecRng, hsecRd, hsecs, hhwx, hval,
-      htgtB, hout1, hver, hsecv, BitVec.zero_and, bne_self_eq_false,
-      show ¬ (readH16LoadExtArgs s.cpu.mem argPtr).bankCount.toNat > ANE_MAX_BANKS by unfold ANE_MAX_BANKS; omega,
-      show ¬ (readH16LoadExtArgs s.cpu.mem argPtr).bankCount.toNat > 1 by omega,
-      show ((readH16LoadExtArgs s.cpu.mem argPtr).hwxSize.toNat == 0) = false by simp; omega,
-      show ¬ (readH16LoadExtArgs s.cpu.mem argPtr).hwxSize.toNat > maxFileSize by omega,
-      show ¬ info.surfaces.size < 2 by omega,
-      show ¬ info.surfaces.size > ANE_MAX_SURFACES by omega,
-      Bool.not_true, Bool.not_false, Bool.or_false, Bool.and_false,
-      Bool.false_eq_true, decide_false, ↓reduceIte, mem', dev', prog, cpu']
-    constructor
-    · rintro ⟨aneEffs, ⟨hcpu, hdev, rfl⟩, rfl⟩; exact ⟨by cases sRaw; simp_all, rfl⟩
-    · rintro ⟨rfl, rfl⟩; exact ⟨[.aneLoad fd hwxBytes], ⟨rfl, rfl, rfl⟩, rfl⟩
-  apply srv_reaches_svc hrun hfetch ⟨_, _, (hrel_iff _ _).mpr ⟨rfl, rfl⟩⟩
-  intro sRaw sve' effs hrel hvl
-  rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, rfl⟩
-  rw [wrapSvcState_eq_ret (fun a hfr => writeH16LoadExtSurfaceInfo_cells_of_frozen s.cpu.mem argPtr info.surfaces a hargWr hfr),
-    applySyscall_eq_syscallRetState hpc]
-  exact hnext sve' hvl
+    VaneServerStepReachesTrace target done s tr :=
+  step_ioctl_load_ext hrun hpc hfetch hnr hfd_nonneg hfd_eq hisAne hcmd harg hslot hH16Ok
+    hargRange hargRd hargWr hargs hsecs hhwx hval htgt hsurfLo hsurfHi hout1 hver hsecv hnext
 
 /-- `ioctl(fd, IOCTL_ANE_H16_EXEC, argPtr)` universally quantified over all complete `ConcTrace` schedules. -/
 theorem step_srv_ioctl_exec {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
@@ -294,44 +241,9 @@ theorem step_srv_mmap_shm {target : TaskStream.Target} {done : VaneState → Lis
       let dev' := s.dev.setAne (s.dev.ane.setShm (some shm'))
       VaneServerStepReachesTrace target done
         ⟨syscallRetState s.cpu mem' s.cpu.os base sve' (pcAt (idx + 1)), dev'⟩ tr) :
-    VaneServerStepReachesTrace target done s tr := by
-  have hrel_iff : ∀ sRaw effs, vaneServerSvcRel target s sRaw effs ↔
-      effs = [] ∧ ∃ base, ValidMmapAddr16K s.cpu.mem base size ∧
-        let mem' := mapBytesWithPerm s.cpu.mem base size Perm.rw shm.bytes
-        let shm' := { shm with mappedBase := some base, mappedLen := size }
-        sRaw.cpu = applySyscallResult s.cpu (AsmCore.SyscallResult.retVal mem' s.cpu.os base) ∧
-        sRaw.dev = s.dev.setAne (s.dev.ane.setShm (some shm')) := by
-    intro sRaw effs
-    unfold vaneServerSvcRel execMmapSharedRel
-    simp only [hnr, show (SYS_MMAP == SYS_OPENAT) = false by decide,
-      show (SYS_MMAP == SYS_IOCTL) = false by decide,
-      show (SYS_MMAP == SYS_CLOSE) = false by decide,
-      show (SYS_MMAP == SYS_READ) = false by decide,
-      show (SYS_MMAP == SYS_WRITE) = false by decide,
-      beq_self_eq_true, hflags, hoff, hprot, hfd, hsizeEq,
-      show ((s.cpu.readReg64 Reg.x1).toNat == 0) = false by simp; omega,
-      show ((3#64 : BitVec 64).truncate 32).slt 0#32 = false by decide,
-      show ((3#64 : BitVec 64).truncate 32).zeroExtend 64 = 3#64 by decide,
-      hfds, hkind, hshm, hshmFd, hshmUnmapped, Option.isSome_none,
-      show ¬ (size > shm.totalSize) by omega,
-      bne_self_eq_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
-    constructor
-    · rintro ⟨aneEffs, ⟨rfl, hbr⟩, rfl⟩
-      rcases hbr with hok | ⟨hno, _⟩
-      · exact ⟨rfl, hok⟩
-      · exact absurd hExists hno
-    · rintro ⟨rfl, hok⟩
-      exact ⟨[], ⟨rfl, Or.inl hok⟩, rfl⟩
-  apply srv_reaches_svc hrun hfetch
-  · rcases hExists with ⟨b, hb⟩
-    refine ⟨{ cpu := applySyscallResult s.cpu (AsmCore.SyscallResult.retVal (mapBytesWithPerm s.cpu.mem b size Perm.rw shm.bytes) s.cpu.os b)
-              dev := s.dev.setAne (s.dev.ane.setShm (some { shm with mappedBase := some b, mappedLen := size })) },
-      [], (hrel_iff _ _).mpr ⟨rfl, b, hb, rfl, rfl⟩⟩
-  · intro sRaw sve' effs hrel hvl
-    rcases (hrel_iff sRaw effs).mp hrel with ⟨rfl, base, hv, hcpu, hdev⟩
-    rw [hcpu, hdev, wrapSvcState_eq_ret (mapBytesWithPerm_cells_of_frozen s.cpu.mem base size Perm.rw shm.bytes),
-      applySyscall_eq_syscallRetState hpc, List.append_nil]
-    exact hnext base sve' hv hvl
+    VaneServerStepReachesTrace target done s tr :=
+  step_mmap_shm hrun hpc hfetch hnr hlenPos hsizeEq hprot hflags hfd hoff hfds hkind hshm hshmFd
+    hshmUnmapped hsizeLe hExists hnext
 
 /-- Exact full `munmap(shmBase, shmSize)` on mapped `SHM_SLOT` (with `weights = none`), syncing CPU
     memory bytes back into `shm.bytes`, restoring `mappedBase = none`, and preserving `ServerMemOk`. -/
@@ -365,26 +277,12 @@ theorem step_srv_munmap_shm {target : TaskStream.Target} {chain buf srv} {P : Co
   refine step_munmap_shm hrun hpc hfetch hnr haddr hlen hsizePos hsizeMod hshmOk.aligned16K
     hshmOk.vaLimit hshmOk.shmPerm (by simpa using hshmOk.canRead_shm (off := 0) (len := shmSize) (by omega))
     (by simp [hwt]) hshm hmBase hmLen hbytesLen fun sve' hvl hFr => ?_
-  have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-  have hVa := hshmOk.vaLimit
-  have hMem' : ServerMemOk P ctx (unmapRangeNonFrozen s.cpu.mem shmBase shmSize) := by
-    have hBssOutside : ∀ off < P.L.seg1MemSz, ¬ ((srvBssAddr P.L off - shmBase).toNat < shmSize) := by
-      intro off hoff
-      have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-      have hDisj := hshmOk.disjBss
-      have hlt : P.L.seg1Vaddr + off < 2 ^ 64 := by omega
-      unfold srvBssAddr; rw [BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
-      rcases hDisj with hL | hR <;> omega
-    refine ⟨keepsFrozen_trans hmem.keepsFrozen (fun a hfr => ?_), fun off hoff => ?_, fun off hoff => ?_⟩
-    · have hc := hFr a hfr
-      exact ⟨by unfold Mem.read8; rw [hc], by unfold Mem.perm; rw [hc], by unfold Mem.vmMeta; rw [hc]⟩
-    · unfold Mem.perm unmapRangeNonFrozen; dsimp only []
-      simp only [hBssOutside off hoff, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-      exact hmem.bssPerm off hoff
-    · unfold Mem.metaReadable unmapRangeNonFrozen; dsimp only []
-      simp only [hBssOutside off hoff, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-      exact hmem.bssMeta off hoff
-  exact hnext sve' hvl hMem'
+  have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
+  obtain ⟨hkf, hperm, hmeta⟩ := unmapRangeNonFrozen_preserves_bss
+    (seg1Vaddr := P.L.seg1Vaddr) (seg1MemSz := P.L.seg1MemSz) hshmOk.vaLimit hshmOk.disjBss hFr (by omega)
+  exact hnext sve' hvl ⟨keepsFrozen_trans hmem.keepsFrozen hkf,
+    fun off hoff => (hperm off hoff).trans (hmem.bssPerm off hoff),
+    fun off hoff => (hmeta off hoff).trans (hmem.bssMeta off hoff)⟩
 
 /-- `close(fd)` on an open ANE descriptor (`SYS_CLOSE = 57`). -/
 theorem step_srv_close_ane {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}

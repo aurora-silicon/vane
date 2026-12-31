@@ -5,6 +5,7 @@ public import Vane.Proofs.Elf.Core.StepRules
 import all Vane.Proofs.Elf.Spatial.Layout
 import all Vane.Elf.ServerEmit
 import Vane.Proofs.Elf.Core.SyscallComb
+import Vane.Proofs.Elf.Core.StartupComb
 import Vane.Proofs.Elf.Core.OnnxRequestComb
 import Vane.Proofs.Elf.Server.Inv
 
@@ -470,26 +471,12 @@ theorem step_sp_munmap_shm {target : TaskStream.Target} {chain vt buf srv}
   refine step_munmap_shm hrun hpc hfetch hnr haddr hlen hsizePos hsizeMod hshmOk.aligned16K
     hshmOk.vaLimit hshmOk.shmPerm (by simpa using hshmOk.canRead_shm (off := 0) (len := shmSize) (by omega))
     (by simp [hwt]) hshm hmBase hmLen hbytesLen fun sve' hvl hFr => ?_
-  have hUL : USER_VA_LIMIT = 2 ^ 48 := rfl
-  have hVa := hshmOk.vaLimit
-  have hMem' : SpatialMemOk P ctx (unmapRangeNonFrozen s.cpu.mem shmBase shmSize) := by
-    have hBssOutside : ∀ off < P.L.seg1MemSz, ¬ ((spBssAddr P.L off - shmBase).toNat < shmSize) := by
-      intro off hoff
-      have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-      have hDisj := hshmOk.disjBss
-      have hlt : P.L.seg1Vaddr + off < 2 ^ 64 := by omega
-      unfold spBssAddr; rw [BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
-      rcases hDisj with hL | hR <;> omega
-    refine ⟨keepsFrozen_trans hmem.keepsFrozen (fun a hfr => ?_), fun off hoff => ?_, fun off hoff => ?_⟩
-    · have hc := hFr a hfr
-      exact ⟨by unfold Mem.read8; rw [hc], by unfold Mem.perm; rw [hc], by unfold Mem.vmMeta; rw [hc]⟩
-    · unfold Mem.perm unmapRangeNonFrozen; dsimp only []
-      simp only [hBssOutside off hoff, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-      exact hmem.bssPerm off hoff
-    · unfold Mem.metaReadable unmapRangeNonFrozen; dsimp only []
-      simp only [hBssOutside off hoff, decide_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-      exact hmem.bssMeta off hoff
-  exact hnext sve' hvl hMem'
+  have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
+  obtain ⟨hkf, hperm, hmeta⟩ := Vane.Proofs.Elf.Core.StartupComb.unmapRangeNonFrozen_preserves_bss
+    (seg1Vaddr := P.L.seg1Vaddr) (seg1MemSz := P.L.seg1MemSz) hshmOk.vaLimit hshmOk.disjBss hFr (by omega)
+  exact hnext sve' hvl ⟨keepsFrozen_trans hmem.keepsFrozen hkf,
+    fun off hoff => (hperm off hoff).trans (hmem.bssPerm off hoff),
+    fun off hoff => (hmeta off hoff).trans (hmem.bssMeta off hoff)⟩
 
 /-- Persistent whole-server invariant at `req_loop` (`pcAt 56`) for spatial-tile `VaneServer`. -/
 def SpatialServerInv {chain vt buf srv} (P : SpatialServerPlan chain vt buf srv)
