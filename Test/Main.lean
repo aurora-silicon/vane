@@ -52,6 +52,7 @@ import Test.Elf.LlmServerSpec
 import Test.Elf.LlmServerEmit
 import Test.Verify.HangZoo
 import Test.Onnx.CompareSurface
+import Test.SpecMutation
 
 public def main (args : List String) : IO UInt32 := do
   let mut parallel := true
@@ -154,6 +155,8 @@ public def main (args : List String) : IO UInt32 := do
       (fun () => LlmServerEmitTests.runLlmServerEmitTests parallel),
     timedSuite "CompareSurfaceTests.runCompareSurfaceTests"
       (fun () => CompareSurfaceTests.runCompareSurfaceTests parallel),
+    timedSuite "SpecMutationTests.runSpecMutationTests"
+      (fun () => SpecMutationTests.runSpecMutationTests parallel),
     timedSuite "runTargetMatrixTests" (fun () => runTargetMatrixTests parallel)
   ]
   let results ← runSuites parallel suites
