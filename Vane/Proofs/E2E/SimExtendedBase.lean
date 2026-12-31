@@ -1,6 +1,7 @@
 module
 
 public import Vane.Frontend.Lower.Helpers
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimHelpers
 
 public section
@@ -67,6 +68,67 @@ theorem except_bind_pure {ε α β : Type} (x : α) (f : α → Except ε β) :
 
 @[simp] theorem except_bind_ok_eq {ε α β : Type} (x : α) (f : α → Except ε β) :
     (Except.ok x >>= f) = f x := rfl
+
+abbrev LiftEq (outName : String) (env1 env1' env2 : OnnxValEnv)
+    (rhs : Except String OnnxValEnv) : Prop :=
+  ∃ y, env1' = (outName, y) :: env1 ∧ rhs = .ok ((outName, y) :: env2)
+
+theorem liftEq_ite_throw {α : Type} {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {c : Bool} {e : String} {k1 k2 : α → Except String OnnxValEnv} {r1 r2 : Except String OnnxValEnv}
+    (h : (if c = true then throw e >>= k1 else r1) = .ok env1')
+    (hk : r1 = .ok env1' → LiftEq outName env1 env1' env2 r2) :
+    LiftEq outName env1 env1' env2 (if c = true then throw e >>= k2 else r2) := by
+  cases c with
+  | true => cases h
+  | false => exact hk h
+
+theorem liftEq_ite_prop_throw {α : Type} {p : Prop} [Decidable p]
+    {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {e : String} {k1 k2 : α → Except String OnnxValEnv} {r1 r2 : Except String OnnxValEnv}
+    (h : (if p then throw e >>= k1 else r1) = .ok env1')
+    (hk : r1 = .ok env1' → LiftEq outName env1 env1' env2 r2) :
+    LiftEq outName env1 env1' env2 (if p then throw e >>= k2 else r2) := by
+  by_cases hp : p
+  · rw [ite_eq_left hp] at h; cases h
+  · rw [ite_eq_right hp] at h ⊢; exact hk h
+
+theorem liftEq_ite_branch {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {c : Bool} {t1 e1 t2 e2 : Except String OnnxValEnv}
+    (h : (if c = true then t1 else e1) = .ok env1')
+    (ht : t1 = .ok env1' → LiftEq outName env1 env1' env2 t2)
+    (he : e1 = .ok env1' → LiftEq outName env1 env1' env2 e2) :
+    LiftEq outName env1 env1' env2 (if c = true then t2 else e2) := by
+  cases c with
+  | true => exact ht h
+  | false => exact he h
+
+theorem liftEq_bind {α : Type} {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {m : Except String α} {k1 k2 : α → Except String OnnxValEnv}
+    (h : (m >>= k1) = .ok env1')
+    (hk : ∀ a, k1 a = .ok env1' → LiftEq outName env1 env1' env2 (k2 a)) :
+    LiftEq outName env1 env1' env2 (m >>= k2) := by
+  obtain ⟨a, hm, h1⟩ := ProofHelpers.except_bind_ok h
+  obtain ⟨y, hy, h2⟩ := hk a h1
+  exact ⟨y, hy, ProofHelpers.except_bind_eq_ok hm h2⟩
+
+theorem liftEq_pure_cons {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {y : TensorVal UInt16}
+    (h : (pure ((outName, y) :: env1) : Except String OnnxValEnv) = .ok env1') :
+    LiftEq outName env1 env1' env2 (pure ((outName, y) :: env2)) := by
+  cases h; exact ⟨y, rfl, rfl⟩
+
+theorem liftEq_map_cons {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {m : Except String (TensorVal UInt16)}
+    (h : ((fun y => (outName, y) :: env1) <$> m) = .ok env1') :
+    LiftEq outName env1 env1' env2 ((fun y => (outName, y) :: env2) <$> m) := by
+  obtain ⟨y, hm, hEq⟩ := ProofHelpers.except_map_ok h
+  exact ⟨y, hEq.symm, by rw [hm]; rfl⟩
+
+theorem liftEq_ite_bool_false {outName : String} {env1 env1' env2 : OnnxValEnv}
+    {c : Bool} {a b : Except String OnnxValEnv}
+    (hc : c = false) (hb : LiftEq outName env1 env1' env2 b) :
+    LiftEq outName env1 env1' env2 (if c = true then a else b) := by
+  rw [hc]; exact hb
 
 theorem split_slice_args_eq (l : List Nat) (ax val : Nat) :
     l.toArray.set! ax val = (l.set ax val).toArray := by

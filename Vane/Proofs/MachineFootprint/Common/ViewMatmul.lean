@@ -26,18 +26,6 @@ open Vane.Spec.Machine
 open Vane.Proofs
 open Vane.Proofs.MachinePortHelpers
 
-private theorem opt_ite_none {α : Type} {c : Prop} [Decidable c] {e : Option α} {v : α}
-    (h : (if c then none else e) = some v) : ¬c ∧ e = some v := by
-  by_cases hc : c
-  · simp only [hc, ↓reduceIte] at h; cases h
-  · exact ⟨hc, by simpa only [hc, ↓reduceIte] using h⟩
-
-private theorem opt_ite_some {α : Type} {c : Prop} [Decidable c] {x v : α}
-    (h : (if c then some x else none) = some v) : c ∧ x = v := by
-  by_cases hc : c
-  · simp only [hc, ↓reduceIte, Option.some.injEq] at h; exact ⟨hc, h⟩
-  · simp only [hc, ↓reduceIte] at h; cases h
-
 -- ============================================================================
 -- 1c. Generalized 4D NE View & Dynamic Runtime-Kernel NE MatMul Port/Eval Helpers
 -- ============================================================================
@@ -149,9 +137,9 @@ theorem neViewDst_coordOf_bounds {p : NeViewDstPort} {batchN outC h outW b ni oc
     (hEq : p.coordOf batchN outC h outW b = some (ni, oc, y, ox)) :
     ni < batchN ∧ oc < outC ∧ y < h ∧ ox < outW := by
   unfold NeViewDstPort.coordOf at hEq
-  have hEq := (opt_ite_none hEq).2
+  have hEq := (ProofHelpers.opt_ite_prop_none hEq).2
   dsimp only at hEq
-  obtain ⟨⟨hc, hb, ha, _, hox⟩, hv⟩ := opt_ite_some hEq
+  obtain ⟨⟨hc, hb, ha, _, hox⟩, hv⟩ := ProofHelpers.opt_ite_prop_some hEq
   rcases Prod.mk.inj hv with ⟨hni, hrest⟩
   rcases Prod.mk.inj hrest with ⟨hoc, hrest2⟩
   rcases Prod.mk.inj hrest2 with ⟨hy, hoxEq⟩
@@ -355,9 +343,9 @@ theorem neMatmulDst_coordOf_bounds {p : NeMatmulDstPort} {b m n byteOff bi mi ni
     (hEq : p.coordOf b m n byteOff = some (bi, mi, ni)) :
     bi < b ∧ mi < m ∧ ni < n := by
   unfold NeMatmulDstPort.coordOf at hEq
-  have hEq := (opt_ite_none hEq).2
+  have hEq := (ProofHelpers.opt_ite_prop_none hEq).2
   dsimp only at hEq
-  obtain ⟨hc, hv⟩ := opt_ite_some hEq
+  obtain ⟨hc, hv⟩ := ProofHelpers.opt_ite_prop_some hEq
   cases hv; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
 
 theorem neMatmulDst_coordOf_none_of_not_touches {p : NeMatmulDstPort} {b m n i : Nat}

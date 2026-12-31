@@ -3,14 +3,10 @@ module
 import Vane.Proofs.E2E.SimExtendedBase
 import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
-import Vane.Proofs.E2E.SimTensorOpsHelpers.Bridged
-import Vane.Proofs.E2E.SimTensorOpsHelpers.Concat2D
-import Vane.Proofs.E2E.SimTensorOpsHelpers.Const
 
 import Vane.Proofs.E2E.SimExtendedViews.Helpers
 public import Vane.Proofs.E2E.SimExtendedOps.Core
 
-import Vane.Proofs.E2E.SimHelpers
 import Vane.Proofs.E2E.SimExtendedHelpers
 import Vane.Proofs.E2E.SimExtendedRuntime.State
 
@@ -82,29 +78,24 @@ theorem lowerUnsqueezeExtended_sim
   have hInPos : inShape.all (· > 0) = true :=
     onnxShapeToDims?_all_pos (Option.isSome_iff_exists.mp (hInDimsFn rfl)).choose_spec
   have hOutPos : outShape.all (· > 0) = true := insertUnitAxesAux_all_pos 0 sortedAxes _ inShape hInPos
-  let yOnnx : TensorVal UInt16 := { shape := outShape, data := fun idx => tvIn.data ⟨idx.val, by rw [hTvSh, ← hProdOut]; exact idx.isLt⟩ }
-  have hEvROnnx : evalReshape outShape.toArray tvIn = some yOnnx := by
-    unfold evalReshape
-    have hP : shapeProd tvIn.shape = shapeProd outShape := by rw [hTvSh, hProdOut]
-    have hPosA : outShape.toArray.all (· > 0) = true := by rw [← Array.all_toList]; exact hOutPos
-    simp only [List.toList_toArray, hP, ↓reduceDIte, hPosA, ↓reduceIte]; rfl
-  have hEvExt : evalOnnxNodeExtended opset evalSt nd = .ok { evalSt with env := (nd.outputs[0]!, yOnnx) :: evalSt.env } := by
+  have hEvalExt : ∀ y : TensorVal UInt16, evalReshape outShape.toArray tvIn = some y →
+      evalOnnxNodeExtended opset evalSt nd = .ok { evalSt with env := (nd.outputs[0]!, y) :: evalSt.env } := by
+    intro y hEvR
     have hAxesE : extractOnnxUnsqueezeAxes opset evalSt.int64Inits nd = .ok axesVals := by
       rw [← hRel.int64InitsEq]; exact hAxes
     unfold evalOnnxNodeExtended evalOnnxUnsqueezeExtended
     simp only [bind, Except.bind, pure, Except.pure, hDom, Bool.false_eq_true, ↓reduceIte,
       hFreshEval, hOp, hNotI640, hAxesE, hAxNe, hOnnxIn, hTvSh, hSort]
-    exact congrArg (fun o => match o with | some y => Except.ok { evalSt with env := (nd.outputs[0]!, y) :: evalSt.env } | none => throw s!"evalOnnxNode: Unsqueeze evaluation failed for {inShape} -> {outShape}") hEvROnnx
+    exact congrArg (fun o => match o with | some y => Except.ok { evalSt with env := (nd.outputs[0]!, y) :: evalSt.env } | none => throw s!"evalOnnxNode: Unsqueeze evaluation failed for {inShape} -> {outShape}") hEvR
+  have hInNN : AllNonNaNExt st evalSt → ∀ idx, isF16NaN (tvIn.data idx) = false := fun hNN => by
+    obtain ⟨tv0, hO0, hNN0⟩ := hNN.1 nd.inputs[0]! inVid inShape hLu
+    have hEq : tv0 = tvIn := Option.some.inj (hO0.symm.trans hOnnxIn); subst hEq; exact hNN0
   by_cases hRk5 : (outShape.length == 5) = true
   · simp only [outShape] at hRk5
     simp only [hRk5, ↓reduceIte] at h4; cases h4
-    have hSvNew := mkRank5ReshapeSymView_valid hEvROnnx hInLt (hInDimsFn rfl) hCoreIn
-      (by rw [liftOnnxToCoreTensorVal_shape, hTvSh]) (by rw [hTvSh]) (fun _ _ _ => rfl)
-    refine ⟨_, envCore, hEvExt, rfl, lowerStateRel_add_symView hRel hOutParts.1 hSvNew,
-      fun hNN => ⟨rfl, ?_⟩⟩
-    obtain ⟨tv0, hO0, hNN0⟩ := hNN.1 nd.inputs[0]! inVid inShape hLu
-    have hEq : tv0 = tvIn := Option.some.inj (hO0.symm.trans hOnnxIn); subst hEq
-    exact allNonNaNExt_add_symView hRel hOutParts.1 hNN (fun i => hNN0 _)
+    exact finishRank5ReshapeSymView_sim (tvIn := tvIn) hRel hOutParts.1 hOutPos (by rw [hTvSh]; exact hProdOut)
+      hInLt (hInDimsFn rfl) hCoreIn (by rw [liftOnnxToCoreTensorVal_shape, hTvSh]) (by rw [hTvSh])
+      (fun _ _ _ => rfl) hEvalExt hInNN
   · have hRkF := Bool.eq_false_iff.mpr hRk5
     simp only [outShape] at hRkF
     simp only [hRkF, Bool.false_eq_true, ↓reduceIte] at h4
@@ -114,39 +105,9 @@ theorem lowerUnsqueezeExtended_sim
       cases hD : onnxShapeToDims? (insertUnitAxesAux 0 sortedAxes (inShape.length + axesVals.size) inShape) with
       | none => simp [hD] at hOutDimsN
       | some _ => rfl
-    have hEvRCore : evalReshape (onnxShapeToCoreShape outShape).toArray (liftOnnxToCoreTensorVal tvIn) =
-        some (liftOnnxToCoreTensorVal yOnnx) := by
-      unfold evalReshape
-      have hP : shapeProd (liftOnnxToCoreTensorVal tvIn).shape = shapeProd (onnxShapeToCoreShape outShape) := by
-        rw [liftOnnxToCoreTensorVal_shape, shapeProd_onnxShapeToCoreShape, shapeProd_onnxShapeToCoreShape, hTvSh, hProdOut]
-      have hPosC : (onnxShapeToCoreShape outShape).toArray.all (· > 0) = true := by
-        rw [← Array.all_toList]
-        exact logicalToDims?_all_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
-          (Option.isSome_iff_exists.mp hOutDims).choose_spec)
-      simp only [List.toList_toArray, hP, ↓reduceDIte, hPosC, ↓reduceIte, Option.some.injEq]
-      apply tensorVal_ext_u16 (by simp [liftOnnxToCoreTensorVal, yOnnx])
-      intro _ _ _; rfl
-    let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
-    cases hEm : emitReshapeBridged baseName inVid (onnxShapeToCoreShape inShape) (onnxShapeToCoreShape outShape) st.nextVid with
-    | mk nv1 p1 =>
-      rcases p1 with ⟨outVid, rNds⟩
-      simp only [baseName, outShape] at hEm
-      rw [hEm] at h5; cases h5
-      obtain ⟨envMid, rfl, hGe, hNoL, hEvNds, hLo, hHi⟩ :=
-        emitReshapeBridged_sim hEm hInLt hCoreIn (by rw [liftOnnxToCoreTensorVal_shape, hTvSh]) hEvRCore
-      refine ⟨_, Env.set envMid outVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)), hEvExt, hEvNds, ?_, fun hNN => ⟨?_, ?_⟩⟩
-      · exact lowerStateRel_add_mp_act hRel hOutParts.1
-          (Nat.le_trans hGe (Nat.le_succ _)) (Nat.lt_succ_self _)
-          rfl hOutDims (Env.set_eq _ _ _)
-          (fun v hv => by rw [Env.set_ne _ _ _ v (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hGe)), hLo v hv])
-          (fun v hv => by
-            have hGt := Nat.lt_of_lt_of_le (Nat.lt_succ_self outVid) hv
-            rw [Env.set_ne _ _ _ v (Nat.ne_of_gt hGt), hHi v (Nat.le_of_lt hGt)]
-            exact hRel.freshCore v (Nat.le_trans hGe (Nat.le_of_lt hGt)))
-      · rw [evalNodes_onnx_eq_core_of_no_lut envCore rNds hNoL]; exact hEvNds
-      · obtain ⟨tv0, hO0, hNN0⟩ := hNN.1 nd.inputs[0]! inVid inShape hLu
-        have hEq : tv0 = tvIn := Option.some.inj (hO0.symm.trans hOnnxIn); subst hEq
-        exact allNonNaNExt_add_mp_act hRel hOutParts.1 hNN (fun i => hNN0 _)
+    exact finishBridgedReshapeExt_sim (tvIn := tvIn) hRel hOutParts.1 hOutPos (by rw [hTvSh, hProdOut]) hOutDims
+      hInLt hCoreIn (by rw [liftOnnxToCoreTensorVal_shape, hTvSh]) (by rw [hTvSh])
+      (fun _ _ _ => rfl) hEvalExt h5 hInNN
 
 
 private theorem squeeze_shape_props {axesVals? : Option (Array Int)} {inShape outShape : List Nat}
@@ -309,46 +270,10 @@ theorem lowerSqueezeExtended_sim
          Except String (LowerState × List (IRNode CoreOp))) = .ok (st', nds)) →
       (AllNonNaNExt st evalSt → ∀ idx, isF16NaN (tvIn.data idx) = false) →
       LowerOnnxNodeExtResult opset st st' nd nds evalSt envCore := by
-    intro baseVid baseSh outShape baseTv tvIn hOnnxIn hPosIn hComp hOutDims hBLt hBCore hBSh hProdIn hDataIn hEq hInNN
+    intro _ _ outShape _ tvIn hOnnxIn hPosIn hComp hOutDims hBLt hBCore hBSh hProdIn hDataIn hEq hInNN
     obtain ⟨hOutPos, hProdOut, hSqSpec⟩ := squeeze_shape_props hPosIn hComp
-    let yOnnx : TensorVal UInt16 := { shape := outShape, data := fun idx => tvIn.data ⟨idx.val, hProdOut ▸ idx.isLt⟩ }
-    have hEvROnnx : evalReshape outShape.toArray tvIn = some yOnnx := by
-      unfold evalReshape
-      have hPosA : outShape.toArray.all (· > 0) = true := by rw [← Array.all_toList]; exact hOutPos
-      simp only [List.toList_toArray, hProdOut.symm, ↓reduceDIte, hPosA, ↓reduceIte]; rfl
-    have hEvRCore : evalReshape (onnxShapeToCoreShape outShape).toArray baseTv =
-        some (liftOnnxToCoreTensorVal yOnnx) := by
-      unfold evalReshape
-      have hP : shapeProd baseTv.shape = shapeProd (onnxShapeToCoreShape outShape) := by
-        rw [hBSh, shapeProd_onnxShapeToCoreShape, shapeProd_onnxShapeToCoreShape, ← hProdIn, hProdOut]
-      have hPosC : (onnxShapeToCoreShape outShape).toArray.all (· > 0) = true := by
-        rw [← Array.all_toList]
-        exact logicalToDims?_all_pos ((onnxShapeToDims?_eq_logicalToDims?_core outShape).symm.trans
-          (Option.isSome_iff_exists.mp hOutDims).choose_spec)
-      simp only [List.toList_toArray, hP, ↓reduceDIte, hPosC, ↓reduceIte, Option.some.injEq]
-      apply tensorVal_ext_u16 (by simp [liftOnnxToCoreTensorVal, yOnnx])
-      intro i hi1 hi2
-      dsimp only [liftOnnxToCoreTensorVal, yOnnx]
-      exact (hDataIn i _ _).symm
-    let baseName := if nd.name.isEmpty then nd.outputs[0]! else nd.name
-    cases hEm : emitReshapeBridged baseName baseVid (onnxShapeToCoreShape baseSh) (onnxShapeToCoreShape outShape) st.nextVid with
-    | mk nv1 p1 =>
-      rcases p1 with ⟨outVid, rNds⟩
-      dsimp only at hEq; rw [hEm] at hEq; cases hEq
-      obtain ⟨envMid, rfl, hGe, hNoL, hEvNds, hLo, hHi⟩ :=
-        emitReshapeBridged_sim hEm hBLt hBCore hBSh hEvRCore
-      refine ⟨_, Env.set envMid outVid (liftFp16Tensor (liftOnnxToCoreTensorVal yOnnx)),
-        mkEvalSqueeze tvIn yOnnx outShape hOnnxIn hSqSpec hEvROnnx, hEvNds, ?_, fun hNN => ⟨?_, ?_⟩⟩
-      · exact lowerStateRel_add_mp_act hRel hOutParts.1
-          (Nat.le_trans hGe (Nat.le_succ _)) (Nat.lt_succ_self _)
-          rfl hOutDims (Env.set_eq _ _ _)
-          (fun v hv => by rw [Env.set_ne _ _ _ v (Nat.ne_of_lt (Nat.lt_of_lt_of_le hv hGe)), hLo v hv])
-          (fun v hv => by
-            have hGt := Nat.lt_of_lt_of_le (Nat.lt_succ_self outVid) hv
-            rw [Env.set_ne _ _ _ v (Nat.ne_of_gt hGt), hHi v (Nat.le_of_lt hGt)]
-            exact hRel.freshCore v (Nat.le_trans hGe (Nat.le_of_lt hGt)))
-      · rw [evalNodes_onnx_eq_core_of_no_lut envCore rNds hNoL]; exact hEvNds
-      · exact allNonNaNExt_add_mp_act hRel hOutParts.1 hNN (fun i => hInNN hNN _)
+    exact finishBridgedReshapeExt_sim hRel hOutParts.1 hOutPos hProdOut.symm hOutDims hBLt hBCore hBSh
+      hProdIn hDataIn (fun y hEv => mkEvalSqueeze tvIn y outShape hOnnxIn hSqSpec hEv) hEq hInNN
   cases hSv : lookupSymView st.symViews nd.inputs[0]! with
   | some sv =>
     simp only [hSv] at h1
@@ -372,55 +297,8 @@ theorem lowerSqueezeExtended_sim
         rw [hBShEq]; rcases hBSh with rfl | rfl <;> simp [onnxShapeToCoreShape]
       obtain ⟨yCore, envCore', hLe, hOutLt, hNoL, hEvNds, hCoreOut, hLo, hHi, hYSh, hYData⟩ :=
         emitPackedRank5Collapse4D_sim hEm hs hk hh hdh hIdx hBShCore hBLt hBCore
-      have hEvROnnx : evalReshape outShape.toArray tvSv = some yCore := by
-        unfold evalReshape
-        have hPosA : outShape.toArray.all (· > 0) = true := by rw [← Array.all_toList]; exact hOutPos
-        simp only [List.toList_toArray, hProdOut.symm, ↓reduceDIte, hPosA, ↓reduceIte, Option.some.injEq]
-        apply tensorVal_ext_u16 (hOutEq.trans hYSh.symm)
-        intro i hi1 hi2
-        have hILt4 : i < shapeProd (if swapSH then [1, h, s, dh] else [1, s, h, dh]) := hOutEq ▸ hi1
-        have hCoords : ∃ si hi di, si < s ∧ hi < h ∧ di < dh ∧
-            (if swapSH then (hi * s + si) * dh + di else (si * h + hi) * dh + di) = i := by
-          cases swapSH with
-          | true =>
-            simp only [↓reduceIte, shapeProd, Nat.one_mul, Nat.mul_one] at hILt4
-            have hsdh : 0 < s * dh := Nat.mul_pos hs hdh
-            have hMod : i % (s * dh) < dh * s := by rw [Nat.mul_comm dh s]; exact Nat.mod_lt i hsdh
-            have hTop : i < s * dh * h := by rw [Nat.mul_comm (s * dh) h]; exact hILt4
-            refine ⟨(i % (s * dh)) / dh, i / (s * dh), (i % (s * dh)) % dh,
-              Nat.div_lt_of_lt_mul hMod,
-              Nat.div_lt_of_lt_mul hTop, Nat.mod_lt _ hdh, ?_⟩
-            simp only [↓reduceIte]
-            have h1 := Nat.div_add_mod i (s * dh); have h2 := Nat.div_add_mod (i % (s * dh)) dh
-            rw [Nat.add_mul, Nat.mul_assoc, Nat.mul_comm (i / (s * dh)) (s * dh), Nat.mul_comm ((i % (s * dh)) / dh) dh]
-            omega
-          | false =>
-            simp only [Bool.false_eq_true, ↓reduceIte, shapeProd, Nat.one_mul, Nat.mul_one] at hILt4
-            have hhdh : 0 < h * dh := Nat.mul_pos hh hdh
-            have hMod : i % (h * dh) < dh * h := by rw [Nat.mul_comm dh h]; exact Nat.mod_lt i hhdh
-            have hTop : i < h * dh * s := by rw [Nat.mul_comm (h * dh) s]; exact hILt4
-            refine ⟨i / (h * dh), (i % (h * dh)) / dh, (i % (h * dh)) % dh,
-              Nat.div_lt_of_lt_mul hTop,
-              Nat.div_lt_of_lt_mul hMod, Nat.mod_lt _ hdh, ?_⟩
-            simp only [Bool.false_eq_true, ↓reduceIte]
-            have h1 := Nat.div_add_mod i (h * dh); have h2 := Nat.div_add_mod (i % (h * dh)) dh
-            rw [Nat.add_mul, Nat.mul_assoc, Nat.mul_comm (i / (h * dh)) (h * dh), Nat.mul_comm ((i % (h * dh)) / dh) dh]
-            omega
-        obtain ⟨si, hi, di, hsi, hhi, hdi, hFlatEq⟩ := hCoords
-        have hInLtB : ((si * k + idx) * h + hi) * dh + di < shapeProd baseTv.shape := by
-          rcases hBShCore with hB | hB <;> rw [hB] <;> simp only [shapeProd, Nat.one_mul, Nat.mul_one] <;>
-            (have h1' := Nat.mul_le_mul_right dh hhi; rw [Nat.succ_mul] at h1'
-             have h2' := Nat.mul_le_mul_right (h * dh) hIdx; rw [Nat.succ_mul] at h2'
-             have h3' := Nat.mul_le_mul_right (k * (h * dh)) hsi; rw [Nat.succ_mul] at h3'
-             simp only [Nat.add_mul, Nat.mul_assoc] at h1' h2' h3' ⊢; omega)
-        have h1Sv : (if swapSH then (hi * s + si) * dh + di else (si * h + hi) * dh + di) < shapeProd tvSv.shape :=
-          hFlatEq.symm ▸ (hProdOut ▸ hi1)
-        have h1Y : (if swapSH then (hi * s + si) * dh + di else (si * h + hi) * dh + di) < shapeProd yCore.shape :=
-          hFlatEq.symm ▸ hi2
-        have hFin2 : (⟨i, hi2⟩ : Fin (shapeProd yCore.shape)) = ⟨_, h1Y⟩ := Fin.ext hFlatEq.symm
-        dsimp only
-        rw [show (⟨i, _⟩ : Fin (shapeProd tvSv.shape)) = ⟨_, h1Sv⟩ from Fin.ext hFlatEq.symm, hFin2]
-        rw [hDataSv si hi di hsi hhi hdi h1Sv hInLtB, hYData si hi di hsi hhi hdi h1Y hInLtB]
+      have hEvROnnx : evalReshape outShape.toArray tvSv = some yCore :=
+        evalReshape_packedSliced_eq_core hs hh hdh hIdx hBShCore hOutEq hOutPos hProdOut.symm hYSh hDataSv hYData
       have hLiftY : liftOnnxToCoreTensorVal yCore = yCore := by
         apply liftOnnxToCoreTensorVal_eq_self; rw [hYSh]; cases swapSH <;> rfl
       refine ⟨_, envCore', mkEvalSqueeze tvSv yCore outShape hOnnxSv hSqSpec hEvROnnx, hEvNds, ?_, fun hNN => ⟨?_, ?_⟩⟩

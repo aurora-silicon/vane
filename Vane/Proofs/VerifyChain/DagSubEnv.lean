@@ -3,6 +3,7 @@ module
 import all Vane.Backend.Partition
 public import Vane.Backend.Partition
 public import Vane.Spec.DagAneDesc
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -437,15 +438,11 @@ theorem tensorDims_beq_eq {a b : TensorDims} (h : (a == b) = true) : a = b := by
     simp_all [BEq.beq, instBEqTensorDims.beq]
 
 theorem opt_ite_some {α : Type} {c : Bool} {a : Option α} {x : α}
-    (h : (if c then a else none) = some x) : c = true ∧ a = some x := by
-  cases c with
-  | true => exact ⟨rfl, h⟩
-  | false => cases h
+    (h : (if c then a else none) = some x) : c = true ∧ a = some x :=
+  ProofHelpers.option_ite_some_none h
 
 theorem opt_ite_none {α : Type} {c : Bool} {a : Option α} {x : α}
-    (h : (if c then none else a) = some x) : c = false ∧ a = some x := by
-  cases c with
-  | true => cases h
-  | false => exact ⟨rfl, h⟩
+    (h : (if c then none else a) = some x) : c = false ∧ a = some x :=
+  ProofHelpers.option_ite_none_some h
 
 end Vane.Proofs

@@ -1,6 +1,8 @@
 module
 public import Vane.Frontend.Lower.ConvTranspose
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimDenseConvT2D
+import Vane.Proofs.E2E.SimDenseConvT1D
 
 
 public section
@@ -22,19 +24,7 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
-
-private theorem match_shape3D {α : Type} {xs ws : List Nat} {cin win cinW coutPerG kW : Nat}
-    {f : Nat → Nat → Nat → Nat → Nat → α} {g : List Nat → List Nat → α}
-    (hx : xs = [1, cin, win]) (hw : ws = [cinW, coutPerG, kW]) :
-    (match (generalizing := false) xs, ws with
-     | [1, cin, win], [cinW, coutPerG, kW] => f cin win cinW coutPerG kW
-     | x_1, x_2 => g x_1 x_2) = f cin win cinW coutPerG kW := by
-  subst hx; subst hw; rfl
-
-private theorem jp_ite_false {ε α : Type} {c : Bool} {e : ε} {k : Except ε α}
-    (hc : c = false) :
-    (have __do_jp := fun (_ : Unit) => k; if c = true then (throw e >>= __do_jp) else __do_jp ()) = k := by
-  subst hc; rfl
+open Vane.Proofs.ProofHelpers
 
 theorem evalOnnxConvTranspose1D_canon_4
     {attrs : OnnxConvTransposeAttrs} {x wTv : TensorVal UInt16} {bTv? : Option (TensorVal UInt16)}

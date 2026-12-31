@@ -30,17 +30,6 @@ open Vane.Proofs.ProofHelpers
 -- 6. `lowerConv2DPatchify_sim`
 -- ============================================================================
 
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β}
-    (h : (have x := a; f x) = r) : f a = r := h
-
-private theorem ite_bool_false_eq {α : Type} {c : Bool} {a b r : α}
-    (hc : c = false) (hb : b = r) : (if c = true then a else b) = r := by rw [hc]; exact hb
-
-private theorem except_ite_branch_ok {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
-    (h : (if c = true then t else e) = .ok r)
-    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
-  cases c with | true => exact ht h | false => exact he h
-
 private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : OnnxNode}
     {x w : TensorVal UInt16} {cin hin win cout cinW kh kw m : Nat}
     {attrs : OnnxConvAttrs}
@@ -98,11 +87,11 @@ private theorem evalOnnxConv2D_err_of_patchify_stride {env : OnnxValEnv} {nd : O
     extract_lets -underBinder +onlyGivenNames jpPad at hR4
     have ⟨⟨pt, pl, pb, pr⟩, hP⟩ : ∃ p, jpPad p = .ok rc := by
       clear_value jpPad
-      refine except_ite_branch_ok hR4 (fun hT => ⟨_, except_bind_pure_ok hT⟩) fun hF => ?_
-      refine except_ite_branch_ok hF (fun hErr => by cases hErr) fun hF2 => ?_
-      refine except_ite_branch_ok hF2 (fun hV => ⟨_, except_bind_pure_ok hV⟩) fun hF3 => ?_
+      refine eite_branch hR4 (fun hT => ⟨_, except_bind_pure_ok hT⟩) fun hF => ?_
+      refine eite_branch hF (fun hErr => by cases hErr) fun hF2 => ?_
+      refine eite_branch hF2 (fun hV => ⟨_, except_bind_pure_ok hV⟩) fun hF3 => ?_
       replace hF3 := have_elim (have_elim (have_elim (have_elim hF3)))
-      refine except_ite_branch_ok hF3
+      refine eite_branch hF3
         (fun hSU => ⟨_, except_bind_pure_ok (have_elim (have_elim hSU))⟩)
         (fun hSL => ⟨_, except_bind_pure_ok (have_elim (have_elim hSL))⟩)
     clear hR4; dsimp -zeta only [jpPad] at hP; clear jpPad

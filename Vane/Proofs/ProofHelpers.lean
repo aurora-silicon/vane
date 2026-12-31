@@ -47,6 +47,28 @@ theorem option_ite_none_some {α : Type} {c : Bool} {a : Option α} {y : α}
     (h : (if c = true then none else a) = some y) : c = false ∧ a = some y := by
   cases c with | true => cases h | false => exact ⟨rfl, h⟩
 
+theorem opt_ite_prop_none {α : Type} {c : Prop} [Decidable c] {e : Option α} {v : α}
+    (h : (if c then none else e) = some v) : ¬ c ∧ e = some v := by
+  by_cases hc : c
+  · simp only [hc, ↓reduceIte] at h; cases h
+  · exact ⟨hc, by simpa only [hc, ↓reduceIte] using h⟩
+
+theorem opt_ite_prop_some {α : Type} {c : Prop} [Decidable c] {x v : α}
+    (h : (if c then some x else none) = some v) : c ∧ x = v := by
+  by_cases hc : c
+  · simp only [hc, ↓reduceIte, Option.some.injEq] at h; exact ⟨hc, h⟩
+  · simp only [hc, ↓reduceIte] at h; cases h
+
+theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β}
+    (h : (have x := a; f x) = r) : f a = r := h
+
+theorem have_elim_cps {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
+    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
+
+theorem ite_bool_false_eq {α : Type} {c : Bool} {a b r : α}
+    (hc : c = false) (hb : b = r) : (if c = true then a else b) = r := by
+  rw [hc]; exact hb
+
 -- ============================================================================
 -- 3. Except Monadic, Guard & `forIn` Inversion (Polymorphic in Error Type `ε`)
 -- ============================================================================
@@ -210,6 +232,122 @@ theorem except_ite2_state_ok {ε σ β : Type} {c1 c2 : Bool} {a1 a2 a3 : σ}
   cases c1
   · cases c2 <;> exact ⟨_, h⟩
   · exact ⟨_, h⟩
+
+-- CPS `Except` bind, guard, and join-point peelers
+
+theorem ebind {ε α β : Type} {P : Prop} {m : Except ε α} {f : α → Except ε β} {r : β}
+    (h : (m >>= f) = .ok r) (k : ∀ a, m = .ok a → f a = .ok r → P) : P := by
+  cases m with | error _ => cases h | ok a => exact k a rfl h
+
+theorem ebind_ {ε α β : Type} {P : Prop} {m : Except ε α} {f : α → Except ε β} {r : β}
+    (h : (m >>= f) = .ok r) (k : ∀ a, f a = .ok r → P) : P := by
+  cases m with | error _ => cases h | ok a => exact k a h
+
+theorem ebind3 {ε α β γ δ : Type} {P : Prop} {m1 : Except ε α} {m2 : α → Except ε β}
+    {m3 : α → β → Except ε γ} {f : α → β → γ → Except ε δ} {r : δ}
+    (h : (m1 >>= fun a => m2 a >>= fun b => m3 a b >>= fun c => f a b c) = .ok r)
+    (k : ∀ a b c, m1 = .ok a → m2 a = .ok b → m3 a b = .ok c → f a b c = .ok r → P) : P :=
+  ebind h fun a h1 h => ebind h fun b h2 h => ebind h fun c h3 h => k a b c h1 h2 h3 h
+
+theorem ebind4 {ε α1 α2 α3 α4 β : Type} {P : Prop}
+    {m1 : Except ε α1} {m2 : α1 → Except ε α2} {m3 : α1 → α2 → Except ε α3}
+    {m4 : α1 → α2 → α3 → Except ε α4} {f : α1 → α2 → α3 → α4 → Except ε β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => f a1 a2 a3 a4) = .ok r)
+    (k : ∀ a1 a2 a3 a4, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → f a1 a2 a3 a4 = .ok r → P) : P :=
+  ebind h fun a1 h1 h => ebind3 h fun a2 a3 a4 h2 h3 h4 hf => k a1 a2 a3 a4 h1 h2 h3 h4 hf
+
+theorem ebind5 {ε α1 α2 α3 α4 α5 β : Type} {P : Prop}
+    {m1 : Except ε α1} {m2 : α1 → Except ε α2} {m3 : α1 → α2 → Except ε α3}
+    {m4 : α1 → α2 → α3 → Except ε α4} {m5 : α1 → α2 → α3 → α4 → Except ε α5}
+    {f : α1 → α2 → α3 → α4 → α5 → Except ε β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 => f a1 a2 a3 a4 a5) = .ok r)
+    (k : ∀ a1 a2 a3 a4 a5, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → m5 a1 a2 a3 a4 = .ok a5 → f a1 a2 a3 a4 a5 = .ok r → P) : P :=
+  ebind h fun a1 h1 h => ebind4 h fun a2 a3 a4 a5 h2 h3 h4 h5 hf => k a1 a2 a3 a4 a5 h1 h2 h3 h4 h5 hf
+
+theorem ebind6 {ε α1 α2 α3 α4 α5 α6 β : Type} {P : Prop}
+    {m1 : Except ε α1} {m2 : α1 → Except ε α2} {m3 : α1 → α2 → Except ε α3}
+    {m4 : α1 → α2 → α3 → Except ε α4} {m5 : α1 → α2 → α3 → α4 → Except ε α5}
+    {m6 : α1 → α2 → α3 → α4 → α5 → Except ε α6}
+    {f : α1 → α2 → α3 → α4 → α5 → α6 → Except ε β} {r : β}
+    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 => m6 a1 a2 a3 a4 a5 >>= fun a6 => f a1 a2 a3 a4 a5 a6) = .ok r)
+    (k : ∀ a1 a2 a3 a4 a5 a6, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → m5 a1 a2 a3 a4 = .ok a5 → m6 a1 a2 a3 a4 a5 = .ok a6 → f a1 a2 a3 a4 a5 a6 = .ok r → P) : P :=
+  ebind3 h fun a1 a2 a3 h1 h2 h3 h => ebind3 h fun a4 a5 a6 h4 h5 h6 hf => k a1 a2 a3 a4 a5 a6 h1 h2 h3 h4 h5 h6 hf
+
+theorem eite {ε α : Type} {c : Bool} {e : ε} {f : Unit → Except ε α} {r : α} {P : Prop}
+    (h : (if c = true then throw e >>= f else f ()) = .ok r) (k : c = false → f () = .ok r → P) : P := by
+  cases c with | true => cases h | false => exact k rfl h
+
+theorem eite_ {ε α : Type} {c : Bool} {e : ε} {f : Unit → Except ε α} {r : α} {P : Prop}
+    (h : (if c = true then throw e >>= f else f ()) = .ok r) (k : f () = .ok r → P) : P := by
+  cases c with | true => cases h | false => exact k h
+
+theorem eiteProp_ {ε α : Type} {p : Prop} [Decidable p] {e : ε} {f : Unit → Except ε α} {r : α} {P : Prop}
+    (h : (if p then throw e >>= f else f ()) = .ok r) (k : f () = .ok r → P) : P := by
+  by_cases hp : p
+  · simp only [hp, ↓reduceIte] at h; cases h
+  · simp only [hp, ↓reduceIte] at h; exact k h
+
+theorem eite_branch {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
+    (h : (if c = true then t else e) = .ok r) (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
+  cases c with | true => exact ht h | false => exact he h
+
+theorem eiteProp_branch {ε α : Type} {p : Prop} [Decidable p] {t e : Except ε α} {r : α} {P : Prop}
+    (h : (if p then t else e) = .ok r) (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
+  by_cases hp : p
+  · simp only [hp, ↓reduceIte] at h; exact ht h
+  · simp only [hp, ↓reduceIte] at h; exact he h
+
+theorem eiteT {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
+    (hc : c = true) (h : (if c = true then t else e) = .ok r) (k : t = .ok r → P) : P := by
+  rw [hc] at h; exact k h
+
+theorem eiteF {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
+    (hc : c = false) (h : (if c = true then t else e) = .ok r) (k : e = .ok r → P) : P := by
+  rw [hc] at h; exact k h
+
+theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
+    (throw e >>= k) = .ok r → P :=
+  fun h => nomatch h
+
+theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
+    {k : Unit → Except ε β} {r : β} {P : Prop}
+    (hk : c = false → k () = .ok r → P) :
+    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
+  cases c with | true => exact except_throw_cps | false => exact hk rfl
+
+theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
+    {k : Unit → Except ε β} {r : β} {P : Prop}
+    (hk : ¬ p → k () = .ok r → P) :
+    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
+  intro h
+  by_cases hp : p
+  · rw [ite_eq_left hp] at h; cases h
+  · rw [ite_eq_right hp] at h; exact hk hp h
+
+theorem except_bind_cps {ε α β : Type} {m : Except ε α}
+    {k : α → Except ε β} {r : β} {P : Prop}
+    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
+    (m >>= k) = .ok r → P := by
+  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
+
+theorem except_have_eq {α β : Type} {a : α} {f : α → β} {r : β}
+    (h : f a = r) : (have x := a; f x) = r := h
+
+theorem except_ite_throw_false_eq {ε β : Type} {c : Bool} {e : ε}
+    {k : Unit → Except ε β} {r : Except ε β}
+    (hc : c = false) (hk : k () = r) :
+    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = r := by
+  rw [hc]; exact hk
+
+theorem except_bind_ok_r {ε α β : Type} {m : Except ε α} {a : α}
+    {k : α → Except ε β} {r : Except ε β} (hm : m = .ok a) (hk : k a = r) :
+    (m >>= k) = r := by
+  rw [hm]; exact hk
+
+theorem jp_ite_false {ε α : Type} {c : Bool} {e : ε} {k : Except ε α}
+    (hc : c = false) :
+    (have __do_jp := fun (_ : Unit) => k; if c = true then (throw e >>= __do_jp) else __do_jp ()) = k := by
+  subst hc; rfl
 
 theorem forIn_list_except_yield {ε α : Type} {f : α → Except ε (ForInStep Unit)}
     (hYield : ∀ x s, f x = .ok s → s = .yield ()) :

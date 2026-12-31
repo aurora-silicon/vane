@@ -44,48 +44,6 @@ open Vane.Proofs.ProofHelpers
 -- 0. Lightweight root-only peelers and node-evaluation helpers
 -- ============================================================================
 
-private theorem have_elim {α β : Type} {a : α} {f : α → β} {r : β} {P : Prop}
-    (hk : f a = r → P) : (have x := a; f x) = r → P := hk
-
-private theorem except_throw_cps {ε α β : Type} {e : ε} {k : α → Except ε β} {r : β} {P : Prop} :
-    (throw e >>= k) = .ok r → P :=
-  fun h => nomatch h
-
-private theorem except_ite_throw_jp {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : c = false → k () = .ok r → P) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  cases c with | true => exact except_throw_cps | false => exact hk rfl
-
-private theorem except_ite_prop_throw_jp {ε β : Type} {p : Prop} [Decidable p] {e : ε}
-    {k : Unit → Except ε β} {r : β} {P : Prop}
-    (hk : ¬p → k () = .ok r → P) :
-    (have __do_jp := k; if p then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = .ok r → P := by
-  intro h
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; cases h
-  · rw [ite_eq_right hp] at h; exact hk hp h
-
-private theorem except_bind_cps {ε α β : Type} {m : Except ε α}
-    {k : α → Except ε β} {r : β} {P : Prop}
-    (hk : ∀ a, m = .ok a → k a = .ok r → P) :
-    (m >>= k) = .ok r → P := by
-  cases m with | error _ => exact fun h => nomatch h | ok a => exact hk a rfl
-
-private theorem except_have_eq {α β : Type} {a : α} {f : α → β} {r : β}
-    (h : f a = r) : (have x := a; f x) = r := h
-
-private theorem except_ite_throw_false_eq {ε β : Type} {c : Bool} {e : ε}
-    {k : Unit → Except ε β} {r : Except ε β}
-    (hc : c = false) (hk : k () = r) :
-    (have __do_jp := k; if c = true then (throw e : Except ε Unit) >>= __do_jp else __do_jp ()) = r := by
-  rw [hc]; exact hk
-
-private theorem except_bind_ok_r {ε α β : Type} {m : Except ε α} {a : α}
-    {k : α → Except ε β} {r : Except ε β} (hm : m = .ok a) (hk : k a = r) :
-    (m >>= k) = r := by
-  rw [hm]; exact hk
-
 private theorem env_set_same {α : Type} (env : Env α) (k : Nat) (v : TensorVal α) :
     Env.set env k v k = some v := by
   simp [Env.set]
@@ -452,10 +410,10 @@ theorem lowerConvQuant1D_sim
     · exact h3
     · rw [h2] at hWLen3; cases hWLen3
   revert hStep; unfold lowerConvQuant
-  refine except_ite_throw_jp fun hArity => have_elim (except_bind_cps fun _ hFresh =>
+  refine except_ite_throw_jp fun hArity => have_elim_cps (except_bind_cps fun _ hFresh =>
     except_ite_throw_jp fun hNotDupDeqMp => except_bind_cps fun pX hXAct => ?_)
   rcases pX with ⟨xVid, xShape⟩; dsimp -zetaHave only
-  refine have_elim ?_
+  refine have_elim_cps ?_
   rw [hWLu]; dsimp -zetaHave only
   rw [hWSh]; dsimp -zetaHave only
   refine convq1d_xshape_cps fun cin win hXSh3 => ?_
@@ -569,8 +527,8 @@ theorem lowerSplit_sim
     except_ite_throw_jp fun hOutsNe => except_bind_cps fun attrs hAttrs =>
       except_bind_cps fun _ hFreshL => except_bind_cps fun pIn hXAct => ?_
   rcases pIn with ⟨inVid, inShape⟩; dsimp -zetaHave only
-  refine except_ite_throw_jp fun hInDimsNone => have_elim (have_elim (
-    except_ite_throw_jp fun hAxRange => have_elim (have_elim (
+  refine except_ite_throw_jp fun hInDimsNone => have_elim_cps (have_elim_cps (
+    except_ite_throw_jp fun hAxRange => have_elim_cps (have_elim_cps (
       except_ite_throw_jp fun hBatch4D => ?_))))
   dsimp -zetaHave only
   extract_lets -underBinder +onlyGivenNames jpSp
@@ -587,7 +545,7 @@ theorem lowerSplit_sim
     intro splitVals? hSplitCases hJp
     dsimp -zetaHave only [jpSp] at hJp
     revert hJp
-    refine have_elim (except_bind_cps fun sizes hSizes => have_elim ?_)
+    refine have_elim_cps (except_bind_cps fun sizes hSizes => have_elim_cps ?_)
     intro hAux
     have hLuX := lookupActivation_ok hXAct
     obtain ⟨hInLt, tvX, hOnnxX, hCoreX, hTvXSh, _⟩ := hRel.2.1 nd.inputs[0]! inVid inShape false hLuX
@@ -613,7 +571,7 @@ theorem lowerSplit_sim
       fun hNN => hNNF hNN (allNonNaN_val hNN hLuX hOnnxX)⟩
   clear_value jpSp
   by_cases hHasSplit : (nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty) = true
-  · rw [ite_eq_left hHasSplit]; refine have_elim ?_
+  · rw [ite_eq_left hHasSplit]; refine have_elim_cps ?_
     generalize hSp : onnxInt64EnvLookup int64Inits nd.inputs[1]! = sp?
     cases sp? with
     | none => exact except_throw_cps
@@ -643,10 +601,10 @@ theorem lowerUnsqueeze_sim
       deqEnv envOnnx envCore := by
   revert hStep; unfold lowerUnsqueeze
   refine except_ite_prop_throw_jp fun hOpset13 => except_ite_throw_jp fun hArity =>
-    except_ite_throw_jp fun hAttrs => have_elim (except_bind_cps fun _ hFresh =>
+    except_ite_throw_jp fun hAttrs => have_elim_cps (except_bind_cps fun _ hFresh =>
       except_bind_cps fun pIn hInAct => ?_)
   rcases pIn with ⟨inVid, inShape⟩; dsimp -zetaHave only
-  refine have_elim ?_
+  refine have_elim_cps ?_
   generalize hAxSpec : onnxInt64EnvLookup int64Inits nd.inputs[1]! = ax?
   cases ax? with
   | none => exact fun h => nomatch h
@@ -687,7 +645,7 @@ theorem lowerSqueeze_sim
       deqEnv envOnnx envCore := by
   revert hStep; unfold lowerSqueeze
   refine except_ite_prop_throw_jp fun hOpset13 => except_ite_throw_jp fun hArity =>
-    except_ite_throw_jp fun hAttrs => have_elim (except_bind_cps fun _ hFresh =>
+    except_ite_throw_jp fun hAttrs => have_elim_cps (except_bind_cps fun _ hFresh =>
       except_bind_cps fun pIn hInAct => ?_)
   rcases pIn with ⟨inVid, inShape⟩; dsimp -zetaHave only
   extract_lets -underBinder +onlyGivenNames jpAx
@@ -723,7 +681,7 @@ theorem lowerSqueeze_sim
         · simp only [hT, ↓reduceIte, hSp, h1D, Bool.false_eq_true, hTvSh, hResSh, hEvalRsh])
   clear_value jpAx
   by_cases hHasAx : (nd.inputs.size == 2 && !nd.inputs[1]!.isEmpty) = true
-  · rw [ite_eq_left hHasAx]; refine have_elim ?_
+  · rw [ite_eq_left hHasAx]; refine have_elim_cps ?_
     generalize hSp : onnxInt64EnvLookup int64Inits nd.inputs[1]! = sp?
     cases sp? with
     | none => exact except_throw_cps
@@ -975,7 +933,7 @@ theorem lowerPad_sim
   revert hStep; unfold lowerPad
   refine except_ite_prop_throw_jp fun hOpset11 => except_ite_throw_jp fun hArity =>
     except_bind_cps fun _ hPadAttrs =>
-      have_elim (have_elim (have_elim (have_elim (except_bind_cps fun _ hFresh =>
+      have_elim_cps (have_elim_cps (have_elim_cps (have_elim_cps (except_bind_cps fun _ hFresh =>
         except_bind_cps fun pX hXAct => ?_))))
   rcases pX with ⟨xVid, xShape⟩; dsimp -zetaHave only
   generalize hPadsSp : onnxInt64EnvLookup int64Inits nd.inputs[1]! = pSp?
@@ -988,7 +946,7 @@ theorem lowerPad_sim
     refine except_bind_cps fun padsNat hPadsNat => except_bind_cps fun pTup hUnpackPads => ?_
     rcases pTup with ⟨pC0, pH0, pW0, pC1, pH1, pW1⟩; dsimp -zetaHave only
     refine except_bind_cps fun fillWord hFillRes =>
-      have_elim (have_elim (have_elim (
+      have_elim_cps (have_elim_cps (have_elim_cps (
         except_ite_throw_jp fun hOutBnd => except_ite_throw_jp fun hAlignL =>
           except_ite_throw_jp fun hAlignR => ?_)))
     obtain ⟨hOutNe, hNotDupMp⟩ := checkOutFresh_ok hFresh

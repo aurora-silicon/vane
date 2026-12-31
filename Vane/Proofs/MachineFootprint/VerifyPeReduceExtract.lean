@@ -4,6 +4,7 @@ public import Vane.Spec.MachineMicroOp
 import all Vane.Verify
 import Vane.Proofs.MachineFootprint.VerifyCommon
 import Vane.Proofs.MachineFootprint.Common.Core
+import Vane.Proofs.ProofHelpers
 
 public section
 
@@ -16,60 +17,7 @@ Extraction lemmas used exclusively by `VerifyPeReduce`.
 namespace Vane.Proofs
 
 open Vane.Binary Vane.TaskStream Vane.Hwx Vane.Register Vane.Verify Vane.Spec Vane.Spec.Machine Vane.Spec.MachineMicroOp
-
-private theorem ebind {α β : Type} {x : Except String α} {f : α → Except String β} {r : β} {P : Prop}
-    (h : (x >>= f) = .ok r) (k : ∀ a, x = .ok a → f a = .ok r → P) : P := by
-  cases x with | error _ => cases h | ok a => exact k a rfl h
-
-private theorem ebind_ {α β : Type} {x : Except String α} {f : α → Except String β} {r : β} {P : Prop}
-    (h : (x >>= f) = .ok r) (k : ∀ a, f a = .ok r → P) : P := by
-  cases x with | error _ => cases h | ok a => exact k a h
-
-private theorem ebind4 {α1 α2 α3 α4 β : Type}
-    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
-    {m4 : α1 → α2 → α3 → Except String α4} {f : α1 → α2 → α3 → α4 → Except String β} {r : β} {P : Prop}
-    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => f a1 a2 a3 a4) = .ok r)
-    (k : ∀ a1 a2 a3 a4, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → f a1 a2 a3 a4 = .ok r → P) : P :=
-  ebind h fun a1 h1 h => ebind h fun a2 h2 h => ebind h fun a3 h3 h => ebind h fun a4 h4 hf => k a1 a2 a3 a4 h1 h2 h3 h4 hf
-
-private theorem ebind5 {α1 α2 α3 α4 α5 β : Type}
-    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
-    {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
-    {f : α1 → α2 → α3 → α4 → α5 → Except String β} {r : β} {P : Prop}
-    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 => f a1 a2 a3 a4 a5) = .ok r)
-    (k : ∀ a1 a2 a3 a4 a5, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → m5 a1 a2 a3 a4 = .ok a5 → f a1 a2 a3 a4 a5 = .ok r → P) : P :=
-  ebind h fun a1 h1 h => ebind h fun a2 h2 h => ebind h fun a3 h3 h => ebind h fun a4 h4 h => ebind h fun a5 h5 hf => k a1 a2 a3 a4 a5 h1 h2 h3 h4 h5 hf
-
-private theorem ebind6 {α1 α2 α3 α4 α5 α6 β : Type}
-    {m1 : Except String α1} {m2 : α1 → Except String α2} {m3 : α1 → α2 → Except String α3}
-    {m4 : α1 → α2 → α3 → Except String α4} {m5 : α1 → α2 → α3 → α4 → Except String α5}
-    {m6 : α1 → α2 → α3 → α4 → α5 → Except String α6}
-    {f : α1 → α2 → α3 → α4 → α5 → α6 → Except String β} {r : β} {P : Prop}
-    (h : (m1 >>= fun a1 => m2 a1 >>= fun a2 => m3 a1 a2 >>= fun a3 => m4 a1 a2 a3 >>= fun a4 => m5 a1 a2 a3 a4 >>= fun a5 => m6 a1 a2 a3 a4 a5 >>= fun a6 => f a1 a2 a3 a4 a5 a6) = .ok r)
-    (k : ∀ a1 a2 a3 a4 a5 a6, m1 = .ok a1 → m2 a1 = .ok a2 → m3 a1 a2 = .ok a3 → m4 a1 a2 a3 = .ok a4 → m5 a1 a2 a3 a4 = .ok a5 → m6 a1 a2 a3 a4 a5 = .ok a6 → f a1 a2 a3 a4 a5 a6 = .ok r → P) : P :=
-  ebind h fun a1 h1 h => ebind h fun a2 h2 h => ebind h fun a3 h3 h => ebind h fun a4 h4 h => ebind h fun a5 h5 h => ebind h fun a6 h6 hf => k a1 a2 a3 a4 a5 a6 h1 h2 h3 h4 h5 h6 hf
-
-private theorem eite {α : Type} {c : Bool} {e : String} {f : Unit → Except String α} {r : α} {P : Prop}
-    (h : (if c = true then Except.error e >>= f else f ()) = .ok r) (k : c = false → f () = .ok r → P) : P := by
-  cases c with | true => cases h | false => exact k rfl h
-
-private theorem eite_ {α : Type} {c : Bool} {e : String} {f : Unit → Except String α} {r : α} {P : Prop}
-    (h : (if c = true then Except.error e >>= f else f ()) = .ok r) (k : f () = .ok r → P) : P := by
-  cases c with | true => cases h | false => exact k h
-
-private theorem eiteProp_ {α : Type} {p : Prop} [Decidable p] {e : String} {f : Unit → Except String α} {r : α} {P : Prop}
-    (h : (if p then Except.error e >>= f else f ()) = .ok r) (k : f () = .ok r → P) : P := by
-  by_cases hp : p
-  · simp only [hp, ↓reduceIte] at h; cases h
-  · simp only [hp, ↓reduceIte] at h; exact k h
-
-private theorem eiteT {α : Type} {c : Bool} {t e : Except String α} {r : α} {P : Prop}
-    (hc : c = true) (h : (if c = true then t else e) = .ok r) (k : t = .ok r → P) : P := by
-  rw [hc] at h; exact k h
-
-private theorem eiteF {α : Type} {c : Bool} {t e : Except String α} {r : α} {P : Prop}
-    (hc : c = false) (h : (if c = true then t else e) = .ok r) (k : e = .ok r → P) : P := by
-  rw [hc] at h; exact k h
+open Vane.Proofs.ProofHelpers
 
 private theorem eite_err_pure {c : Bool} {e : String} {a b : Nat}
     (h : (if c = true then Except.error e else pure a) = .ok b) : b = a := by

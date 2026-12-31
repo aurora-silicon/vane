@@ -122,18 +122,6 @@ theorem mf_port_offset_in_extent {p : MemPort} {c h w ch y x : Nat}
     p.base ≤ p.offset ch y x ∧ p.offset ch y x + 1 < p.base + p.extent c h w :=
   port_offset_bounds hs hch hy hx
 
-private theorem opt_ite_none {α : Type} {c : Prop} [Decidable c] {e : Option α} {v : α}
-    (h : (if c then none else e) = some v) : ¬c ∧ e = some v := by
-  by_cases hc : c
-  · simp only [hc, ↓reduceIte] at h; cases h
-  · exact ⟨hc, by simpa only [hc, ↓reduceIte] using h⟩
-
-private theorem opt_ite_some {α : Type} {c : Prop} [Decidable c] {x v : α}
-    (h : (if c then some x else none) = some v) : c ∧ x = v := by
-  by_cases hc : c
-  · simp only [hc, ↓reduceIte, Option.some.injEq] at h; exact ⟨hc, h⟩
-  · simp only [hc, ↓reduceIte] at h; cases h
-
 theorem opt_ite_cases {α : Type} {c : Prop} [Decidable c] {t e : Option α} {v : α} {P : Prop}
     (h : (if c then t else e) = some v) (ht : c → t = some v → P) (he : ¬c → e = some v → P) : P := by
   by_cases hc : c
@@ -143,9 +131,9 @@ theorem opt_ite_cases {α : Type} {c : Prop} [Decidable c] {t e : Option α} {v 
 private theorem mf_port_coordOf_bounds {p : MemPort} {c h w b ch y x : Nat}
     (hEq : p.coordOf c h w b = some (ch, y, x)) : ch < c ∧ y < h ∧ x < w := by
   unfold MemPort.coordOf at hEq
-  have hEq := (opt_ite_none hEq).2
+  have hEq := (ProofHelpers.opt_ite_prop_none hEq).2
   cases hl : p.layout <;> rw [hl] at hEq <;> dsimp only at hEq <;>
-  · obtain ⟨hc, hv⟩ := opt_ite_some hEq
+  · obtain ⟨hc, hv⟩ := ProofHelpers.opt_ite_prop_some hEq
     cases hv; exact ⟨hc.1, hc.2.1, hc.2.2.2⟩
 
 @[expose] def writeTargetBuf (st : ProgState) (target : MemTarget)

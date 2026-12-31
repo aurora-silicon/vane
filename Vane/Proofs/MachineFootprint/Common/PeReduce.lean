@@ -25,18 +25,6 @@ open Vane.Spec.Machine
 open Vane.Proofs
 open Vane.Proofs.MachinePortHelpers
 
-private theorem opt_ite_none {α : Type} {c : Prop} [Decidable c] {e : Option α} {v : α}
-    (h : (if c then none else e) = some v) : ¬c ∧ e = some v := by
-  by_cases hc : c
-  · simp only [hc, ↓reduceIte] at h; cases h
-  · exact ⟨hc, by simpa only [hc, ↓reduceIte] using h⟩
-
-private theorem opt_ite_some {α : Type} {c : Prop} [Decidable c] {x v : α}
-    (h : (if c then some x else none) = some v) : c ∧ x = v := by
-  by_cases hc : c
-  · simp only [hc, ↓reduceIte, Option.some.injEq] at h; exact ⟨hc, h⟩
-  · simp only [hc, ↓reduceIte] at h; cases h
-
 -- ============================================================================
 -- 1b. PE Reduce & NE Channel Reduce Port/Eval Helpers
 -- ============================================================================
@@ -192,17 +180,17 @@ theorem peRedDst_coordOf_bounds {p : PeRedDstPort} {sN sC b n c : Nat}
     (hN : 0 < sN) (hC : 0 < sC)
     (hEq : p.coordOf sN sC b = some (n, c)) : n < sN ∧ c < sC := by
   unfold PeRedDstPort.coordOf at hEq
-  have hEq := (opt_ite_none hEq).2
+  have hEq := (ProofHelpers.opt_ite_prop_none hEq).2
   refine opt_ite_cases hEq (fun _ h => ?_) (fun _ hEq => ?_)
-  · obtain ⟨_, hv⟩ := opt_ite_some h; cases hv; exact ⟨hN, hC⟩
+  · obtain ⟨_, hv⟩ := ProofHelpers.opt_ite_prop_some h; cases hv; exact ⟨hN, hC⟩
   · refine opt_ite_cases hEq (fun _ h => ?_) (fun _ hEq => ?_)
-    · obtain ⟨hc, hv⟩ := opt_ite_some h; cases hv
+    · obtain ⟨hc, hv⟩ := ProofHelpers.opt_ite_prop_some h; cases hv
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hN, hc.1⟩
     · refine opt_ite_cases hEq (fun _ h => ?_) (fun _ hEq => ?_)
-      · obtain ⟨hc, hv⟩ := opt_ite_some h; cases hv
+      · obtain ⟨hc, hv⟩ := ProofHelpers.opt_ite_prop_some h; cases hv
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1, hC⟩
       · refine opt_ite_cases hEq (fun _ h => ?_) (fun _ h => ?_) <;>
-        · obtain ⟨hc, hv⟩ := opt_ite_some h; cases hv
+        · obtain ⟨hc, hv⟩ := ProofHelpers.opt_ite_prop_some h; cases hv
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; exact ⟨hc.1.1, hc.1.2⟩
 
 private theorem peRedDst_l2_strides {p : PeRedDstPort} {sN sC : Nat}

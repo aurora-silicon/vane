@@ -1,5 +1,6 @@
 module
 
+import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimDenseConvT2D.Validate2D
 public import Vane.Frontend.Lower.ConvTranspose
 
@@ -15,6 +16,7 @@ open Vane.Frontend.Onnx
 open Vane.Frontend.Lower
 open Vane.Spec
 open Vane.Spec.Machine
+open Vane.Proofs.ProofHelpers
 
 private theorem match_shape4D {α : Type} {xs ws : List Nat} {cin hin win cinW coutPerG kH kW : Nat}
     {f : Nat → Nat → Nat → Nat → Nat → Nat → Nat → α} {g : List Nat → List Nat → α}
@@ -23,11 +25,6 @@ private theorem match_shape4D {α : Type} {xs ws : List Nat} {cin hin win cinW c
      | [1, cin, hin, win], [cinW, coutPerG, kH, kW] => f cin hin win cinW coutPerG kH kW
      | x_1, x_2 => g x_1 x_2) = f cin hin win cinW coutPerG kH kW := by
   subst hx; subst hw; rfl
-
-private theorem jp_ite_false {ε α : Type} {c : Bool} {e : ε} {k : Except ε α}
-    (hc : c = false) :
-    (have __do_jp := fun (_ : Unit) => k; if c = true then (throw e >>= __do_jp) else __do_jp ()) = k := by
-  subst hc; rfl
 
 private theorem bind_ok_eq {ε α β : Type} {m : Except ε α} {a : α} {k : α → Except ε β}
     (hm : m = .ok a) : (m >>= k) = k a := by

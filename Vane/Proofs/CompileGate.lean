@@ -40,19 +40,6 @@ open Vane.Backend.ValidateStripDag
 open Vane.Backend.ValidateWStripDag
 open Vane.Proofs.ProofHelpers
 
-private theorem except_ite_branch_ok {ε α : Type} {c : Bool} {t e : Except ε α} {r : α} {P : Prop}
-    (h : (if c = true then t else e) = .ok r)
-    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
-  cases c with | true => exact ht h | false => exact he h
-
-private theorem except_ite_prop_branch_ok {ε α : Type} {p : Prop} [Decidable p]
-    {t e : Except ε α} {r : α} {P : Prop}
-    (h : (if p then t else e) = .ok r)
-    (ht : t = .ok r → P) (he : e = .ok r → P) : P := by
-  by_cases hp : p
-  · rw [ite_eq_left hp] at h; exact ht h
-  · rw [ite_eq_right hp] at h; exact he h
-
 private theorem forIn_list_inv {α β : Type} (P : β → Prop)
     (f : α → β → Except String (ForInStep β))
     (hPres : ∀ x a step, P a → f x a = .ok step →
@@ -100,7 +87,7 @@ theorem syncAndEmit_verified (mp : Vane.Machine.MachineProgram) (cm : CompiledMa
     obtain ⟨_, hSc⟩ := except_ite_throw_ok hSc
     cases hSc; exact hVer
   clear_value jpSc
-  refine except_ite_branch_ok h1 (hTail none) fun h2 => ?_
+  refine eite_branch h1 (hTail none) fun h2 => ?_
   obtain ⟨_, _, _, _, h3⟩ := except_bind_2 h2; exact hTail _ h3
 
 /-- Complete elimination of `finalizeAneCompile aneIn a c = .ok (aneOut, cm)`:
@@ -214,7 +201,7 @@ private theorem tryAutoWStripLoop_sync
       · rename_i res hAtt
         cases h
         obtain ⟨_, _, hRest0⟩ := except_bind_ok hAtt
-        refine except_ite_prop_branch_ok hRest0 (fun hErr => by cases hErr) (fun hRest1 => ?_)
+        refine eiteProp_branch hRest0 (fun hErr => by cases hErr) (fun hRest1 => ?_)
         obtain ⟨mp', _, hRest2⟩ := except_bind_ok hRest1
         obtain ⟨_, hRest3⟩ := except_ite_throw_ok hRest2
         obtain ⟨cm', hSync, hPure⟩ := except_bind_ok hRest3
@@ -330,7 +317,7 @@ theorem compileAneProgram_elim
           | none => exact hTry2d hJ
           | some res =>
             dsimp only at hJ
-            refine except_ite_branch_ok hJ (fun hZ => ?_) hTry2d
+            refine eite_branch hJ (fun hZ => ?_) hTry2d
             cases hFin : finalizeAneCompile aneIn res.1 res.2 with
             | error _ => rw [hFin] at hZ; exact hTry2d hZ
             | ok _ =>
@@ -338,7 +325,7 @@ theorem compileAneProgram_elim
               obtain ⟨mp, hSync⟩ := hInv1d res rfl
               exact ⟨res.1, mp, res.2, hSync, hFin⟩
         clear_value jpAfter1d
-        refine except_ite_prop_branch_ok hA (fun hA => ?_) (fun hA => hAfter1d none (fun _ hc => by cases hc) hA)
+        refine eiteProp_branch hA (fun hA => ?_) (fun hA => hAfter1d none (fun _ hc => by cases hc) hA)
         dsimp only at hA
         cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
         | none => rw [hStart] at hA; exact hAfter1d none (fun _ hc => by cases hc) hA
@@ -352,7 +339,7 @@ theorem compileAneProgram_elim
                 ∀ res, st.1 = some res → ∃ mp, syncAndEmit mp = .ok res.2)
               _ _
               (fun _ a step hPa hf =>
-                except_ite_branch_ok hf (fun hf => by cases hf; exact hPa) fun hf => by
+                eite_branch hf (fun hf => by cases hf; exact hPa) fun hf => by
                   cases hAtt : (do
                     let aneCasc ← Vane.Backend.Cascade.unrollHStripCascade aneSplit hFull radii maxTasks a.2
                     let mp ← Vane.Backend.MemoryPlan.planMemory aneCasc
@@ -364,15 +351,15 @@ theorem compileAneProgram_elim
                     cases hPure; exact ⟨mp, hSync⟩
                   | error msg =>
                     rw [hAtt] at hf; dsimp only at hf
-                    exact except_ite_branch_ok hf
-                      (fun hf => except_ite_prop_branch_ok hf (fun hf => by cases hf; exact hPa) (fun hf => by cases hf; exact hPa))
+                    exact eite_branch hf
+                      (fun hf => eiteProp_branch hf (fun hf => by cases hf; exact hPa) (fun hf => by cases hf; exact hPa))
                       (fun hf => by cases hf; exact hPa))
               _ _ (fun _ hc => by cases hc) hLoop
           clear hLoop
           exact hAfter1d loopRes.1 hInvLoop hAfter
       | error _ =>
         rw [hElig] at hA; dsimp only at hA; clear hElig
-        refine except_ite_branch_ok hA (fun hA => ?_) hFallback
+        refine eite_branch hA (fun hA => ?_) hFallback
         cases hW : tryAutoWStripPlan aneSplit with
         | none => rw [hW] at hA; exact hFallback hA
         | some tupW =>
@@ -388,7 +375,7 @@ theorem compileAneProgram_elim
     | error _ => exact hAuto h
     | ok mp =>
       dsimp only at h
-      refine except_ite_branch_ok h (fun h1 => ?_) hAuto
+      refine eite_branch h (fun h1 => ?_) hAuto
       obtain ⟨c, hSync, hFin⟩ := except_bind_ok h1
       exact ⟨aneSplit, mp, c, hSync, hFin⟩
 
