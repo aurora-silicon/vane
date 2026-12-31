@@ -109,6 +109,233 @@ theorem reg_ne_of_range {r : BitVec 5} (hlo : 16 ≤ r.toNat) (hhi : r.toNat ≤
   rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hk32] at hlo hhi; omega
 
 -- ============================================================================
+-- 0. Shared Host-Kernel Register, Stride, Bounds & Condition Helpers
+-- ============================================================================
+
+@[expose] def regNonZero : Reg → Bool
+  | .gpr r => r != 31#5
+  | .sp => true
+  | .xzr => false
+
+@[expose] def regDiff : Reg → Reg → Bool
+  | .gpr rx, .gpr rd => rx != rd
+  | .sp, .sp => false
+  | _, _ => true
+
+@[expose] def isScratchReg : Reg → Bool
+  | .gpr rd => rd.toNat < 16 || 29 ≤ rd.toNat
+  | .sp => true
+  | .xzr => true
+
+@[expose] def isLoReg : Reg → Bool
+  | .gpr rd => rd.toNat < 16
+  | .sp => true
+  | .xzr => true
+
+@[expose] def regNotIn (r : BitVec 5) (rs : List (BitVec 5)) : Bool :=
+  !rs.contains r
+
+@[expose] def regInList : Reg → List (BitVec 5) → Bool
+  | .gpr rd, rs => rs.contains rd
+  | .sp, _ => true
+  | .xzr, _ => true
+
+theorem readReg64_writeReg64_self_reg {OsExt VmExt : Type} (s : CpuState OsExt VmExt)
+    (r : Reg) (v : BitVec 64) (hr : regNonZero r = true) :
+    (s.writeReg64 r v).readReg64 r = v := by
+  cases r with
+  | sp => rfl
+  | xzr => simp [regNonZero] at hr
+  | gpr r =>
+    simp only [regNonZero, bne_iff_ne] at hr
+    exact readReg64_writeReg64_gpr_self s hr v
+
+theorem readReg64_writeReg64_diff_reg {OsExt VmExt : Type} (s : CpuState OsExt VmExt)
+    (rd rx : Reg) (v : BitVec 64) (hne : regDiff rx rd = true) :
+    (s.writeReg64 rd v).readReg64 rx = s.readReg64 rx := by
+  cases rx with
+  | xzr => cases rd <;> rfl
+  | sp => cases rd with
+    | sp => simp [regDiff] at hne
+    | gpr _ => rfl
+    | xzr => rfl
+  | gpr rx => cases rd with
+    | sp => rfl
+    | xzr => rfl
+    | gpr rd =>
+      simp only [regDiff, bne_iff_ne] at hne
+      exact readReg64_writeReg64_gpr_ne s hne v
+
+theorem readReg64_writeReg64_callee {OsExt VmExt : Type} (s : CpuState OsExt VmExt)
+    (rd : Reg) {r : BitVec 5} (v : BitVec 64) (hlo : 16 ≤ r.toNat) (hhi : r.toNat ≤ 28)
+    (hrd : isScratchReg rd = true) :
+    (s.writeReg64 rd v).readReg64 (.gpr r) = s.readReg64 (.gpr r) := by
+  cases rd with
+  | sp => rfl
+  | xzr => rfl
+  | gpr rd =>
+    refine readReg64_writeReg64_gpr_ne s (fun h => ?_) v
+    subst h; simp only [isScratchReg, Bool.or_eq_true, decide_eq_true_eq] at hrd; omega
+
+theorem readReg64_writeReg64_lo {OsExt VmExt : Type} (s : CpuState OsExt VmExt)
+    (rd : Reg) {r : BitVec 5} (v : BitVec 64) (hlo : 16 ≤ r.toNat)
+    (hrd : isLoReg rd = true) :
+    (s.writeReg64 rd v).readReg64 (.gpr r) = s.readReg64 (.gpr r) := by
+  cases rd with
+  | sp => rfl
+  | xzr => rfl
+  | gpr rd =>
+    refine readReg64_writeReg64_gpr_ne s (fun h => ?_) v
+    subst h; simp only [isLoReg, decide_eq_true_eq] at hrd; omega
+
+theorem reg_ne_of_notIn {r k : BitVec 5} {rs : List (BitVec 5)}
+    (h : regNotIn r rs = true) (hk : rs.contains k = true) : r ≠ k := by
+  intro heq; subst heq; simp only [regNotIn, hk, Bool.not_true, Bool.false_eq_true] at h
+
+theorem readReg64_writeReg64_notIn {OsExt VmExt : Type} (s : CpuState OsExt VmExt)
+    (rd : Reg) {r : BitVec 5} (v : BitVec 64) {rs : List (BitVec 5)}
+    (h : regNotIn r rs = true) (hrd : regInList rd rs = true) :
+    (s.writeReg64 rd v).readReg64 (.gpr r) = s.readReg64 (.gpr r) := by
+  cases rd with
+  | sp => rfl
+  | xzr => rfl
+  | gpr rd => exact readReg64_writeReg64_gpr_ne s (reg_ne_of_notIn h hrd) v
+
+theorem regNotIn_of_callee {r : BitVec 5} {rs : List (BitVec 5)}
+    (hlo : 16 ≤ r.toNat) (hhi : r.toNat ≤ 28)
+    (hrs : rs.all (fun k => k.toNat < 16 || 29 ≤ k.toNat) = true) :
+    regNotIn r rs = true := by
+  simp only [regNotIn, Bool.not_eq_true']
+  refine Bool.eq_false_iff.mpr fun hc => ?_
+  have h1 := List.all_eq_true.mp hrs r (List.contains_iff_mem.mp hc)
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at h1; omega
+
+theorem regNotIn_of_lo {r : BitVec 5} {rs : List (BitVec 5)}
+    (hlo : 16 ≤ r.toNat) (hrs : rs.all (fun k => k.toNat < 16) = true) :
+    regNotIn r rs = true := by
+  simp only [regNotIn, Bool.not_eq_true']
+  refine Bool.eq_false_iff.mpr fun hc => ?_
+  have h1 := List.all_eq_true.mp hrs r (List.contains_iff_mem.mp hc)
+  simp only [decide_eq_true_eq] at h1; omega
+
+theorem regNotIn_sub {r : BitVec 5} {rs1 rs2 : List (BitVec 5)}
+    (h : regNotIn r rs2 = true) (hsub : rs1.all (fun k => rs2.contains k) = true) :
+    regNotIn r rs1 = true := by
+  simp only [regNotIn, Bool.not_eq_true'] at h ⊢
+  refine Bool.eq_false_iff.mpr fun hc => ?_
+  have h2 := List.all_eq_true.mp hsub r (List.contains_iff_mem.mp hc)
+  rw [h] at h2; cases h2
+
+theorem bv64_ofNat_succ_ne_zero {n : Nat} (h : n + 1 < 2 ^ 64) :
+    BitVec.ofNat 64 (n + 1) ≠ 0#64 := by
+  intro heq; have := congrArg BitVec.toNat heq
+  simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt h] at this; omega
+
+theorem bv64_sub_one_ofNat {n : Nat} (h : n + 1 < 2 ^ 64) :
+    BitVec.ofNat 64 (n + 1) - BitVec.zeroExtend 64 1#12 = BitVec.ofNat 64 n := by
+  rw [show BitVec.zeroExtend 64 1#12 = BitVec.ofNat 64 1 from rfl,
+      bv64_sub_ofNat (by omega) h]; rfl
+
+theorem bv64_add_one_ofNat (n : Nat) :
+    BitVec.ofNat 64 n + BitVec.zeroExtend 64 1#12 = BitVec.ofNat 64 (n + 1) := by
+  rw [show BitVec.zeroExtend 64 1#12 = BitVec.ofNat 64 1 from rfl, bv64_add_ofNat_pack]
+
+theorem bv64_shl3_ofNat {a : Nat} (h : 8 * a < 2 ^ 64) :
+    BitVec.ofNat 64 a <<< 3 = BitVec.ofNat 64 (8 * a) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (by omega : a < 2 ^ 64), Nat.shiftLeft_eq, Nat.mod_eq_of_lt h]
+  omega
+
+theorem bv64_stride_shift (p : BitVec 64) (stride idx off : Nat) :
+    p + BitVec.ofNat 64 stride + BitVec.ofNat 64 (idx * stride + off) =
+      p + BitVec.ofNat 64 ((idx + 1) * stride + off) := by
+  rw [bv64_add_ofNat_eq]; congr 1
+  exact congrArg (BitVec.ofNat 64) (by rw [Nat.add_mul, Nat.one_mul]; omega)
+
+theorem bv64_stride_shift_mul (p : BitVec 64) (stride idx off : Nat) :
+    p + BitVec.ofNat 64 stride + BitVec.ofNat 64 (stride * idx + off) =
+      p + BitVec.ofNat 64 (stride * (idx + 1) + off) := by
+  rw [bv64_add_ofNat_eq]; congr 1
+  exact congrArg (BitVec.ofNat 64) (by rw [Nat.mul_add, Nat.mul_one]; omega)
+
+theorem bv64_stride_shift3 (p : BitVec 64) (stride idx mid off : Nat) :
+    p + BitVec.ofNat 64 stride + BitVec.ofNat 64 (idx * stride + mid + off) =
+      p + BitVec.ofNat 64 ((idx + 1) * stride + mid + off) := by
+  rw [bv64_add_ofNat_eq]; congr 1
+  exact congrArg (BitVec.ofNat 64) (by rw [Nat.add_mul, Nat.one_mul]; omega)
+
+theorem bv64_stride_shift4 (p : BitVec 64) (stride idx a b c : Nat) :
+    p + BitVec.ofNat 64 stride + BitVec.ofNat 64 (idx * stride + a + b + c) =
+      p + BitVec.ofNat 64 ((idx + 1) * stride + a + b + c) := by
+  rw [bv64_add_ofNat_eq]; congr 1
+  exact congrArg (BitVec.ofNat 64) (by rw [Nat.add_mul, Nat.one_mul]; omega)
+
+theorem stride_cell_lt {i n stride off : Nat} (hi : i < n) (hoff : off < stride) :
+    i * stride + off < n * stride := by
+  have h1 : (i + 1) * stride ≤ n * stride := Nat.mul_le_mul_right stride hi
+  rw [Nat.add_mul, Nat.one_mul] at h1; omega
+
+theorem stride_cell_le {i n stride off : Nat} (hi : i < n) (hoff : off ≤ stride) :
+    i * stride + off ≤ n * stride := by
+  have h1 : (i + 1) * stride ≤ n * stride := Nat.mul_le_mul_right stride hi
+  rw [Nat.add_mul, Nat.one_mul] at h1; omega
+
+theorem stride_cell_ne {i j stride a b : Nat} (ha : a < stride) (hb : b < stride)
+    (hne : i ≠ j ∨ a ≠ b) : i * stride + a ≠ j * stride + b := by
+  by_cases hij : i = j
+  · subst hij
+    rcases hne with h | h
+    · exact absurd rfl h
+    · omega
+  · rcases Nat.lt_or_gt_of_ne hij with hlt | hgt
+    · have h1 := stride_cell_lt hlt ha; omega
+    · have h1 := stride_cell_lt hgt hb; omega
+
+theorem stride_cell_ne_zero {i stride a b : Nat} (ha : a < stride) :
+    a ≠ (i + 1) * stride + b := by
+  have hge : stride ≤ (i + 1) * stride := Nat.le_mul_of_pos_left stride (Nat.succ_pos i)
+  omega
+
+theorem condHolds_ls_ofNat_true {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hle : a ≤ b) :
+    ConditionHolds .LS (AddWithCarry64 (BitVec.ofNat 64 a) (~~~(BitVec.ofNat 64 b)) true).2 = true := by
+  rw [condHolds_ls_after_cmp64, decide_eq_true_eq, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]; exact hle
+
+theorem condHolds_ls_ofNat_false {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hgt : ¬ a ≤ b) :
+    ConditionHolds .LS (AddWithCarry64 (BitVec.ofNat 64 a) (~~~(BitVec.ofNat 64 b)) true).2 = false := by
+  rw [condHolds_ls_after_cmp64, decide_eq_false_iff_not, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]; exact hgt
+
+theorem condHolds_cs_ofNat_true {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hge : b ≤ a) :
+    ConditionHolds .CS (AddWithCarry64 (BitVec.ofNat 64 a) (~~~(BitVec.ofNat 64 b)) true).2 = true := by
+  rw [condHolds_hs_after_cmp64, decide_eq_true_eq, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]; exact hge
+
+theorem condHolds_cs_ofNat_false {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (hlt : a < b) :
+    ConditionHolds .CS (AddWithCarry64 (BitVec.ofNat 64 a) (~~~(BitVec.ofNat 64 b)) true).2 = false := by
+  rw [condHolds_hs_after_cmp64, decide_eq_false_iff_not, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb]; omega
+
+theorem canRead_sub_range {m : Arm64.Memory} {base : BitVec 64} {total off len : Nat}
+    (hcr : m.canRead base total = true) (hfit : off + len ≤ total) :
+    m.canRead (base + BitVec.ofNat 64 off) len = true := by
+  have h1 := canRead_split_add (a := off) (b := total - off)
+    (by rw [Nat.add_sub_of_le (by omega)]; exact hcr)
+  exact (canRead_split_add (a := len) (b := total - off - len)
+    (by have : len + (total - off - len) = total - off := by omega
+        rw [this]; exact h1.2)).1
+
+theorem canWrite_sub_range {m : Arm64.Memory} {base : BitVec 64} {total off len : Nat}
+    (hcw : m.canWrite base total = true) (hfit : off + len ≤ total) :
+    m.canWrite (base + BitVec.ofNat 64 off) len = true := by
+  have h1 := canWrite_split_add (a := off) (b := total - off)
+    (by rw [Nat.add_sub_of_le (by omega)]; exact hcw)
+  exact (canWrite_split_add (a := len) (b := total - off - len)
+    (by have : len + (total - off - len) = total - off := by omega
+        rw [this]; exact h1.2)).1
+
+-- ============================================================================
 -- 1. `fn_zero_kv_slot` (`pcAt 748..755`)
 -- ============================================================================
 

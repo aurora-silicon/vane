@@ -204,4 +204,46 @@ theorem packU32_mem (m : Arm64.Memory) (base : BitVec 64) (v : BitVec 32) (hcw :
           VaneFieldWrite.bytesOf, ← leBytes32_eq_encodeU32LE]) (by omega) hcw
   exact ⟨hf, read32_of_encodeU32LE hrd, hout⟩
 
+private theorem read16_of_leBytes16 {m : Arm64.Memory} {addr : BitVec 64} {v : BitVec 16}
+    (h : m.readBytes addr 2 = AsmCore.leBytes16 v) : m.read16 addr = v := by
+  simp only [Mem.readBytes, AsmCore.leBytes16, List.cons.injEq, and_true] at h
+  unfold Mem.read16; rw [BitVec.add_zero, h.1, h.2]
+  apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp only [BitVec.getLsbD_append, BitVec.getLsbD_extractLsb']
+  split <;> simp_all <;> omega
+
+/-- Single `u16` store (`write16`) with `MemFramePreserved`, exact `read16`, and outside-2B `read8` framing. -/
+theorem packU16_mem (m : Arm64.Memory) (base : BitVec 64) (v : BitVec 16) (hcw : m.canWrite base 2 = true) :
+    let m' := m.write16 base v
+    MemFramePreserved m m' ∧ m'.read16 base = v ∧
+    ∀ a : BitVec 64, (∀ j < 2, a ≠ base + BitVec.ofNat 64 j) → m'.read8 a = m.read8 a := by
+  obtain ⟨hf, hrd, hout⟩ := packFields_core (m' := m.write16 base v) [.u16 v]
+    (by simp only [applyFieldWritesAt, VaneFieldWrite.apply, BitVec.add_zero])
+    (by simp [fieldWritesBytes, VaneFieldWrite.bytesOf, AsmCore.leBytes16])
+    (bs := AsmCore.leBytes16 v)
+    (by simp only [fieldWritesBytes, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+          VaneFieldWrite.bytesOf]) (by omega) hcw
+  exact ⟨hf, read16_of_leBytes16 hrd, hout⟩
+
+/-- 3-store 8-byte `(u32, u16, u16)` slot (e.g. Top-K accumulator slot) with `MemFramePreserved`,
+    exact `read32` / `read16` readbacks, and outside-8B `read8` framing. -/
+theorem packU32_2xU16_mem (m : Arm64.Memory) (base : BitVec 64) (w0 : BitVec 32) (h1 h2 : BitVec 16)
+    (hcw : m.canWrite base 8 = true) :
+    let m' := ((m.write32 base w0).write16 (base + 4#64) h1).write16 (base + 6#64) h2
+    MemFramePreserved m m' ∧
+    (m'.read32 base = w0 ∧ m'.read16 (base + 4#64) = h1 ∧ m'.read16 (base + 6#64) = h2) ∧
+    ∀ a : BitVec 64, (∀ j < 8, a ≠ base + BitVec.ofNat 64 j) → m'.read8 a = m.read8 a := by
+  obtain ⟨hf, hrd, hout⟩ := packFields_core
+    (m' := ((m.write32 base w0).write16 (base + 4#64) h1).write16 (base + 6#64) h2)
+    [.u32 w0, .u16 h1, .u16 h2]
+    (by simp only [applyFieldWritesAt, VaneFieldWrite.apply, VaneFieldWrite.byteLen, BitVec.add_zero])
+    (by simp [fieldWritesBytes, VaneFieldWrite.bytesOf, AsmCore.leBytes32, AsmCore.leBytes16])
+    (bs := encodeU32LE (UInt32.ofBitVec w0) ++ (AsmCore.leBytes16 h1 ++ AsmCore.leBytes16 h2))
+    (by simp only [fieldWritesBytes, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+          VaneFieldWrite.bytesOf, ← leBytes32_eq_encodeU32LE]) (by omega) hcw
+  obtain ⟨hb0, hr1⟩ := readBytes_split_head (a := 4) (b := 4) (by simp [encodeU32LE]) hrd
+  obtain ⟨hb4, hb6⟩ := readBytes_split_head (a := 2) (b := 2) (by simp [AsmCore.leBytes16]) hr1
+  rw [bv64_add_ofNat_eq] at hb6
+  exact ⟨hf, ⟨read32_of_encodeU32LE hb0, read16_of_leBytes16 hb4, read16_of_leBytes16 hb6⟩, hout⟩
+
 end Vane.Proofs.Elf.Core.VaneSep
