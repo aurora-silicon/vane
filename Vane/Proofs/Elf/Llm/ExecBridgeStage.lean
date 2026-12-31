@@ -2,7 +2,6 @@ module
 public import Vane.Proofs.Elf.Llm.ExecBridgeStage.Packed
 
 import Vane.Proofs.Elf.Llm.Inv
-import all Vane.Proofs.Elf.Core.Layout
 import all Vane.Proofs.Elf.Core.Padding
 import all Vane.Elf.LlmBundle
 import all Vane.Hwx

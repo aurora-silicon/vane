@@ -2,7 +2,7 @@ module
 
 public import Vane.Proofs.E2E.OnnxCoreSem
 import Vane.Proofs.CoreToHwx
-import all Vane.Proofs.VerifyChain
+import Vane.Proofs.VerifyChain.StageBridge
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.CoreIR
 import Vane.Proofs.E2E.ValidateBridge.ShapePreservation

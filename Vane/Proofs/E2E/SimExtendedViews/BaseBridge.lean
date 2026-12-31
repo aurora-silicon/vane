@@ -2,7 +2,6 @@ module
 
 import Vane.Proofs.E2E.Sim
 import Vane.Proofs.E2E.SimExtendedBase
-import all Vane.Frontend.Lower
 import Vane.Proofs.ProofHelpers
 
 import Vane.Proofs.E2E.SimExtendedOps

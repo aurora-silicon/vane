@@ -2,7 +2,6 @@ module
 
 public import Vane.Proofs.Elf.Core.VaneSep.Hoare
 public import Vane.Proofs.Elf.Core.VaneSep.StructPack
-import all Vane.Proofs.Elf.Core.VaneSep.Hoare
 
 /-!
 # Vane Separation-Logic Core (`Vane.Proofs.Elf.Core.VaneSep`)

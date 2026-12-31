@@ -2,8 +2,6 @@ module
 
 import all Vane.Proofs.VerifyChain
 import all Vane.Proofs.VerifyTileView
-import all Vane.VerifyChain
-import all Vane.VerifyTileView
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.BackendNeAct
 public import Vane.Spec.FrozenVerifyChain

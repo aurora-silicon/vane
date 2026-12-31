@@ -1,6 +1,5 @@
 module
 
-import all Vane.Frontend.Lower
 import Vane.Proofs.CoreToHwx.Extract
 import Vane.Proofs.BackendDag.Conv
 import Vane.Proofs.E2E.Surface

@@ -3,7 +3,6 @@ module
 public import Vane.Frontend.Lower
 
 import Vane.Proofs.Elf.Server.Target
-import all Vane.Proofs.Elf.Llm.Layout
 import all Vane.Elf.LlmBundle
 import all Vane.VerifiedHwx
 import all Vane.Hwx
@@ -47,7 +46,6 @@ open Vane.Spec.Drivers.AneH17
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.ServerTarget
-open Vane.Proofs.Elf.LlmLayout
 
 theorem eb_ok {α β : Type} {x : Except String α} {f : α → Except String β} {b : β}
     (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
