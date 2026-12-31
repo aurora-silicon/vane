@@ -827,11 +827,11 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
             inputs := #[1], outputs := #[(2, mkTy dMid)] },
           { name := "c1a", op := .neConv 1 1 1 1 .same .dense 8 8 (.fp16 wC1a) (some bC1a) .none none 0 "c1a" 1 1 false,
             inputs := #[2], outputs := #[(3, mkTy dMid)] },
-          { name := "add1", op := .pe (.binary .add false) "add1",
+          { name := "add1", op := .pe (.binary .add false) none,
             inputs := #[3, 1], outputs := #[(4, mkTy dMid)] },
           { name := "c3b", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3b) (some bC3b) .relu none 0 "c3b" 1 1 false,
             inputs := #[4], outputs := #[(5, mkTy dMid)] },
-          { name := "add2", op := .pe (.binary .add false) "add2",
+          { name := "add2", op := .pe (.binary .add false) none,
             inputs := #[5, 4], outputs := #[(6, mkTy dMid)] }
         ]
         outputs := #[6]
@@ -862,11 +862,11 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
         nodes := #[
           { name := "up1", op := .neConv 1 1 1 1 .same .dense 4 8 (.fp16 wUp1) (some bUp1) .none none 0 "up1" 2 2 false,
             inputs := #[0], outputs := #[(2, mkTy dSkip)] },
-          { name := "fuse", op := .pe (.binary .add false) "fuse",
+          { name := "fuse", op := .pe (.binary .add false) none,
             inputs := #[1, 2], outputs := #[(3, mkTy dSkip)] },
           { name := "c3", op := .neConv 3 3 1 1 .same .dense 8 8 (.fp16 wC3) (some bC3) .relu none 0 "c3" 1 1 false,
             inputs := #[3], outputs := #[(4, mkTy dSkip)] },
-          { name := "res", op := .pe (.binary .add false) "res",
+          { name := "res", op := .pe (.binary .add false) none,
             inputs := #[4, 3], outputs := #[(5, mkTy dSkip)] },
           { name := "up_out", op := .neConv 1 1 1 1 .same .dense 8 4 (.fp16 wUp2) (some bUp2) .none none 0 "up_out" 2 2 false,
             inputs := #[5], outputs := #[(6, mkTy dOut)] }

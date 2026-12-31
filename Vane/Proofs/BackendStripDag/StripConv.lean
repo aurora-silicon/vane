@@ -5,6 +5,7 @@ public import Vane.Backend.ValidateStripDag
 public import Vane.Proofs.BackendStripDag.Common
 import Vane.Proofs.BackendWStripDag.NeNorm
 import Vane.Proofs.BackendDag.Conv
+import Vane.Proofs.BackendDag.PackedInput
 import Vane.Proofs.BackendDag.SingleOp
 import Vane.Proofs.StripHelpers
 public import Vane.Proofs.BackendDag.Core.NeNorm
@@ -387,10 +388,11 @@ private theorem shiftRegionRows_regionMatches
   have hOff : (shiftRegionRows reg (inLo - vLo)).port.offset ch.val oy.val col.val =
       reg.port.offset ch.val (inLo - vLo + oy.val) col.val := by
     simp only [shiftRegionRows, MemPort.offset, Nat.add_mul]; ac_rfl
-  have hRowLt : inLo - vLo + oy.val < vHi - vLo := by have := oy.isLt; omega
+  have hOy : oy.val < inHi - inLo := oy.isLt
+  have hRowLt : inLo - vLo + oy.val < vHi - vLo := by omega
   rw [hOff, hElem ch ⟨inLo - vLo + oy.val, hRowLt⟩ col]
   dsimp only [sliceTensor]
-  exact congrArg (fun r => some (t ch r col)) (Fin.ext (by omega))
+  exact congrArg (fun r => some (t ch r col)) (Fin.ext (by dsimp only; omega))
 
 private theorem resolveStripInput_sound
     {out0 : ValidatedSurface} {hFull wFull inLo inHi taskId : Nat}
@@ -450,7 +452,7 @@ private theorem sliceTensor_bget {d outD : TensorDims} {lo hi : Nat}
     have hOut1 : outD.h = 1 := hdH.symm.trans hd1
     have hLo0 : lo = 0 := by have := oy.isLt; omega
     have hSub1 : (hi - lo == 1) = true := beq_iff_eq.mpr (by have := oy.isLt; omega)
-    simp only [hSub1, ↓reduceIte, hLo0, Nat.add_zero]
+    rw [hSub1, hLo0, if_pos (rfl : true = true), if_pos (rfl : true = true)]
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
     cases h1 : (hi - lo == 1) with
@@ -597,7 +599,8 @@ theorem stripDag_validateStripNodeTask_sound
   | unary inId outId dims op =>
     dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
     rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLeB⟩
+    have hOutHiLe : outHi ≤ dims.h := of_decide_eq_true hOutHiLeB
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨hInLoEq, hInHiEq⟩; subst inLo; subst inHi
     rcases hNdV with ⟨hc0, _, hw0, _, _, hOpV⟩
@@ -633,7 +636,8 @@ theorem stripDag_validateStripNodeTask_sound
   | binary xId zId outId xDims zDims outDims binOp rev =>
     dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
     rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody⟩
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv; rcases hOutIv with ⟨hOutLoHi, hOutHiLeB⟩
+    have hOutHiLe : outHi ≤ outDims.h := of_decide_eq_true hOutHiLeB
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨⟨⟨⟨⟨hxH, _⟩, hzH⟩, _⟩, hInLoEq⟩, hInHiEq⟩; subst inLo; subst inHi
     rcases hNdV with ⟨hc0, _, hw0, _, _, _, houtEq, hbx, hbz⟩
@@ -673,8 +677,9 @@ theorem stripDag_validateStripNodeTask_sound
     dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
     rcases strip_guard3_ok hBody with ⟨hOutIv, _, hNoEdge, hBody1⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv
-    rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
-    have hEdgeF : edgePad = false := Bool.not_eq_true'.mp hNoEdge
+    rcases hOutIv with ⟨hOutLoHi, hOutHiLeB⟩
+    have hOutHiLe : outHi ≤ outDims.h := of_decide_eq_true hOutHiLeB
+    have hEdgeF : edgePad = false := by cases edgePad with | false => rfl | true => cases hNoEdge
     subst hEdgeF
     rcases hNdV with ⟨hc0, _, hw0, _, _, _, _, _, _, _, _, _, hSy, hSx, _, _, _, _, _, _, hDwC, _, _, _, _, hActV, hEffSome⟩
     cases hEff : effectiveConvBias? (outDims.c * (hx * vy)) bias? act with
@@ -773,8 +778,9 @@ theorem stripDag_validateStripNodeTask_sound
           rcases hIvOk with ⟨⟨⟨hLoMod, hHiMod⟩, hInLoEq⟩, hInHiEq⟩
           have hPy : (outLo + oy.val) % vy = oy.val % vy := by rcases hVy with rfl | rfl <;> omega
           have hQyIdx : inLo + oy.val / vy = (outLo + oy.val) / vy := by rcases hVy with rfl | rfl <;> omega
-          have hQyL : oy.val / vy < inHi - inLo := by have := oy.isLt; rcases hVy with rfl | rfl <;> omega
-          have hQyG : (outLo + oy.val) / vy < inDims.h := by have := oy.isLt; rcases hVy with rfl | rfl <;> omega
+          have hOy : oy.val < outHi - outLo := oy.isLt
+          have hQyL : oy.val / vy < inHi - inLo := by rcases hVy with rfl | rfl <;> omega
+          have hQyG : (outLo + oy.val) / vy < inDims.h := by rcases hVy with rfl | rfl <;> omega
           rw [hPy]
           exact congrArg (fun x => some (act.eval x))
             (strip_neConv_phase1x1_eval_eq t hInHiDim hQyL hQyG hQyIdx ch.val (col.val / hx))
@@ -785,7 +791,8 @@ theorem stripDag_validateStripNodeTask_sound
     dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
     rcases strip_guard3_ok hBody with ⟨hOutIv, _, hSpat, hBody1⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv
-    rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
+    rcases hOutIv with ⟨hOutLoHi, hOutHiLeB⟩
+    have hOutHiLe : outHi ≤ outDims.h := of_decide_eq_true hOutHiLeB
     simp only [Bool.and_eq_true, beq_iff_eq] at hSpat
     rcases hSpat with ⟨hInOutH, _⟩
     rcases hNdV with ⟨hc0, _, hw0, _, _, _, _, _, _, _, _, _, hBiasOk, hActV, _⟩

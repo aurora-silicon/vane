@@ -340,7 +340,10 @@ theorem compileAneProgram_elim
         clear_value jpAfter1d
         refine except_ite_prop_branch_ok hA (fun hA => ?_) (fun hA => hAfter1d none (fun _ hc => by cases hc) hA)
         dsimp only at hA
-        cases hStart : chooseAutoStripHeightExact aneSplit hFull radii (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size)) with
+        cases hStart : chooseAutoStripHeightExact aneSplit hFull radii
+            (Vane.Binary.alignUp (Vane.Tiling.ceilDiv hFull (maxTasks / aneSplit.graph.nodes.size))
+              (Vane.Backend.Cascade.hStripOutputAlign aneSplit))
+            (Vane.Backend.Cascade.hStripOutputAlign aneSplit) with
         | none => rw [hStart] at hA; exact hAfter1d none (fun _ hc => by cases hc) hA
         | some startH =>
           rw [hStart] at hA; dsimp only at hA; clear hStart

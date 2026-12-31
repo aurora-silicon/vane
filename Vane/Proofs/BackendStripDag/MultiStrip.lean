@@ -8,7 +8,7 @@ public import Vane.Proofs.BackendStripDag.Common
 public import Vane.Backend.ValidateStripDag
 import Vane.Proofs.BackendWStripDag.Helpers
 import Vane.Proofs.MachineFootprint.Common
-import Vane.Proofs.BackendStripDag.StripConv
+public import Vane.Proofs.BackendStripDag.StripConv
 import Vane.Proofs.StripHelpers
 
 public section
