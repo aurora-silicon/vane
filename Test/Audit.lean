@@ -497,14 +497,14 @@ typeclass instances, verifier decoders, inductives, constructors, and recursors)
 def requiredClosureHashes : List (Name × String) := [
   -- Single unbroken top-level ONNX -> HWX soundness theorem:
   --   Vane.Proofs.E2E.compileOnnxBytes_e2e_sound : Vane.Spec.S_compileOnnxBytes_e2e_sound
-  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "5196e859c2253b6fd4c5f6d2224bc050e19525269570971287ddac7bbbfec301"),
+  (`Vane.Proofs.E2E.compileOnnxBytes_e2e_sound, "ce672c6f1ce6b15124f688a2243e52c041fd1d1386cee79b23f0a33b9c943573"),
   -- Single unbroken top-level whole-process ONNX -> persistent VaneServer aarch64-linux ELF64 soundness theorem:
   --   Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound :
   --     Vane.Spec.S_compileOnnxToServerElf_e2e_sound @Vane.Elf.compileOnnxToServerElf
   (`Vane.Proofs.Elf.ServerE2E.compileOnnxToServerElf_e2e_sound, "edfe499c61dd3a85e2c9b65c0a44a6b335462fa73b034c7863fdfbc58b255335"),
   -- Sealing equivalence locking the CLI entrypoint `compileOnnxToVerifiedServerElf` to `compileOnnxToServerElf`:
   --   Vane.Proofs.Elf.ServerE2E.compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf
-  (`Vane.Proofs.Elf.ServerE2E.compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf, "57c48a1a4a1ae2b6c38a6b7882c8b1ea45ae52d1cb6efefeb83c4d009d31e77c"),
+  (`Vane.Proofs.Elf.ServerE2E.compileOnnxToVerifiedServerElf_eq_compileOnnxToServerElf, "a442afb03020f78412fee9d4eeb9b07eb0096424c91248f1d1d8b47277f2c982"),
   -- Single unbroken top-level whole-process LLM -> persistent multi-slot VaneServer aarch64-linux ELF64 soundness theorem:
   --   Vane.Proofs.Elf.LlmServerE2E.compileLlmToServerElf_e2e_sound :
   --     Vane.Spec.S_compileLlmToServerElf_e2e_sound @Vane.Elf.compileLlmToServerElf
@@ -514,7 +514,7 @@ def requiredClosureHashes : List (Name × String) := [
   (`Vane.Proofs.Elf.LlmServerE2E.compileLlmToVerifiedServerElf_eq_compileLlmToServerElf, "b57fbc874376d7c5d689323da8b16099cfd8f3598ef05dd6097f09030b84a7c2"),
   -- Unconditional sealing equivalence locking the parallel CLI entrypoint `assembleVerifiedLlmServerElf` to `compileLlmToServerElf`:
   --   Vane.Proofs.Elf.LlmServerE2E.assembleVerifiedLlmServerElf_eq_compileLlmToServerElf
-  (`Vane.Proofs.Elf.LlmServerE2E.assembleVerifiedLlmServerElf_eq_compileLlmToServerElf, "53489cf9fef819079a93129410b85ea912f92755bf2d1817feb542b3b999d6bb")
+  (`Vane.Proofs.Elf.LlmServerE2E.assembleVerifiedLlmServerElf_eq_compileLlmToServerElf, "ed80ead3562df451ccb10e58c888c4aadb9ec81a84aa68edaf6c6fd276e28ce5")
 ]
 
 structure Report where
