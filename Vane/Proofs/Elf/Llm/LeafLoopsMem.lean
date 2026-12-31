@@ -3,16 +3,13 @@ module
 public import Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Core.LeafMem
 import all Vane.Proofs.Elf.Llm.StepRules
-import Vane.Proofs.Elf.ServerStepComb
-import all Vane.Proofs.Elf.Core.VaneSep
-import ProofLib.IPM.Dsl
 
 /-!
 # Leaf Memory Helpers (`Vane.Proofs.Elf.LlmLeafLoopsMem`)
 
 Shared `MemFramePreserved` frame-preservation helpers, the `memReadU16Surface` readout, and the
-`fn_memzero8_spec` / `fn_memcpy8_spec` leaf specifications (`pcAt 527` / `pcAt 533`), proved via
-`Vane.Proofs.Elf.Core.VaneSep` (`VaneSpec.natLoop` + `holds_write64_rawUninit_frame` + `ipm`).
+`fn_memzero8_spec` / `fn_memcpy8_spec` leaf specifications (`pcAt 527` / `pcAt 533`), delegated to
+`Vane.Proofs.Elf.Core.LeafMem` (backed by pure-Vane `Core.VaneSep`).
 Submodule of `Vane.Proofs.Elf.LlmLeafLoops`.
 -/
 namespace Vane.Proofs.Elf.LlmLeafLoops
@@ -28,11 +25,7 @@ open Vane.Spec.VaneMachine
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
-open Vane.Proofs.Elf.ServerStepComb
 open Vane.Proofs.Elf.LlmStepRules
-open Vane.Proofs.Elf.Core.VaneSep
-open AtomSep
-open AtomSep.IPM
 
 public section
 
@@ -105,31 +98,10 @@ theorem canRead_split_add {m : Arm64.Memory} {addr : BitVec 64} {a b : Nat}
     m.canRead addr a = true ∧ m.canRead (addr + BitVec.ofNat 64 a) b = true :=
   Core.LeafMem.canRead_split_add hr
 
-theorem write64_read8_at (m : Arm64.Memory) (addr : BitVec 64) (v : BitVec 64)
-    {j : Nat} (hj : j < 8) :
-    (m.write64 addr v).read8 (addr + BitVec.ofNat 64 j) = v.extractLsb' (8 * j) 8 := by
-  rw [write64_eq_writeBytes_leBytes64,
-      writeBytes_read8_at (by simp [AsmCore.leBytes64]) (by simp [AsmCore.leBytes64, hj])]
-  match j with
-  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
-  | _ + 8 => omega
-
-theorem write64_zero_read8 {m : Arm64.Memory} {addr : BitVec 64} {j : Nat} (hj : j < 8) :
-    (m.write64 addr 0#64).read8 (addr + BitVec.ofNat 64 j) = 0#8 := by
-  rw [write64_read8_at m addr 0#64 hj]; apply BitVec.eq_of_toNat_eq; simp
-
-theorem write64_read64_read8 {m : Arm64.Memory} {dst src : BitVec 64} {j : Nat} (hj : j < 8) :
-    (m.write64 dst (m.read64 src)).read8 (dst + BitVec.ofNat 64 j) = m.read8 (src + BitVec.ofNat 64 j) := by
-  rw [write64_eq_writeBytes_leBytes64,
-      read64_leBytes64_of_readBytes m src (m.readBytes src 8) rfl,
-      writeBytes_read8_at (by rw [readBytes_len]; omega) (by rw [readBytes_len]; exact hj),
-      readBytes_getElem_eq_read8]
-
 theorem write64_read8_disjoint (m : Arm64.Memory) (dst a : BitVec 64) (v : BitVec 64)
     (hdisj : ∀ k < 8, a ≠ dst + BitVec.ofNat 64 k) :
-    (m.write64 dst v).read8 a = m.read8 a := by
-  rw [write64_eq_writeBytes_leBytes64]
-  exact writeBytes_read8_outside (by simpa [AsmCore.leBytes64] using hdisj)
+    (m.write64 dst v).read8 a = m.read8 a :=
+  read8_write64_ne m v hdisj
 
 /-- View `n` consecutive little-endian FP16 halfwords starting at `ptr` as a populated
     `Machine.Surface UInt16` (`Array (Option UInt16)`). -/
@@ -145,90 +117,9 @@ theorem memReadU16Surface_getElem (m : Arm64.Memory) (ptr : BitVec 64) (n i : Na
       some (UInt16.ofBitVec (m.read16 (ptr + BitVec.ofNat 64 (2 * i)))) := by
   simp [memReadU16Surface]
 
-end
-
 -- ============================================================================
--- 1. `fn_memzero8` (`pcAt 527`) via `VaneSpec.memzero8_raw_loop` + `ipm`
+-- 1. `fn_memzero8` (`pcAt 527`) & `fn_memcpy8` (`pcAt 533`, via `Core.LeafMem`)
 -- ============================================================================
-
-private theorem fn_memzero8_sep_spec {target : TaskStream.Target} (retPc : BitVec 64) :
-    ∀ (q : Nat) (dst : BitVec 64),
-      VaneSpec target
-        (fun s =>
-          8 * q < 2 ^ 64 ∧ s.cpu.status = .Running ∧ s.cpu.pc = pcAt 527 ∧
-          LlmCodeLoaded s.cpu.mem ∧ s.cpu.readReg64 .x0 = dst ∧
-          s.cpu.readReg64 .x1 = BitVec.ofNat 64 (8 * q) ∧
-          s.cpu.readReg64 (.gpr 30#5) = retPc)
-        (rawUninit dst (8 * q))
-        (fun s s' =>
-          s'.cpu.status = .Running ∧ s'.cpu.pc = retPc ∧
-          MemFramePreserved s.cpu.mem s'.cpu.mem ∧
-          s'.cpu.os = s.cpu.os ∧ s'.dev = s.dev ∧
-          ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r))
-        (rawObs dst (List.replicate (8 * q) 0#8)) := by
-  refine VaneSpec.memzero8_raw_loop
-    (LoopPre := fun k dst s =>
-      s.cpu.status = .Running ∧ s.cpu.pc = pcAt 527 ∧
-      LlmCodeLoaded s.cpu.mem ∧ s.cpu.readReg64 .x0 = dst ∧
-      s.cpu.readReg64 .x1 = BitVec.ofNat 64 (8 * k) ∧
-      s.cpu.readReg64 (.gpr 30#5) = retPc)
-    (LoopPost := fun s s' =>
-      s'.cpu.status = .Running ∧ s'.cpu.pc = retPc ∧
-      MemFramePreserved s.cpu.mem s'.cpu.mem ∧
-      s'.cpu.os = s.cpu.os ∧ s'.dev = s.dev ∧
-      ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r))
-    (StepPost := fun k dst s s1 =>
-      s1.cpu.status = .Running ∧ s1.cpu.pc = pcAt 527 ∧
-      LlmCodeLoaded s1.cpu.mem ∧ MemFramePreserved s.cpu.mem s1.cpu.mem ∧
-      s1.cpu.readReg64 .x0 = dst + 8#64 ∧
-      s1.cpu.readReg64 .x1 = BitVec.ofNat 64 (8 * k) ∧
-      s1.cpu.readReg64 (.gpr 30#5) = retPc ∧
-      s1.cpu.os = s.cpu.os ∧ s1.dev = s.dev ∧
-      ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → s1.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r))
-    ?_ ?_ ?_ ?_
-  · intro done s tr dst ⟨hrun, hpc, hcode, _, hx1, hlr⟩ hcont
-    refine ls_cbz_true 527 532 .x1 0x14#64 hrun hpc hcode (by simpa using hx1) ?_
-    refine ls_ret 532 retPc (by simp [hrun]) rfl hcode (by simp [hlr]) ?_
-    exact hcont _ ⟨by simp [hrun], rfl, MemFramePreserved.refl _, rfl, rfl, fun _ _ _ => rfl⟩ rfl rfl
-  · intro done s tr k dst hqLt ⟨hrun, hpc, hcode, hx0, hx1, hlr⟩ hcw8 hcont
-    have hne : BitVec.ofNat 64 (8 * (k + 1)) ≠ 0#64 := by
-      intro h; have := congrArg BitVec.toNat h
-      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hqLt] at this; omega
-    refine ls_cbz_false 527 .x1 0x14#64 hrun hpc hcode (by rw [hx1]; exact hne) ?_
-    refine ls_str64 528 .xzr .x0 0#64 dst 0#64 (by simp [hrun]) rfl hcode
-      (by rw [setPC_readReg64, hx0, BitVec.add_zero]) rfl hcw8 ?_
-    have hf1 := memFramePreserved_write64 (m := s.cpu.mem) (addr := dst) 0#64 hcw8
-    have hcode1 := hf1.codeLoaded hcode
-    refine ls_addImm 529 .x0 .x0 8#12 false (dst + 8#64) (by simp [hrun]) rfl hcode1
-      (by simp only [setPC_readReg64, setMem_readReg64, hx0]; rfl) ?_
-    refine ls_subImm 530 .x1 .x1 8#12 false (BitVec.ofNat 64 (8 * k)) (by simp [hrun]) rfl hcode1
-      (by simp only [setPC_readReg64, readReg64_writeReg64_gpr,
-            show (1#5 == 31#5) = false by decide, show (1#5 == 0#5) = false by decide,
-            Bool.false_eq_true, ↓reduceIte, setMem_readReg64, hx1,
-            show BitVec.zeroExtend 64 8#12 = BitVec.ofNat 64 8 from rfl]
-          rw [bv64_sub_ofNat (by omega) hqLt]; congr 1) ?_
-    refine ls_b 531 527 0xfffffffffffffff0#64 (by simp [hrun]) rfl hcode1 ?_
-    apply srv_with_state; intro s1 hs1
-    exact hcont s1
-      ⟨by rw [hs1]; simp [hrun], by rw [hs1]; rfl, by rw [hs1]; exact hcode1,
-       by rw [hs1]; exact hf1,
-       by rw [hs1]; simp [readReg64_writeReg64_gpr],
-       by rw [hs1]; simp [readReg64_writeReg64_gpr],
-       by rw [hs1]; simp [readReg64_writeReg64_gpr, hlr],
-       by rw [hs1]; rfl, by rw [hs1],
-       fun r hr0 hr1 => by
-         rw [hs1]; by_cases h31 : r = 31#5
-         · subst h31; rfl
-         · simp [readReg64_writeReg64_gpr, beq_false_of_ne h31, beq_false_of_ne hr0, beq_false_of_ne hr1]⟩
-      (by rw [hs1]; rfl) (by rw [hs1])
-  · intro _ _ _ _ _ hsp
-    exact ⟨hsp.1, hsp.2.1, hsp.2.2.1, hsp.2.2.2.2.1, hsp.2.2.2.2.2.1, hsp.2.2.2.2.2.2.1⟩
-  · intro _ _ _ _ _ _ hsp hp
-    exact ⟨hp.1, hp.2.1, hsp.2.2.2.1.trans hp.2.2.1,
-      hp.2.2.2.1.trans hsp.2.2.2.2.2.2.2.1, hp.2.2.2.2.1.trans hsp.2.2.2.2.2.2.2.2.1,
-      fun r hr0 hr1 => (hp.2.2.2.2.2 r hr0 hr1).trans (hsp.2.2.2.2.2.2.2.2.2 r hr0 hr1)⟩
-
-public section
 
 /-- Exact specification of `fn_memzero8` (`pcAt 527`): zeroes `8 * q` bytes at `[dst, dst + 8 * q)`,
     preserving outside memory, `os`, `dev`, `MemFramePreserved`, and all registers except `x0, x1`. -/
@@ -253,125 +144,14 @@ theorem fn_memzero8_spec {target : TaskStream.Target} {done : VaneState → List
         s'.dev = s.dev →
         (∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
         VaneServerStepReachesTrace target done s' tr) →
-      VaneServerStepReachesTrace target done s tr := by
-  intro s tr dst retPc hqLt hrun hpc hcode hx0 hx1 hlr hcw hcont
-  refine fn_memzero8_sep_spec retPc q dst done s tr
-    (IpmLogic.sepConj (obsOutside dst (8 * q) s.cpu.mem) (devOwn s.dev))
-    ⟨hqLt, hrun, hpc, hcode, hx0, hx1, hlr⟩
-    (holds_rawUninit_with_obsOutside (by omega) hcw)
-    fun s' ⟨hrun', hpc', hf', hos', hdev', hreg'⟩ hpost => ?_
-  have hzero : ∀ j < 8 * q, s'.cpu.mem.read8 (dst + BitVec.ofNat 64 j) = 0#8 := fun j hj => by
-    have h1 := holds_rawObs_read8_at hpost j (by simp [hj])
-    simpa using h1
-  have hout : ∀ a, (∀ j < 8 * q, a ≠ dst + BitVec.ofNat 64 j) → s'.cpu.mem.read8 a = s.cpu.mem.read8 a :=
-    holds_obsOutside (R := devOwn s.dev)
-      (holds_entails hpost (by ipm enter as [_, [hOut, hDev]]; ipm frame))
-  exact hcont s' hrun' hpc' hf' hzero hout hos' hdev' hreg'
-
-end
-
--- ============================================================================
--- 2. `fn_memcpy8` (`pcAt 533`) via `VaneSpec.copy8_raw_loop` + `ipm`
--- ============================================================================
-
-private theorem fn_memcpy8_sep_spec {target : TaskStream.Target} (retPc : BitVec 64) :
-    ∀ (q : Nat) (dst src : BitVec 64) (srcBs : List (BitVec 8)),
-      VaneSpec target
-        (fun s =>
-          8 * q < 2 ^ 64 ∧ srcBs.length = 8 * q ∧
-          s.cpu.status = .Running ∧ s.cpu.pc = pcAt 533 ∧
-          LlmCodeLoaded s.cpu.mem ∧ s.cpu.readReg64 .x0 = dst ∧
-          s.cpu.readReg64 .x1 = src ∧ s.cpu.readReg64 .x2 = BitVec.ofNat 64 (8 * q) ∧
-          s.cpu.readReg64 (.gpr 30#5) = retPc)
-        (IpmLogic.sepConj (rawUninit dst (8 * q)) (rawPtsTo src .discarded srcBs))
-        (fun s s' =>
-          s'.cpu.status = .Running ∧ s'.cpu.pc = retPc ∧
-          MemFramePreserved s.cpu.mem s'.cpu.mem ∧
-          s'.cpu.os = s.cpu.os ∧ s'.dev = s.dev ∧
-          ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 9#5 →
-            s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r))
-        (IpmLogic.sepConj (rawObs dst srcBs) (rawPtsTo src .discarded srcBs)) := by
-  refine VaneSpec.copy8_raw_loop
-    (LoopPre := fun k dst src s =>
-      s.cpu.status = .Running ∧ s.cpu.pc = pcAt 533 ∧
-      LlmCodeLoaded s.cpu.mem ∧ s.cpu.readReg64 .x0 = dst ∧
-      s.cpu.readReg64 .x1 = src ∧ s.cpu.readReg64 .x2 = BitVec.ofNat 64 (8 * k) ∧
-      s.cpu.readReg64 (.gpr 30#5) = retPc)
-    (LoopPost := fun s s' =>
-      s'.cpu.status = .Running ∧ s'.cpu.pc = retPc ∧
-      MemFramePreserved s.cpu.mem s'.cpu.mem ∧
-      s'.cpu.os = s.cpu.os ∧ s'.dev = s.dev ∧
-      ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 9#5 →
-        s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r))
-    (StepPost := fun k dst src s s1 =>
-      s1.cpu.status = .Running ∧ s1.cpu.pc = pcAt 533 ∧
-      LlmCodeLoaded s1.cpu.mem ∧ MemFramePreserved s.cpu.mem s1.cpu.mem ∧
-      s1.cpu.readReg64 .x0 = dst + 8#64 ∧
-      s1.cpu.readReg64 .x1 = src + 8#64 ∧
-      s1.cpu.readReg64 .x2 = BitVec.ofNat 64 (8 * k) ∧
-      s1.cpu.readReg64 (.gpr 30#5) = retPc ∧
-      s1.cpu.os = s.cpu.os ∧ s1.dev = s.dev ∧
-      ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 9#5 →
-        s1.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r))
-    ?_ ?_ ?_ ?_
-  · intro done s tr dst src ⟨hrun, hpc, hcode, _, _, hx2, hlr⟩ hcont
-    refine ls_cbz_true 533 540 .x2 0x1c#64 hrun hpc hcode (by simpa using hx2) ?_
-    refine ls_ret 540 retPc (by simp [hrun]) rfl hcode (by simp [hlr]) ?_
-    exact hcont _ ⟨by simp [hrun], rfl, MemFramePreserved.refl _, rfl, rfl, fun _ _ _ _ _ => rfl⟩ rfl rfl
-  · intro done s tr k dst src hqLt ⟨hrun, hpc, hcode, hx0, hx1, hx2, hlr⟩ hcr8 hcw8 hcont
-    have hne : BitVec.ofNat 64 (8 * (k + 1)) ≠ 0#64 := by
-      intro h; have := congrArg BitVec.toNat h
-      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hqLt] at this; omega
-    refine ls_cbz_false 533 .x2 0x1c#64 hrun hpc hcode (by rw [hx2]; exact hne) ?_
-    refine ls_ldr64 534 .x9 .x1 0#64 src (s.cpu.mem.read64 src) (by simp [hrun]) rfl hcode
-      (by rw [setPC_readReg64, hx1, BitVec.add_zero]) hcr8 rfl ?_
-    refine ls_str64 535 .x9 .x0 0#64 dst (s.cpu.mem.read64 src) (by simp [hrun]) rfl hcode
-      (by simp only [setPC_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide,
-            show (0#5 == 9#5) = false by decide, Bool.false_eq_true, ↓reduceIte, hx0]; exact BitVec.add_zero _)
-      (by simp [readReg64_writeReg64_gpr]) hcw8 ?_
-    have hf1 := memFramePreserved_write64 (m := s.cpu.mem) (addr := dst) (s.cpu.mem.read64 src) hcw8
-    have hcode1 := hf1.codeLoaded hcode
-    refine ls_addImm 536 .x0 .x0 8#12 false (dst + 8#64) (by simp [hrun]) rfl hcode1
-      (by simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
-            show (0#5 == 31#5) = false by decide, show (0#5 == 9#5) = false by decide,
-            Bool.false_eq_true, ↓reduceIte, hx0]; rfl) ?_
-    refine ls_addImm 537 .x1 .x1 8#12 false (src + 8#64) (by simp [hrun]) rfl hcode1
-      (by simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
-            show (1#5 == 31#5) = false by decide, show (1#5 == 0#5) = false by decide,
-            show (1#5 == 9#5) = false by decide, Bool.false_eq_true, ↓reduceIte, hx1]; rfl) ?_
-    refine ls_subImm 538 .x2 .x2 8#12 false (BitVec.ofNat 64 (8 * k)) (by simp [hrun]) rfl hcode1
-      (by simp only [setPC_readReg64, readReg64_writeReg64_gpr,
-            show (2#5 == 31#5) = false by decide,
-            show (2#5 == 1#5) = false by decide, show (2#5 == 0#5) = false by decide,
-            show (2#5 == 9#5) = false by decide, Bool.false_eq_true, ↓reduceIte, setMem_readReg64, hx2,
-            show BitVec.zeroExtend 64 8#12 = BitVec.ofNat 64 8 from rfl]
-          rw [bv64_sub_ofNat (by omega) hqLt]; congr 1) ?_
-    refine ls_b 539 533 0xffffffffffffffe8#64 (by simp [hrun]) rfl hcode1 ?_
-    apply srv_with_state; intro s1 hs1
-    exact hcont s1
-      ⟨by rw [hs1]; simp [hrun], by rw [hs1]; rfl, by rw [hs1]; exact hcode1,
-       by rw [hs1]; exact hf1,
-       by rw [hs1]; simp [readReg64_writeReg64_gpr],
-       by rw [hs1]; simp [readReg64_writeReg64_gpr],
-       by rw [hs1]; simp [readReg64_writeReg64_gpr],
-       by rw [hs1]; simp [readReg64_writeReg64_gpr, hlr],
-       by rw [hs1]; rfl, by rw [hs1],
-       fun r hr0 hr1 hr2 hr9 => by
-         rw [hs1]; by_cases h31 : r = 31#5
-         · subst h31; rfl
-         · simp [readReg64_writeReg64_gpr, beq_false_of_ne h31, beq_false_of_ne hr0,
-             beq_false_of_ne hr1, beq_false_of_ne hr2, beq_false_of_ne hr9]⟩
-      (by rw [hs1]; rfl) (by rw [hs1])
-  · intro _ _ _ _ _ _ hsp
-    exact ⟨hsp.1, hsp.2.1, hsp.2.2.1, hsp.2.2.2.2.1, hsp.2.2.2.2.2.1, hsp.2.2.2.2.2.2.1, hsp.2.2.2.2.2.2.2.1⟩
-  · intro _ _ _ _ _ _ _ hsp hp
-    exact ⟨hp.1, hp.2.1, hsp.2.2.2.1.trans hp.2.2.1,
-      hp.2.2.2.1.trans hsp.2.2.2.2.2.2.2.2.1,
-      hp.2.2.2.2.1.trans hsp.2.2.2.2.2.2.2.2.2.1,
-      fun r hr0 hr1 hr2 hr9 =>
-        (hp.2.2.2.2.2 r hr0 hr1 hr2 hr9).trans (hsp.2.2.2.2.2.2.2.2.2.2 r hr0 hr1 hr2 hr9)⟩
-
-public section
+      VaneServerStepReachesTrace target done s tr :=
+  fun hqLt hrun hpc hcode hx0 hx1 hlr hcw hcont =>
+    Core.LeafMem.fn_memzero8_core (pcBase := 527) q hqLt hrun hpc
+      (fun _ hkf =>
+        let hc := hcode.of_keepsFrozen hkf
+        ⟨hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl,
+         hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl⟩)
+      hx0 hx1 hlr hcw hcont
 
 /-- Exact specification of `fn_memcpy8` (`pcAt 533`): copies `8 * q` bytes from `src` to disjoint
     `dst`, preserving outside memory, `os`, `dev`, `MemFramePreserved`, and all registers except
@@ -401,29 +181,15 @@ theorem fn_memcpy8_spec {target : TaskStream.Target} {done : VaneState → List 
         (∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 9#5 →
           s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
         VaneServerStepReachesTrace target done s' tr) →
-      VaneServerStepReachesTrace target done s tr := by
-  intro s tr dst src retPc hqLt hdisj hrun hpc hcode hx0 hx1 hx2 hlr hcw hcr hcont
-  let srcBs := s.cpu.mem.readBytes src (8 * q)
-  have hsrcLen : srcBs.length = 8 * q := readBytes_len s.cpu.mem src (8 * q)
-  have hinit : (IpmLogic.sepConj
-      (IpmLogic.sepConj (rawUninit dst (8 * q)) (rawPtsTo src .discarded srcBs))
-      (IpmLogic.sepConj (obsOutside dst (8 * q) s.cpu.mem) (devOwn s.dev))).holds s :=
-    holds_entails (holds_rawCopy_with_obsOutside (by omega) hcw hcr hdisj) (by
-      ipm enter as [hDst, [hSrc, [hOut, hDev]]]
-      ipm frame)
-  refine fn_memcpy8_sep_spec retPc q dst src srcBs done s tr
-    (IpmLogic.sepConj (obsOutside dst (8 * q) s.cpu.mem) (devOwn s.dev))
-    ⟨hqLt, hsrcLen, hrun, hpc, hcode, hx0, hx1, hx2, hlr⟩ hinit
-    fun s' ⟨hrun', hpc', hf', hos', hdev', hreg'⟩ hpost => ?_
-  have hcopy : ∀ j < 8 * q, s'.cpu.mem.read8 (dst + BitVec.ofNat 64 j) = s.cpu.mem.read8 (src + BitVec.ofNat 64 j) :=
-    fun j hj => by
-      have h1 := holds_rawObs_read8_at (addr := dst) (bs := srcBs) (R := IpmLogic.emp)
-        (holds_entails hpost (by ipm enter as [[hDst, _], _]; ipm frame)) j (by rw [hsrcLen]; exact hj)
-      rw [h1, readBytes_getElem_eq_read8]
-  have hout : ∀ a, (∀ j < 8 * q, a ≠ dst + BitVec.ofNat 64 j) → s'.cpu.mem.read8 a = s.cpu.mem.read8 a :=
-    holds_obsOutside (R := devOwn s.dev)
-      (holds_entails hpost (by ipm enter as [_, [hOut, hDev]]; ipm frame))
-  exact hcont s' hrun' hpc' hf' hcopy hout hos' hdev' hreg'
+      VaneServerStepReachesTrace target done s tr :=
+  fun hqLt hdisj hrun hpc hcode hx0 hx1 hx2 hlr hcw hcr hcont =>
+    Core.LeafMem.fn_memcpy8_core (pcBase := 533) (scratch := 9#5) q hqLt hdisj hrun hpc
+      (fun _ hkf =>
+        let hc := hcode.of_keepsFrozen hkf
+        ⟨hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl,
+         hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl,
+         hc.fetch_eq (by decide) rfl, hc.fetch_eq (by decide) rfl⟩)
+      hx0 hx1 hx2 hlr hcw hcr hcont
 
 end
 

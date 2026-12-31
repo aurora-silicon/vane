@@ -604,6 +604,49 @@ public theorem vaneSep_copy8_raw_loop {target : TaskStream.Target}
     holds_devOwn (R := IpmLogic.emp) (holds_entails hholds' (by ipm enter as [_, [_, hDev]]; ipm frame))
   exact hcont s' hpost' hdevEq hcopied hout
 
+/-- Pure-Vane public entry to `VaneSpec.memzero8_raw_loop` + `holds_rawUninit_with_obsOutside` + `ipm`.
+    Keeps all `ProofLib` imports strictly private so downstream consumers never see `ProofLib` types. -/
+public theorem vaneSep_memzero8_raw_loop {target : TaskStream.Target}
+    (LoopPre : Nat → BitVec 64 → VaneState → Prop)
+    (LoopPost : VaneState → VaneState → Prop)
+    (StepPost : Nat → BitVec 64 → VaneState → VaneState → Prop)
+    (hBase : ∀ done s tr dst, LoopPre 0 dst s →
+      (∀ s', LoopPost s s' → s'.cpu.mem = s.cpu.mem → s'.dev = s.dev →
+        VaneServerStepReachesTrace target done s' tr) →
+      VaneServerStepReachesTrace target done s tr)
+    (hStep : ∀ done s tr k dst, 8 * (k + 1) < 2 ^ 64 → LoopPre (k + 1) dst s →
+      s.cpu.mem.canWrite dst 8 = true →
+      (∀ s1, StepPost k dst s s1 →
+        s1.cpu.mem = s.cpu.mem.write64 dst 0#64 → s1.dev = s.dev →
+        VaneServerStepReachesTrace target done s1 tr) →
+      VaneServerStepReachesTrace target done s tr)
+    (hStepPre : ∀ k dst s s1,
+      LoopPre (k + 1) dst s → StepPost k dst s s1 → LoopPre k (dst + 8#64) s1)
+    (hPostTrans : ∀ k dst s s1 s2,
+      LoopPre (k + 1) dst s → StepPost k dst s s1 → LoopPost s1 s2 → LoopPost s s2)
+    {done : VaneState → List VaneEffect → Prop} {s : VaneState} {tr : List VaneEffect}
+    {q : Nat} {dst : BitVec 64}
+    (hqlt : 8 * q < 2 ^ 64)
+    (hpre : LoopPre q dst s)
+    (hwrite : s.cpu.mem.canWrite dst (8 * q) = true)
+    (hcont : ∀ s', LoopPost s s' → s'.dev = s.dev →
+      (∀ k < 8 * q, s'.cpu.mem.read8 (dst + BitVec.ofNat 64 k) = 0#8) →
+      (∀ a, (∀ k < 8 * q, a ≠ dst + BitVec.ofNat 64 k) → s'.cpu.mem.read8 a = s.cpu.mem.read8 a) →
+      VaneServerStepReachesTrace target done s' tr) :
+    VaneServerStepReachesTrace target done s tr := by
+  refine VaneSpec.memzero8_raw_loop LoopPre LoopPost StepPost hBase hStep hStepPre hPostTrans q dst done s tr
+    (IpmLogic.sepConj (obsOutside dst (8 * q) s.cpu.mem) (devOwn s.dev))
+    ⟨hqlt, hpre⟩ (holds_rawUninit_with_obsOutside (by omega) hwrite) fun s' hpost' hholds' => ?_
+  have hzero : ∀ k < 8 * q, s'.cpu.mem.read8 (dst + BitVec.ofNat 64 k) = 0#8 := fun k hk => by
+    have h1 := holds_rawObs_read8_at hholds' k (by simp [hk])
+    simpa using h1
+  have hout : ∀ a, (∀ k < 8 * q, a ≠ dst + BitVec.ofNat 64 k) → s'.cpu.mem.read8 a = s.cpu.mem.read8 a :=
+    holds_obsOutside (dst := dst) (n := 8 * q) (m0 := s.cpu.mem) (R := IpmLogic.emp)
+      (holds_entails hholds' (by ipm enter as [_, [hOut, _]]; ipm frame))
+  have hdevEq : s'.dev = s.dev :=
+    holds_devOwn (R := IpmLogic.emp) (holds_entails hholds' (by ipm enter as [_, [_, hDev]]; ipm frame))
+  exact hcont s' hpost' hdevEq hzero hout
+
 /-- Pure-Vane public entry for copying an `8 * q`-byte slice from disjoint region `(base2, n2)`
     at `srcOff` into region `(base1, n1)` at `dstOff`, backed by `holds_two_ptsTo_dev`,
     `ptsTo_slice`, `ptsTo_slice_ro`, `VaneSpec.copy8_ptsTo_loop`, and `ipm`. -/

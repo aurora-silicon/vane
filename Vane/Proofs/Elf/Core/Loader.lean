@@ -1,8 +1,7 @@
 module
 
-public import Arm64.Trusted.Process.Assumptions
-public import Arm64.Trusted.Process.Loader
-public import Vane.Elf.Common
+public import Vane.Spec.VaneServer
+public import Vane.Proofs.Elf.Core.Layout
 import all Vane.Proofs.Elf.Core.Layout
 
 public section
@@ -11,9 +10,11 @@ public section
 # Shared ELF64 Parser, Loader & Initial Memory Helpers (`Vane.Proofs.Elf.Loader`)
 
 Provides reusable ELF64 header/PHDR byte-reading lemmas (`listRead_phdr_fields`,
-`listReadU16/32/64LE_prefix`), universal `ElfImage.loadState` / `buildInitialStack` validity
-proofs (`elfImage_loadState_valid`), `Snapshot.loadCellAt` & `Mem.KeepsFrozen` helpers, and
-`readCStringAux_of_bytes`, reused by `ServerLayout` and `ServerLoader`.
+`listReadU16/32/64LE_prefix`), universal 2-`PT_LOAD` ELF64 parse & 16 KiB page-safety
+proofs (`TwoSegElfLayout`, `twoSegElfImage_parse`, `twoSegElf_check16KPageSafe`),
+universal `ElfImage.loadState` / `buildInitialStack` validity proofs (`elfImage_loadState_valid`),
+`Snapshot.loadCellAt` & `Mem.KeepsFrozen` helpers, and `readCStringAux_of_bytes`, reused across
+`Server`, `Spatial`, and `Llm`.
 -/
 
 namespace Vane.Proofs.Elf.Loader
@@ -23,6 +24,9 @@ open AsmCore.Process
 open Arm64
 open Arm64.Process
 open Vane.Elf
+open Vane.Spec
+open Vane.Spec.Drivers.AneH17
+open Vane.Spec.VaneMachine
 open Vane.Proofs.Elf.Layout
 
 -- ============================================================================
@@ -201,7 +205,7 @@ private theorem flatMap_bytesLE8_length (ws : List (BitVec 64)) :
     simp only [List.flatMap_cons, List.length_append, List.length_cons, ih]
     rw [show (Obj.bytesLE 8 w).length = 8 from rfl]; omega
 
-private theorem buildInitialStack_valid {img : ElfImage} {inputs : ProcessInputs}
+theorem buildInitialStack_valid {img : ElfImage} {inputs : ProcessInputs}
     (hBrk : img.brkStart.toNat ≤ MAX_USER_END)
     (hVal : ProcessInputs.Valid inputs) :
     ∃ sp stackRegion,
@@ -405,13 +409,13 @@ theorem elfImage_loadState_valid {img : ElfImage} {inputs : ProcessInputs}
 -- 3. Initial Memory Readout, Permissions, `fetchMem`, and `readCString` Lemmas
 -- ============================================================================
 
-private theorem bv64_sub_add_toNat {a b : Nat} (hb : b < 2 ^ 64) :
+theorem bv64_sub_add_toNat {a b : Nat} (hb : b < 2 ^ 64) :
     (BitVec.ofNat 64 (a + b) - BitVec.ofNat 64 a).toNat = b := by
   have heq : BitVec.ofNat 64 (a + b) - BitVec.ofNat 64 a = BitVec.ofNat 64 b := by
     rw [← bv64_add_ofNat, BitVec.add_comm, BitVec.add_sub_cancel]
   rw [heq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
 
-private theorem bv64_sub_ge_toNat {a b : Nat} (hle : a ≤ b) (hb : b < 2 ^ 64) :
+theorem bv64_sub_ge_toNat {a b : Nat} (hle : a ≤ b) (hb : b < 2 ^ 64) :
     (BitVec.ofNat 64 b - BitVec.ofNat 64 a).toNat = b - a := by
   have h : b = a + (b - a) := (Nat.add_sub_of_le hle).symm
   have h1 := bv64_sub_add_toNat (a := a) (b := b - a) (by omega)
@@ -421,7 +425,7 @@ private theorem mapZero_preserves_mapped (m : Arm64.Memory) (base : BitVec 64) (
     (hm : (m.perm a).mapped = true) : (m.mapZero base len).cells a = m.cells a := by
   unfold Mem.mapZero; dsimp only []; rw [hm]; simp
 
-private theorem loadCellAt_head_rx (r0 : Snapshot.Region) (rest : List Snapshot.Region)
+theorem loadCellAt_head_rx (r0 : Snapshot.Region) (rest : List Snapshot.Region)
     (a : BitVec 64) (off : Nat) (hoff : off < r0.bytes.length)
     (hsub : (a - r0.start).toNat = off) (hperm : r0.perm = Perm.rx)
     (hna : r0.nonAnonLen = r0.bytes.length) :
@@ -429,7 +433,7 @@ private theorem loadCellAt_head_rx (r0 : Snapshot.Region) (rest : List Snapshot.
       some (some (Perm.rx, { lazyFree := false, anon := false }), r0.bytes[off]'hoff) := by
   simp only [Snapshot.loadCellAt, List.findSome?_cons, hsub, hoff, ↓reduceDIte, hperm, hna, ↓reduceIte]
 
-private theorem loadCellAt_second_rw_zero (r0 r1 : Snapshot.Region) (rest : List Snapshot.Region)
+theorem loadCellAt_second_rw_zero (r0 r1 : Snapshot.Region) (rest : List Snapshot.Region)
     (a : BitVec 64) (off : Nat) (hnot0 : ¬ ((a - r0.start).toNat < r0.bytes.length))
     (hoff : off < r1.bytes.length) (hsub1 : (a - r1.start).toNat = off)
     (hperm1 : r1.perm = Perm.rw) (hna1 : r1.nonAnonLen = 0)
@@ -485,7 +489,7 @@ private theorem canRead1_perm_r {m : Arm64.Memory} {ptr : BitVec 64} (h : m.canR
   simp only [Bool.and_eq_true] at h
   exact h.1.1
 
-private theorem readCStringAux_of_bytes (m : Arm64.Memory) (ptr : BitVec 64)
+theorem readCStringAux_of_bytes (m : Arm64.Memory) (ptr : BitVec 64)
     (cs : List Char) (fuel : Nat) (acc : List Char)
     (hfuel : cs.length < fuel)
     (hnon0 : ∀ c ∈ cs, c.toNat < 256 ∧ c.toNat ≠ 0)
@@ -529,5 +533,346 @@ private theorem readCStringAux_of_bytes (m : Arm64.Memory) (ptr : BitVec 64)
             rw [BitVec.add_assoc]; congr 1; apply BitVec.eq_of_toNat_eq; simp; omega
           rw [hadd]; simpa using hnul)
       simpa [List.reverse_cons, List.append_assoc] using hrec
+
+-- ============================================================================
+-- 4. Shared 2-`PT_LOAD` ELF64 Image, Parse, & 16 KiB Page-Safety Proofs
+-- ============================================================================
+
+/-- Minimal 2-`PT_LOAD` ELF64 layout witness shared across `ServerLayout`, `SpatialServerLayout`,
+    and `LlmLayout` for universal `ElfImage.parse`, `WellFormed`, and `checkElf16KPageSafe`. -/
+structure TwoSegElfLayout (elfBytes : List (BitVec 8)) where
+  seg0Len : Nat
+  seg1Vaddr : Nat
+  seg1MemSz : Nat
+  totalBssUsed : Nat
+  elfBytes_len : elfBytes.length = seg0Len
+  seg0Len_ge : 0x800 ≤ seg0Len
+  seg1Vaddr_eq : seg1Vaddr = alignUp (SEG0_VADDR + seg0Len) PAGE_ALIGN
+  seg1MemSz_eq : seg1MemSz = alignUp (Nat.max 1 totalBssUsed) PAGE_ALIGN
+  userEnd_le : seg1Vaddr + seg1MemSz ≤ MAX_USER_END
+  ehdr_at : BytesAt elfBytes 0 elfHeaderBytes
+  phdr0_at : BytesAt elfBytes 64 (phdrBytes 5 0 SEG0_VADDR seg0Len seg0Len)
+  phdr1_at : BytesAt elfBytes 120 (phdrBytes 6 0 seg1Vaddr 0 seg1MemSz)
+
+abbrev twoSegSeg0Region (elfBytes : List (BitVec 8)) (seg0Len : Nat) : Snapshot.Region :=
+  let pageEnd := pageAlignUp (SEG0_VADDR + seg0Len)
+  let regionSize := pageEnd - SEG0_VADDR
+  let padLen := regionSize - seg0Len
+  { start := BitVec.ofNat 64 SEG0_VADDR
+    perm := Perm.rx
+    bytes := if padLen == 0 then elfBytes else elfBytes ++ List.replicate padLen 0#8
+    nonAnonLen := regionSize }
+
+abbrev twoSegSeg1Region (seg1Vaddr seg1MemSz : Nat) : Snapshot.Region :=
+  { start := BitVec.ofNat 64 seg1Vaddr
+    perm := Perm.rw
+    bytes := List.replicate seg1MemSz 0#8
+    nonAnonLen := 0 }
+
+abbrev twoSegElfImage (elfBytes : List (BitVec 8)) (seg0Len seg1Vaddr seg1MemSz : Nat) : ElfImage :=
+  { entry := BitVec.ofNat 64 ENTRY_VADDR
+    phdrVaddr := BitVec.ofNat 64 (SEG0_VADDR + 64)
+    phent := 56
+    phnum := 2
+    segments := [twoSegSeg0Region elfBytes seg0Len, twoSegSeg1Region seg1Vaddr seg1MemSz]
+    brkStart := BitVec.ofNat 64 (seg1Vaddr + seg1MemSz)
+    symbols := [] }
+
+theorem twoSegSeg0Region_length {elfBytes : List (BitVec 8)} (L : TwoSegElfLayout elfBytes) :
+    (twoSegSeg0Region elfBytes L.seg0Len).bytes.length =
+      pageAlignUp (SEG0_VADDR + L.seg0Len) - SEG0_VADDR := by
+  dsimp only [twoSegSeg0Region]
+  have hlen : elfBytes.length = L.seg0Len := L.elfBytes_len
+  have hge : SEG0_VADDR + L.seg0Len ≤ pageAlignUp (SEG0_VADDR + L.seg0Len) := by
+    unfold pageAlignUp Obj.pageSize; omega
+  split
+  · next h0 => simp only [beq_iff_eq] at h0; omega
+  · simp [hlen]; omega
+
+theorem twoSegSeg0Region_bytes_at {elfBytes : List (BitVec 8)} {seg0Len off : Nat}
+    {sub : List (BitVec 8)} (h : BytesAt elfBytes off sub) :
+    BytesAt (twoSegSeg0Region elfBytes seg0Len).bytes off sub := by
+  dsimp only [twoSegSeg0Region]
+  split
+  · exact h
+  · exact h.append_left
+
+theorem twoSegElfImage_wellFormed {elfBytes : List (BitVec 8)} (L : TwoSegElfLayout elfBytes) :
+    (twoSegElfImage elfBytes L.seg0Len L.seg1Vaddr L.seg1MemSz).WellFormed = true := by
+  have hSeg0EndLe : pageAlignUp (SEG0_VADDR + L.seg0Len) ≤ L.seg1Vaddr := by
+    rw [L.seg1Vaddr_eq]; exact alignUp_pageAlignUp_le _
+  have hSeg0LenGe : 0x800 ≤ L.seg0Len := L.seg0Len_ge
+  have hSeg1VaddrMod : L.seg1Vaddr % 4096 = 0 := by
+    rw [L.seg1Vaddr_eq]
+    have h64 := alignUp_mod (SEG0_VADDR + L.seg0Len) PAGE_ALIGN (by decide)
+    unfold PAGE_ALIGN at h64 ⊢; omega
+  have hSeg1MemMod : L.seg1MemSz % 4096 = 0 := by
+    rw [L.seg1MemSz_eq]
+    have h64 := alignUp_mod (Nat.max 1 L.totalBssUsed) PAGE_ALIGN (by decide)
+    unfold PAGE_ALIGN at h64 ⊢; omega
+  have hSeg1MemPos : 0 < L.seg1MemSz := by
+    rw [L.seg1MemSz_eq]; exact alignUp_pos _ _ (Nat.lt_of_lt_of_le (by omega) (Nat.le_max_left 1 _))
+  have hEndLe : L.seg1Vaddr + L.seg1MemSz ≤ MAX_USER_END := L.userEnd_le
+  have hMaxUser : MAX_USER_END = 2 ^ 37 := rfl
+  have hSeg0PageEndGe : SEG0_VADDR + L.seg0Len ≤ pageAlignUp (SEG0_VADDR + L.seg0Len) := by
+    unfold pageAlignUp Obj.pageSize; omega
+  have hSeg0PageEndMod : pageAlignUp (SEG0_VADDR + L.seg0Len) % 4096 = 0 := by
+    unfold pageAlignUp Obj.pageSize; exact Nat.mul_mod_left _ 4096
+  have hR0Len := twoSegSeg0Region_length L
+  have hSeg1VaddrGe : SEG0_VADDR + L.seg0Len ≤ L.seg1Vaddr := by
+    rw [L.seg1Vaddr_eq]; exact alignUp_ge _ _
+  have hSeg0Vaddr : SEG0_VADDR = 0x400000 := rfl
+  have hEntryVaddr : ENTRY_VADDR = 0x400100 := rfl
+  unfold ElfImage.WellFormed ElfImage.WellFormedFor twoSegElfImage
+    regionsDisjointAndAlignedFor regionAlignedValidFor entryInExecRegionFor
+  simp only [List.isEmpty_cons, Bool.not_false, Bool.true_and, List.any_cons, List.all_cons,
+    List.all_nil, Bool.and_true, hR0Len, twoSegSeg1Region, Perm.rx, Perm.rw,
+    BitVec.toNat_ofNat, arm64ElfCfg, Obj.pageSize, List.length_replicate]
+  simp only [Nat.mod_eq_of_lt (show L.seg1Vaddr < 2 ^ 64 by omega),
+    Nat.mod_eq_of_lt (show L.seg1Vaddr + L.seg1MemSz < 2 ^ 64 by omega)]
+  have hR0Mod : (pageAlignUp (SEG0_VADDR + L.seg0Len) - SEG0_VADDR) % 4096 = 0 := by omega
+  have hBrkMod : (L.seg1Vaddr + L.seg1MemSz) % 4096 = 0 := by omega
+  simp only [hSeg0Vaddr, hEntryVaddr] at hSeg0PageEndGe hSeg0EndLe hSeg0LenGe hEndLe hR0Mod hSeg1VaddrMod hSeg1MemMod hSeg1MemPos hBrkMod hSeg1VaddrGe ⊢
+  simp [regionsDisjointAndAlignedFor, regionAlignedValidFor, Obj.pageSize, List.length_replicate,
+    BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show L.seg1Vaddr < 2 ^ 64 by omega),
+    hR0Mod, hBrkMod, hSeg1VaddrMod, hSeg1MemMod]
+  repeat' apply And.intro
+  all_goals omega
+
+private theorem listRead_phdr_align {ph : List (BitVec 8)} {flags pOff pVa pFsz pMsz : Nat}
+    (h : BytesAt ph 0 (phdrBytes flags pOff pVa pFsz pMsz)) :
+    listReadU64LE ph 48 = PAGE_ALIGN := by
+  have h48 : BytesAt (phdrBytes flags pOff pVa pFsz pMsz) 48 (u64BytesLE PAGE_ALIGN) := by
+    unfold phdrBytes; simp only [List.append_assoc]
+    have := BytesAt.self_right
+      (u32NatBytesLE 1 ++ u32NatBytesLE flags ++ u64BytesLE pOff ++ u64BytesLE pVa ++
+        u64BytesLE pVa ++ u64BytesLE pFsz ++ u64BytesLE pMsz) (u64BytesLE PAGE_ALIGN)
+    simpa [u32NatBytesLE, u64BytesLE, List.append_assoc] using this
+  exact listReadU64LE_of_BytesAt (by decide) (by simpa using h.trans h48)
+
+/-- Universal ELF64 parsing theorem for any 2-`PT_LOAD` ELF satisfying `TwoSegElfLayout`. -/
+theorem twoSegElfImage_parse {elfBytes : List (BitVec 8)} (L : TwoSegElfLayout elfBytes) :
+    Arm64.Process.ElfImage.parse elfBytes =
+      .ok (twoSegElfImage elfBytes L.seg0Len L.seg1Vaddr L.seg1MemSz) := by
+  have hFileSz : elfBytes.length = L.seg0Len := L.elfBytes_len
+  have hSeg0Ge : 0x800 ≤ L.seg0Len := L.seg0Len_ge
+  have hSeg1VaddrGe : SEG0_VADDR + L.seg0Len ≤ L.seg1Vaddr := by rw [L.seg1Vaddr_eq]; exact alignUp_ge _ _
+  have hSeg1MemPos : 0 < L.seg1MemSz := by
+    rw [L.seg1MemSz_eq]; exact alignUp_pos _ _ (Nat.lt_of_lt_of_le (by omega) (Nat.le_max_left 1 _))
+  have hEndLe : L.seg1Vaddr + L.seg1MemSz ≤ MAX_USER_END := L.userEnd_le
+  have hMaxUser : MAX_USER_END = 2 ^ 37 := rfl
+  have hSeg0EndLe : pageAlignUp (SEG0_VADDR + L.seg0Len) ≤ L.seg1Vaddr := by
+    rw [L.seg1Vaddr_eq]; exact alignUp_pageAlignUp_le _
+  have hSeg0PageEndGe : SEG0_VADDR + L.seg0Len ≤ pageAlignUp (SEG0_VADDR + L.seg0Len) := by
+    unfold pageAlignUp Obj.pageSize; omega
+  have hSeg1VaddrMod : L.seg1Vaddr % Obj.pageSize = 0 := by
+    rw [L.seg1Vaddr_eq]
+    have h64 := alignUp_mod (SEG0_VADDR + L.seg0Len) PAGE_ALIGN (by decide)
+    unfold PAGE_ALIGN at h64 ⊢; unfold Obj.pageSize; omega
+  have hSeg1MemMod : L.seg1MemSz % Obj.pageSize = 0 := by
+    rw [L.seg1MemSz_eq]
+    have h64 := alignUp_mod (Nat.max 1 L.totalBssUsed) PAGE_ALIGN (by decide)
+    unfold PAGE_ALIGN at h64 ⊢; unfold Obj.pageSize; omega
+  have hEhLen : elfHeaderBytes.length = 64 := rfl
+  have hb0 : listGetByte elfBytes 0 = 0x7f := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hb1 : listGetByte elfBytes 1 = 0x45 := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hb2 : listGetByte elfBytes 2 = 0x4c := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hb3 : listGetByte elfBytes 3 = 0x46 := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hb4 : listGetByte elfBytes 4 = 2 := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hb5 : listGetByte elfBytes 5 = 1 := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hb6 : listGetByte elfBytes 6 = 1 := by rw [listGetByte_prefix L.ehdr_at (by omega)]; rfl
+  have hEType : listReadU16LE elfBytes 16 = 2 := by rw [listReadU16LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEMach : listReadU16LE elfBytes 18 = 183 := by rw [listReadU16LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEVer : listReadU32LE elfBytes 20 = 1 := by rw [listReadU32LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEEntry : listReadU64LE elfBytes 24 = ENTRY_VADDR := by rw [listReadU64LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEPhoff : listReadU64LE elfBytes 32 = 64 := by rw [listReadU64LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEShoff : listReadU64LE elfBytes 40 = 0 := by rw [listReadU64LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEPhent : listReadU16LE elfBytes 54 = 56 := by rw [listReadU16LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEPhnum : listReadU16LE elfBytes 56 = 2 := by rw [listReadU16LE_prefix L.ehdr_at (by omega)]; rfl
+  have hPh0 := listRead_phdr_fields (bytesAt_drop (d := 64) (off := 0) (by simpa using L.phdr0_at))
+    (by decide) (by decide) (by decide) (by omega) (by omega)
+  have hPh1 := listRead_phdr_fields
+    (by have := bytesAt_drop (d := 120) (off := 0) (by simpa using L.phdr1_at); simpa [List.drop_drop] using this)
+    (by decide) (by decide) (by omega) (by decide) (by omega)
+  have hVaLim : arm64ElfCfg.vaLimit.toNat = 2 ^ 48 := by decide
+  have hParsePh0 : parseProgramHeaderFor arm64ElfCfg elfBytes L.seg0Len (elfBytes.drop 64)
+      64 112 [] 0#64 0 =
+      .ok ([twoSegSeg0Region elfBytes L.seg0Len], BitVec.ofNat 64 (SEG0_VADDR + 64),
+        pageAlignUp (SEG0_VADDR + L.seg0Len)) := by
+    unfold parseProgramHeaderFor
+    rcases hPh0 with ⟨f0, f4, f8, f16, f32, f40⟩
+    rw [f0, f4, f8, f16, f32, f40]
+    have hNot0 : (L.seg0Len == 0) = false := beq_false_of_ne (by omega)
+    have hPageStart : pageAlignDown SEG0_VADDR = SEG0_VADDR := by decide
+    have hPageEndLt : ¬ (pageAlignUp (SEG0_VADDR + L.seg0Len) > arm64ElfCfg.vaLimit.toNat) := by omega
+    have hMin : Nat.min (pageAlignUp (SEG0_VADDR + L.seg0Len) - SEG0_VADDR) L.seg0Len = L.seg0Len := by
+      apply Nat.min_eq_right; have : SEG0_VADDR = 0x400000 := rfl; omega
+    have hTake : elfBytes.take L.seg0Len = elfBytes := by rw [← hFileSz]; exact List.take_length
+    have hPos : L.seg0Len > 0 := by omega
+    have hLe176 : 64 + 112 ≤ L.seg0Len := by omega
+    simp only [hNot0, hPageStart, hPageEndLt, hMin, hTake, hPos, hLe176,
+      show (1 == 0) = false from rfl, show (1 == 2) = false from rfl, show (1 == 3) = false from rfl,
+      show (1 == 6) = false from rfl, show (1 == 1685382481) = false from rfl,
+      show (1 == 4) = false from rfl, show (1 == 7) = false from rfl,
+      show (1 == 1685382480) = false from rfl, show (1 == 1685382482) = false from rfl,
+      show (1 == 1685382483) = false from rfl, show (1 == 1879048194) = false from rfl,
+      show ¬(L.seg0Len > L.seg0Len) by omega,
+      show ¬(SEG0_VADDR < Obj.pageSize) by decide,
+      show (SEG0_VADDR % Obj.pageSize != 0 % Obj.pageSize) = false by decide,
+      show (5 &&& 4 != 0) = true by decide, show (5 &&& 2 != 0) = false by decide,
+      show (5 &&& 1 != 0) = true by decide, show (0#64 != 0#64) = false by decide,
+      Nat.sub_self, Nat.sub_zero, Nat.zero_add, List.drop_zero,
+      beq_self_eq_true, Bool.and_true, Bool.and_false, Bool.false_and, Bool.or_true, Bool.or_false,
+      Bool.not_true, Bool.false_eq_true, ↓reduceIte, decide_true, decide_false,
+      pure, Except.pure, insertRegionSorted, Nat.zero_max]
+    rfl
+  have hParsePh1 : parseProgramHeaderFor arm64ElfCfg elfBytes L.seg0Len ((elfBytes.drop 64).drop 56)
+      64 112 [twoSegSeg0Region elfBytes L.seg0Len] (BitVec.ofNat 64 (SEG0_VADDR + 64))
+      (pageAlignUp (SEG0_VADDR + L.seg0Len)) =
+      .ok ([twoSegSeg0Region elfBytes L.seg0Len, twoSegSeg1Region L.seg1Vaddr L.seg1MemSz],
+        BitVec.ofNat 64 (SEG0_VADDR + 64), L.seg1Vaddr + L.seg1MemSz) := by
+    unfold parseProgramHeaderFor
+    rw [List.drop_drop]
+    rcases hPh1 with ⟨f0, f4, f8, f16, f32, f40⟩
+    rw [f0, f4, f8, f16, f32, f40]
+    have hNot0 : (L.seg1MemSz == 0) = false := beq_false_of_ne (by omega)
+    have hPageStart : pageAlignDown L.seg1Vaddr = L.seg1Vaddr := by
+      unfold pageAlignDown; rw [Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hSeg1VaddrMod)]
+    have hPageEnd : pageAlignUp (L.seg1Vaddr + L.seg1MemSz) = L.seg1Vaddr + L.seg1MemSz := by
+      unfold pageAlignUp Obj.pageSize at hSeg1VaddrMod hSeg1MemMod ⊢; omega
+    have hPageEndLt : ¬ (L.seg1Vaddr + L.seg1MemSz > arm64ElfCfg.vaLimit.toNat) := by omega
+    have hVaddrGe : ¬ (L.seg1Vaddr < Obj.pageSize) := by
+      have : SEG0_VADDR = 0x400000 := rfl; have : Obj.pageSize = 4096 := rfl; omega
+    have hEqFsz : (0 == L.seg1MemSz) = false := beq_false_of_ne (by omega)
+    have hPhdrNe : (BitVec.ofNat 64 (SEG0_VADDR + 64) != 0#64) = true := by decide
+    have hIns : insertRegionSorted (twoSegSeg1Region L.seg1Vaddr L.seg1MemSz)
+        [twoSegSeg0Region elfBytes L.seg0Len] =
+        [twoSegSeg0Region elfBytes L.seg0Len, twoSegSeg1Region L.seg1Vaddr L.seg1MemSz] := by
+      unfold insertRegionSorted
+      have hnotle : ¬ ((BitVec.ofNat 64 L.seg1Vaddr).toNat ≤ (BitVec.ofNat 64 SEG0_VADDR).toNat) := by
+        simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show L.seg1Vaddr < 2 ^ 64 by omega)]
+        have : SEG0_VADDR = 0x400000 := rfl; omega
+      simp only [hnotle, ↓reduceIte, insertRegionSorted]
+    have hMaxEnd : Nat.max (pageAlignUp (SEG0_VADDR + L.seg0Len)) (L.seg1Vaddr + L.seg1MemSz) =
+        L.seg1Vaddr + L.seg1MemSz := Nat.max_eq_right (by omega)
+    simp only [hNot0, hPageStart, hPageEnd, hPageEndLt, hVaddrGe, hSeg1VaddrMod, hEqFsz, hPhdrNe,
+      show (1 == 0) = false from rfl, show (1 == 2) = false from rfl, show (1 == 3) = false from rfl,
+      show (1 == 6) = false from rfl, show (1 == 1685382481) = false from rfl,
+      show (1 == 4) = false from rfl, show (1 == 7) = false from rfl,
+      show (1 == 1685382480) = false from rfl, show (1 == 1685382482) = false from rfl,
+      show (1 == 1685382483) = false from rfl, show (1 == 1879048194) = false from rfl,
+      show ¬(0 + 0 > L.seg0Len) by omega, show ¬(0 > L.seg1MemSz) by omega,
+      show (0 % Obj.pageSize) = 0 by decide,
+      show (6 &&& 4 != 0) = true by decide, show (6 &&& 2 != 0) = true by decide,
+      show (6 &&& 1 != 0) = false by decide,
+      Nat.add_sub_cancel_left, Nat.not_lt_zero, beq_self_eq_true, bne_self_eq_false,
+      Bool.and_false, Bool.true_or, Bool.or_false, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte, pure, Except.pure, hMaxEnd]
+    change Except.ok (insertRegionSorted (twoSegSeg1Region L.seg1Vaddr L.seg1MemSz)
+        [twoSegSeg0Region elfBytes L.seg0Len],
+      BitVec.ofNat 64 (SEG0_VADDR + 64), L.seg1Vaddr + L.seg1MemSz) = _
+    rw [hIns]
+  unfold ElfImage.parse ElfImage.parseFor
+  rw [hFileSz, hb0, hb1, hb2, hb3, hb4, hb5, hb6, hEType, hEMach, hEVer, hEEntry, hEPhoff, hEShoff,
+      hEPhent, hEPhnum]
+  have hNotShort : ¬ (L.seg0Len < 64) := by omega
+  have hPhFits : ¬ (64 + 2 * 56 > L.seg0Len) := by omega
+  simp only [hNotShort, hPhFits, arm64ElfCfg, BitVec.toNat_ofNat,
+    show (0x7f != 0x7f) = false from rfl, show (0x45 != 0x45) = false from rfl,
+    show (0x4c != 0x4c) = false from rfl, show (0x46 != 0x46) = false from rfl,
+    show (2 != 2) = false from rfl, show (1 != 1) = false from rfl,
+    show (183 != 183 % 65536) = false from rfl, show (56 != 56) = false from rfl,
+    show (2 == 0) = false from rfl, show (2 == 0xffff) = false from rfl,
+    show (64 == 0) = false from rfl, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
+    bind, Except.bind, pure, Except.pure]
+  change (parseProgramHeadersFor arm64ElfCfg elfBytes L.seg0Len 64 112 2 (elfBytes.drop 64) [] 0#64 0).bind _ = _
+  simp only [parseProgramHeadersFor, hParsePh0, hParsePh1, bind, Except.bind, pure, Except.pure,
+    parseSymtab, beq_self_eq_true, ↓reduceIte]
+  have hwf : (twoSegElfImage elfBytes L.seg0Len L.seg1Vaddr L.seg1MemSz).WellFormedFor arm64ElfCfg = true :=
+    twoSegElfImage_wellFormed L
+  change (if !(twoSegElfImage elfBytes L.seg0Len L.seg1Vaddr L.seg1MemSz).WellFormedFor arm64ElfCfg
+    then _ else Except.ok (twoSegElfImage elfBytes L.seg0Len L.seg1Vaddr L.seg1MemSz)) = _
+  rw [hwf]; simp
+
+/-- Universal Apple Silicon 16 KiB page-safety check for any 2-`PT_LOAD` ELF satisfying `TwoSegElfLayout`. -/
+theorem twoSegElf_check16KPageSafe {elfBytes : List (BitVec 8)} (L : TwoSegElfLayout elfBytes) :
+    checkElf16KPageSafe elfBytes = true := by
+  have hFileSz : elfBytes.length = L.seg0Len := L.elfBytes_len
+  have hSeg0Ge : 0x800 ≤ L.seg0Len := L.seg0Len_ge
+  have hSeg1VaddrGe : SEG0_VADDR + L.seg0Len ≤ L.seg1Vaddr := by rw [L.seg1Vaddr_eq]; exact alignUp_ge _ _
+  have hSeg1MemPos : 0 < L.seg1MemSz := by
+    rw [L.seg1MemSz_eq]; exact alignUp_pos _ _ (Nat.lt_of_lt_of_le (by omega) (Nat.le_max_left 1 _))
+  have hEndLe : L.seg1Vaddr + L.seg1MemSz ≤ MAX_USER_END := L.userEnd_le
+  have hMaxUser : MAX_USER_END = 2 ^ 37 := rfl
+  have hEhLen : elfHeaderBytes.length = 64 := rfl
+  have hEPhoff : listReadU64LE elfBytes 32 = 64 := by rw [listReadU64LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEPhent : listReadU16LE elfBytes 54 = 56 := by rw [listReadU16LE_prefix L.ehdr_at (by omega)]; rfl
+  have hEPhnum : listReadU16LE elfBytes 56 = 2 := by rw [listReadU16LE_prefix L.ehdr_at (by omega)]; rfl
+  have hPh0Bytes : BytesAt (elfBytes.drop 64) 0 (phdrBytes 5 0 SEG0_VADDR L.seg0Len L.seg0Len) :=
+    bytesAt_drop (d := 64) (off := 0) (by simpa using L.phdr0_at)
+  have hPh1Bytes : BytesAt ((elfBytes.drop 64).drop 56) 0 (phdrBytes 6 0 L.seg1Vaddr 0 L.seg1MemSz) := by
+    have := bytesAt_drop (d := 120) (off := 0) (by simpa using L.phdr1_at)
+    simpa [List.drop_drop] using this
+  have hPh0 := listRead_phdr_fields hPh0Bytes (by decide) (by decide) (by decide) (by omega) (by omega)
+  have hPh0Al : listReadU64LE (elfBytes.drop 64) 48 = PAGE_ALIGN := listRead_phdr_align hPh0Bytes
+  have hPh1 := listRead_phdr_fields hPh1Bytes (by decide) (by decide) (by omega) (by decide) (by omega)
+  have hPh1Al : listReadU64LE ((elfBytes.drop 64).drop 56) 48 = PAGE_ALIGN := listRead_phdr_align hPh1Bytes
+  have hSeg1Mod16K : L.seg1Vaddr % ANE_PAGE_SIZE_16K = 0 := by
+    rw [L.seg1Vaddr_eq]
+    have h64 := alignUp_mod (SEG0_VADDR + L.seg0Len) PAGE_ALIGN (by decide)
+    have hPA : PAGE_ALIGN = 65536 := rfl
+    have h16 : ANE_PAGE_SIZE_16K = 16384 := rfl
+    rw [hPA] at h64 ⊢; rw [h16]; omega
+  have hSeg1Start : (L.seg1Vaddr / ANE_PAGE_SIZE_16K) * ANE_PAGE_SIZE_16K = L.seg1Vaddr := by
+    rw [Nat.div_mul_cancel (Nat.dvd_of_mod_eq_zero hSeg1Mod16K)]
+  have hSeg0EndLe1 : alignUp16K (SEG0_VADDR + L.seg0Len) ≤ L.seg1Vaddr := by
+    rw [L.seg1Vaddr_eq]
+    have hge := alignUp_ge (SEG0_VADDR + L.seg0Len) PAGE_ALIGN
+    have hmod := alignUp_mod (SEG0_VADDR + L.seg0Len) PAGE_ALIGN (by decide)
+    have hPA : PAGE_ALIGN = 65536 := rfl
+    rw [hPA] at hge hmod ⊢
+    unfold alignUp16K ANE_PAGE_SIZE_16K; omega
+  have hSeg0EndGt : SEG0_VADDR < alignUp16K (SEG0_VADDR + L.seg0Len) := by
+    unfold alignUp16K ANE_PAGE_SIZE_16K; omega
+  have hSeg1EndGt : L.seg1Vaddr < alignUp16K (L.seg1Vaddr + L.seg1MemSz) := by
+    unfold alignUp16K ANE_PAGE_SIZE_16K; omega
+  have hSeg1GeMin : MMAP_MIN_ADDR_16K ≤ L.seg1Vaddr := by
+    have : MMAP_MIN_ADDR_16K = 65536 := rfl
+    have : SEG0_VADDR = 0x400000 := rfl; omega
+  have hNotShort : ¬ (L.seg0Len < 64) := by omega
+  have hPhFits : ¬ (64 + 2 * 56 > L.seg0Len) := by omega
+  have hSeg0Pos : 0 < L.seg0Len := by omega
+  unfold checkElf16KPageSafe
+  rw [hFileSz, hEPhoff, hEPhent, hEPhnum]
+  simp only [hNotShort, hPhFits, show (56 != 56) = false from rfl, show (2 == 0) = false from rfl,
+    show (64 == 0) = false from rfl, Bool.or_false, ↓reduceIte]
+  unfold collectPtLoad16KSpans
+  rw [hPh0.1, hPh0.2.2.1, hPh0.2.2.2.1, hPh0.2.2.2.2.2, hPh0Al]
+  dsimp only
+  simp only [hSeg0Pos, show (1 == 1) = true from rfl, decide_true, Bool.and_true,
+    show PAGE_ALIGN < ANE_PAGE_SIZE_16K ↔ False by decide,
+    show (PAGE_ALIGN % ANE_PAGE_SIZE_16K != 0) = false by decide,
+    show ((PAGE_ALIGN &&& (PAGE_ALIGN - 1)) != 0) = false by decide,
+    show (SEG0_VADDR % ANE_PAGE_SIZE_16K != 0 % ANE_PAGE_SIZE_16K) = false by decide,
+    show (SEG0_VADDR / ANE_PAGE_SIZE_16K) * ANE_PAGE_SIZE_16K = SEG0_VADDR by decide,
+    show SEG0_VADDR < MMAP_MIN_ADDR_16K ↔ False by decide,
+    show ¬ (alignUp16K (SEG0_VADDR + L.seg0Len) ≤ SEG0_VADDR) by omega,
+    decide_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+  unfold collectPtLoad16KSpans
+  rw [hPh1.1, hPh1.2.2.1, hPh1.2.2.2.1, hPh1.2.2.2.2.2, hPh1Al]
+  dsimp only
+  rw [hSeg1Mod16K, hSeg1Start]
+  simp only [hSeg1MemPos, show (1 == 1) = true from rfl, decide_true, Bool.and_true,
+    show PAGE_ALIGN < ANE_PAGE_SIZE_16K ↔ False by decide,
+    show (PAGE_ALIGN % ANE_PAGE_SIZE_16K != 0) = false by decide,
+    show ((PAGE_ALIGN &&& (PAGE_ALIGN - 1)) != 0) = false by decide,
+    show (0 % ANE_PAGE_SIZE_16K) = 0 by decide, bne_self_eq_false,
+    show ¬ (L.seg1Vaddr < MMAP_MIN_ADDR_16K) by omega,
+    show ¬ (alignUp16K (L.seg1Vaddr + L.seg1MemSz) ≤ L.seg1Vaddr) by omega,
+    decide_false, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+  simp only [collectPtLoad16KSpans, List.reverse_cons, List.reverse_nil, List.nil_append,
+    List.cons_append, List.isEmpty_cons, Bool.not_false,
+    allSpansPairwiseDisjoint, List.all_cons, List.all_nil, Bool.and_true,
+    page16KSpansDisjoint, hSeg0EndLe1, decide_true, Bool.true_or]
 
 end Vane.Proofs.Elf.Loader
