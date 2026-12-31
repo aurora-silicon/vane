@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Backend.Common
 import Vane.IR.Passes.ViewSimplify
 import Vane.Backend.LayoutSelect
 import Vane.Backend.MemoryPlan
@@ -26,6 +27,7 @@ open Vane.Backend.ValidateStripDag
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
+open BackendCommon
 
 /-!
 # Spatial H-Strip Splitting End-to-End Tests (`ValidateStripDag` & `FrozenStripE2E`)
@@ -55,37 +57,12 @@ private def mkDagInputs (aneIn : AneProgram) (h : MultiDagAneProgram aneIn) (see
     MultiDagAneInputs aneIn h :=
   fun i => mkU16Tensor (multiDagAneDesc aneIn h).runtimeInputs[i].dims (seed + i.val * 11)
 
-private def mkTy (d : TensorDims) : TensorType :=
-  { shape := #[1, d.c, d.h, d.w], dtype := .fp16 }
-
 private def mkF16Bytes (count seed : Nat) : ByteArray :=
   let pal : Array UInt16 := #[
     0x3c00, 0xbc00, 0x3800, 0xb800, 0x3400, 0xb400,
     0x4000, 0xc000, 0x0000, 0x8000, 0x3e00, 0xbe00
   ]
-  Id.run do
-    let mut out := ByteArray.emptyWithCapacity (2 * count)
-    for i in [:count] do
-      let w := pal.getD ((i * 7 + seed * 3) % pal.size) 0x3c00
-      out := out.push (w &&& 0xff).toUInt8
-      out := out.push ((w >>> 8) &&& 0xff).toUInt8
-    return out
-
-private def expectedDagBytes (aneIn : AneProgram) (h : MultiDagAneProgram aneIn)
-    (hOut : 0 < (multiDagAneOuts aneIn h).size)
-    (xs : MultiDagAneInputs aneIn h) : ByteArray :=
-  let oi : Fin (multiDagAneOuts aneIn h).size := ⟨0, hOut⟩
-  let d := (multiDagAneOuts aneIn h)[oi].dims
-  let surf : Machine.Surface UInt16 := Array.ofFn (n := surfSpan d / 2) fun i =>
-    let b := 2 * i.val
-    let ch := b / surfPlane d
-    let r := b % surfPlane d / surfRow d
-    let xb := b % surfPlane d % surfRow d
-    if hc : ch < d.c ∧ r < d.h ∧ xb / 2 < d.w then
-      some (multiDagAneSem aneIn h xs oi ⟨ch, hc.1⟩ ⟨r, hc.2.1⟩ ⟨xb / 2, hc.2.2⟩)
-    else
-      none
-  bytesOfSurface surf
+  u16ArrayToBytes (Array.ofFn (n := count) fun i => pal.getD ((i.val * 7 + seed * 3) % pal.size) 0x3c00)
 
 /-- Compile `aneIn` with `stripMode`, assert `stripAxis = 2`, `stripCount > 1`,
     `total = stripCount * nodes.size`, and cross-check both `Machine.runProgram` and
@@ -135,15 +112,8 @@ private def checkStripDagEndToEnd (label : String) (aneIn : AneProgram)
   else
     throw s!"{label}: input aneIn does not satisfy MultiDagAneProgram"
 
-private def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) := do
-  let mut env : Env UInt16 := Env.empty
-  for h : i in [:g.inputs.size] do
-    let (vid, _, ty) := g.inputs[i]
-    let some d := parseDims4D? ty.shape
-      | throw s!"mkCoreEnv: input %{vid} does not have positive 4D shape {ty.shape.toList}"
-    let t := mkU16Tensor d (seed + i * 17)
-    env := Env.set env vid (tensorToTensorVal d t)
-  pure env
+private def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) :=
+  mkCoreEnv4D mkU16Tensor g seed
 
 /-- Full CoreIR -> CoreFuse -> LayoutSelect -> compileAneProgram (with H-strip) ->
     verifyHwxTasksWithFootprints -> Machine.runProgram / Machine.runBytes check. -/
@@ -197,24 +167,9 @@ private def checkStripCoreE2E (label : String) (g0 : SSAGraph CoreOp)
   else
     throw s!"{label}: post-pass graph g2 does not satisfy MultiCoreDagGraph"
 
-private def findRegFileOffsetAt (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
-    Except String Nat := do
-  let text ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let tasks ← decodeTaskStream info.target text
-  let some t := tasks[taskIdx]? | throw s!"missing task {taskIdx}"
-  let some w := t.writes.find? (·.byteAddr == regAddr)
-    | throw s!"task {taskIdx}: register {toHex regAddr} not found"
-  pure (info.textSection.offset.toNat + w.payloadOffset)
-
 private def expectStripRejectedWith (label wantSubstr : String)
     (aneIn aneOut : AneProgram) (hwx : ByteArray) (info : HwxInfo) : Except String Unit :=
-  match validateMultiStripDagHwx aneIn aneOut hwx info true with
-  | .ok () => throw s!"{label}: expected rejection containing '{wantSubstr}', but got .ok ()"
-  | .error msg =>
-    if (msg.splitOn wantSubstr).length <= 1 then
-      throw s!"{label}: expected error containing '{wantSubstr}', got '{msg}'"
-    else
-      pure ()
+  expectErrContains label wantSubstr (validateMultiStripDagHwx aneIn aneOut hwx info true)
 
 public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
@@ -225,7 +180,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       let d4 : TensorDims := { c := 4, h := 6, w := 9 }
-      let ty4 := mkTy d4
+      let ty4 := mkTyDims d4
       let peLutProg : AneProgram := {
         graph := {
           target := tgt
@@ -247,7 +202,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
 
       -- C=8, H=7, hOut=3 -> 3 strips: [0,3), [3,6), [6,7)
       let d8 : TensorDims := { c := 8, h := 7, w := 11 }
-      let ty8 := mkTy d8
+      let ty8 := mkTyDims d8
       let c8Prog : AneProgram := {
         graph := {
           target := tgt
@@ -282,17 +237,17 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       let convChainProg : AneProgram := {
         graph := {
           target := tgt
-          inputs := #[(0, "x", mkTy dIn)]
+          inputs := #[(0, "x", mkTyDims dIn)]
           nodes := #[
             { name := "c3x3_dense",
               op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
-              inputs := #[0], outputs := #[(1, mkTy dMid)] },
+              inputs := #[0], outputs := #[(1, mkTyDims dMid)] },
             { name := "c3x3_dw",
               op := .neConv 3 3 1 1 .same .depthwise 6 6 (.fp16 w1) (some b1) (.lut .relu6) none 0 "c1",
-              inputs := #[1], outputs := #[(2, mkTy dMid)] },
+              inputs := #[1], outputs := #[(2, mkTyDims dMid)] },
             { name := "c1x1_proj",
               op := .neConv 1 1 1 1 .same .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
-              inputs := #[2], outputs := #[(3, mkTy dOut)] }
+              inputs := #[2], outputs := #[(3, mkTyDims dOut)] }
           ]
           outputs := #[3]
         }
@@ -311,7 +266,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       let d : TensorDims := { c := 4, h := 8, w := 8 }
-      let ty := mkTy d
+      let ty := mkTyDims d
       let w3 := mkF16Bytes (4 * 4 * 9) 31
       let b3 := mkF16Bytes 4 32
       let w1 := mkF16Bytes (4 * 4 * 1) 33
@@ -365,7 +320,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     -- With 3 simultaneously live intermediate branches (2.25 MiB > 2 MiB L2),
     -- Cascade.cascadePass (.auto) automatically selects H-stripping with stripAxis=2, stripCount>1!
     let dAuto : TensorDims := { c := 48, h := 32, w := 256 }
-    let tyAuto := mkTy dAuto
+    let tyAuto := mkTyDims dAuto
     let autoProg : AneProgram := {
       graph := {
         target := .h17
@@ -393,7 +348,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let mut checks : Array (Unit → Except String Unit) := #[]
     for tgt in #[Target.h16, Target.h17] do
       let d : TensorDims := { c := 4, h := 7, w := 8 }
-      let ty := mkTy d
+      let ty := mkTyDims d
       let w3 := mkF16Bytes (4 * 4 * 9) 61
       let b3 := mkF16Bytes 4 62
       let gCore : SSAGraph CoreOp := {
@@ -416,7 +371,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
         pure ()
 
     -- CoreIR -> StripMode.auto test on H17 (large enough to trigger automatic H-strip)
-    let tyBig := mkTy { c := 48, h := 32, w := 256 }
+    let tyBig := mkTyDims { c := 48, h := 32, w := 256 }
     let gCoreAuto : SSAGraph CoreOp := {
       target := .h17
       inputs := #[(0, "x", tyBig)]
@@ -439,7 +394,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
   -- 6. Negative tamper tests on `validateMultiStripDagHwx`
   tasks := tasks.push (fun () => checkOk "v2-strip-dag negative: validateMultiStripDagHwx rejects corrupted strip padding, input/output strip offsets, non-output targeting outputSurf, and strip metadata mismatch" (do
     let d : TensorDims := { c := 4, h := 9, w := 8 }
-    let ty := mkTy d
+    let ty := mkTyDims d
     let w3 := mkF16Bytes (4 * 4 * 9) 81
     let b3 := mkF16Bytes 4 82
     let prog : AneProgram := {
@@ -460,7 +415,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let (aneOut, cm) ← compileAneProgram prog (.fixed 3) true
 
     -- (a) Corrupted 3x3 strip `pt` padding on interior strip 1 (task 2: flip padTop from 0 to 1, bits [27:22])
-    let convCfgOff ← findRegFileOffsetAt cm.hwx cm.info 2 regConvCfg
+    let convCfgOff ← findTaskRegOffset cm.hwx cm.info 2 regConvCfg
     let origConvCfg ← readU32LE cm.hwx convCfgOff
     let badPtWord := origConvCfg ||| ((1 : UInt32) <<< 22) -- pt[27:22] in convCfgLayout
     let badPtHwx ← putU32LE cm.hwx convCfgOff badPtWord
@@ -468,7 +423,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       prog aneOut badPtHwx cm.info
 
     -- (b) Corrupted 3x3 strip `pt` padding on top strip 0 (task 0: flip padTop from 1 to 0, bits [27:22])
-    let convCfgOff0 ← findRegFileOffsetAt cm.hwx cm.info 0 regConvCfg
+    let convCfgOff0 ← findTaskRegOffset cm.hwx cm.info 0 regConvCfg
     let origConvCfg0 ← readU32LE cm.hwx convCfgOff0
     let badPtWord0 := origConvCfg0 &&& (~~~((0x3f : UInt32) <<< 22))
     let badPtHwx0 ← putU32LE cm.hwx convCfgOff0 badPtWord0
@@ -476,14 +431,14 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       prog aneOut badPtHwx0 cm.info
 
     -- (c) Corrupted input strip base offset on strip 1 (task 2: shift regSrc1BaseLo by +64)
-    let src1Off ← findRegFileOffsetAt cm.hwx cm.info 2 regSrc1BaseLo
+    let src1Off ← findTaskRegOffset cm.hwx cm.info 2 regSrc1BaseLo
     let origSrc1 ← readU32LE cm.hwx src1Off
     let badSrc1Hwx ← putU32LE cm.hwx src1Off (origSrc1 + 64)
     expectStripRejectedWith "corrupted input strip base offset" "source port region mismatch"
       prog aneOut badSrc1Hwx cm.info
 
     -- (d) Corrupted output strip base offset on strip 1 (task 3: shift regResBaseLo by +64)
-    let res1Off ← findRegFileOffsetAt cm.hwx cm.info 3 regResBaseLo
+    let res1Off ← findTaskRegOffset cm.hwx cm.info 3 regResBaseLo
     let origRes1 ← readU32LE cm.hwx res1Off
     let badRes1Hwx ← putU32LE cm.hwx res1Off (origRes1 + 64)
     expectStripRejectedWith "corrupted output strip base offset" "wrong output surface region"
@@ -493,8 +448,8 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     --     BAR 3 scratch result BAR record header + base to output surface BAR slot -> decodes as `.outputSurf`!)
     let progDram : AneProgram := { prog with defaultPlacement := .dram }
     let (aneOutDram, cmDram) ← compileAneProgram progDram (.fixed 3) true
-    let t2ResLoOff ← findRegFileOffsetAt cmDram.hwx cmDram.info 2 regResBaseLo
-    let t3ResLoOff ← findRegFileOffsetAt cmDram.hwx cmDram.info 3 regResBaseLo
+    let t2ResLoOff ← findTaskRegOffset cmDram.hwx cmDram.info 2 regResBaseLo
+    let t3ResLoOff ← findTaskRegOffset cmDram.hwx cmDram.info 3 regResBaseLo
     let t3BarHdr ← readU32LE cmDram.hwx (t3ResLoOff - 4)
     let badNonOutHwx ← putU32LE cmDram.hwx (t2ResLoOff - 4) t3BarHdr
     let badNonOutHwx ← putU32LE badNonOutHwx t2ResLoOff 0
@@ -508,8 +463,8 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       prog { aneOut with stripCount := 2 } cm.hwx cm.info
 
     -- (g) Corrupted strip output height (task 3 `regHin`/`regHout`: bump H by 1)
-    let hinOff3 ← findRegFileOffsetAt cm.hwx cm.info 3 regHin
-    let houtOff3 ← findRegFileOffsetAt cm.hwx cm.info 3 regHout
+    let hinOff3 ← findTaskRegOffset cm.hwx cm.info 3 regHin
+    let houtOff3 ← findTaskRegOffset cm.hwx cm.info 3 regHout
     let origHin3 ← readU32LE cm.hwx hinOff3
     let origHout3 ← readU32LE cm.hwx houtOff3
     let badHeightHwx ← putU32LE cm.hwx hinOff3 (origHin3 + 1)
@@ -576,17 +531,17 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       let conv2dProg : AneProgram := {
         graph := {
           target := tgt
-          inputs := #[(0, "x", mkTy dIn)]
+          inputs := #[(0, "x", mkTyDims dIn)]
           nodes := #[
             { name := "c3x3_dense",
               op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
-              inputs := #[0], outputs := #[(1, mkTy dMid)] },
+              inputs := #[0], outputs := #[(1, mkTyDims dMid)] },
             { name := "c3x3_dw",
               op := .neConv 3 3 1 1 .same .depthwise 6 6 (.fp16 w1) (some b1) (.lut .relu6) none 0 "c1",
-              inputs := #[1], outputs := #[(2, mkTy dMid)] },
+              inputs := #[1], outputs := #[(2, mkTyDims dMid)] },
             { name := "c1x1_proj",
               op := .neConv 1 1 1 1 .same .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
-              inputs := #[2], outputs := #[(3, mkTy dOut)] }
+              inputs := #[2], outputs := #[(3, mkTyDims dOut)] }
           ]
           outputs := #[3]
         }
@@ -599,14 +554,14 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
         let mkConvW (w : Nat) : AneProgram := {
           graph := {
             target := tgt
-            inputs := #[(0, "x", mkTy { c := 4, h := 5, w := w })]
+            inputs := #[(0, "x", mkTyDims { c := 4, h := 5, w := w })]
             nodes := #[
               { name := "c3x3_dense",
                 op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
-                inputs := #[0], outputs := #[(1, mkTy { c := 6, h := 5, w := w })] },
+                inputs := #[0], outputs := #[(1, mkTyDims { c := 6, h := 5, w := w })] },
               { name := "c1x1_proj",
                 op := .neConv 1 1 1 1 .valid .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
-                inputs := #[1], outputs := #[(2, mkTy { c := 4, h := 5, w := w })] }
+                inputs := #[1], outputs := #[(2, mkTyDims { c := 4, h := 5, w := w })] }
             ]
             outputs := #[2]
           }
@@ -621,7 +576,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
 
       -- Residual skip + PE + NE Act + 1x1 output under 2D strip (non-dividing W=80, H=7)
       let dSkip : TensorDims := { c := 4, h := 7, w := 80 }
-      let tySkip := mkTy dSkip
+      let tySkip := mkTyDims dSkip
       let w3s := mkF16Bytes (4 * 4 * 9) 103
       let b3s := mkF16Bytes 4 104
       let w1s := mkF16Bytes (4 * 4 * 1) 105
@@ -667,20 +622,20 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
       let denoise1080 : AneProgram := {
         graph := {
           target := tgt
-          inputs := #[(0, "x", mkTy dIn)]
+          inputs := #[(0, "x", mkTyDims dIn)]
           nodes := #[
             { name := "c0", op := .neConv 1 1 1 1 .same .dense 4 32 (.fp16 w0) (some bMid) .relu none 0 "c0",
-              inputs := #[0], outputs := #[(1, mkTy dMid)] },
+              inputs := #[0], outputs := #[(1, mkTyDims dMid)] },
             { name := "c1", op := .neConv 3 3 1 1 .same .depthwise 32 32 (.fp16 wDw) (some bMid) .relu none 0 "c1",
-              inputs := #[1], outputs := #[(2, mkTy dMid)] },
+              inputs := #[1], outputs := #[(2, mkTyDims dMid)] },
             { name := "c2", op := .neConv 1 1 1 1 .same .dense 32 32 (.fp16 w1x1) (some bMid) .relu none 0 "c2",
-              inputs := #[2], outputs := #[(3, mkTy dMid)] },
+              inputs := #[2], outputs := #[(3, mkTyDims dMid)] },
             { name := "c3", op := .neConv 3 3 1 1 .same .dense 32 32 (.fp16 w3x3) (some bMid) .relu none 0 "c3",
-              inputs := #[3], outputs := #[(4, mkTy dMid)] },
+              inputs := #[3], outputs := #[(4, mkTyDims dMid)] },
             { name := "c4", op := .neConv 3 3 1 1 .same .depthwise 32 32 (.fp16 wDw) (some bMid) .relu none 0 "c4",
-              inputs := #[4], outputs := #[(5, mkTy dMid)] },
+              inputs := #[4], outputs := #[(5, mkTyDims dMid)] },
             { name := "c5", op := .neConv 1 1 1 1 .same .dense 32 16 (.fp16 wOut) (some bOut) .none none 0 "c5",
-              inputs := #[5], outputs := #[(6, mkTy dOut)] }
+              inputs := #[5], outputs := #[(6, mkTyDims dOut)] }
           ]
           outputs := #[6]
         }
@@ -712,14 +667,14 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
     let prog : AneProgram := {
       graph := {
         target := .h17
-        inputs := #[(0, "x", mkTy dIn)]
+        inputs := #[(0, "x", mkTyDims dIn)]
         nodes := #[
           { name := "c0", op := .neConv 3 3 1 1 .same .dense 4 6 (.fp16 w0) (some b0) .relu none 0 "c0",
-            inputs := #[0], outputs := #[(1, mkTy dMid)] },
+            inputs := #[0], outputs := #[(1, mkTyDims dMid)] },
           { name := "c1", op := .neConv 3 3 1 1 .same .depthwise 6 6 (.fp16 w1) (some b1) .relu none 0 "c1",
-            inputs := #[1], outputs := #[(2, mkTy dMid)] },
+            inputs := #[1], outputs := #[(2, mkTyDims dMid)] },
           { name := "c2", op := .neConv 1 1 1 1 .same .dense 6 4 (.fp16 w2) (some b2) .none none 0 "c2",
-            inputs := #[2], outputs := #[(3, mkTy dOut)] }
+            inputs := #[2], outputs := #[(3, mkTyDims dOut)] }
         ]
         outputs := #[3]
       }
@@ -743,27 +698,27 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
         else pure ()
 
     -- (a) Verifier: 2D row bleed on task 2 (w=64 -> rowBytes=128, rowStride=192; shift resBaseLo +128 -> 128+128=256 > 192)
-    let t2ResLoOff ← findRegFileOffsetAt cm.hwx cm.info 2 regResBaseLo
+    let t2ResLoOff ← findTaskRegOffset cm.hwx cm.info 2 regResBaseLo
     let origT2ResLo ← readU32LE cm.hwx t2ResLoOff
     let badRowBleedHwx ← putU32LE cm.hwx t2ResLoOff (origT2ResLo + 128)
     expectVerifyErr "2D surface row bleed" "row bleed" badRowBleedHwx
 
     -- (b) Verifier: 2D plane bleed on task 2 (shrink planeStride to 4*192=768 and shift resBaseLo +192 -> 192+3*192+128=896 > 768)
-    let t2PlaneOff ← findRegFileOffsetAt cm.hwx cm.info 2 regResDmaPlaneStride
+    let t2PlaneOff ← findTaskRegOffset cm.hwx cm.info 2 regResDmaPlaneStride
     let badPlaneHwx ← putU32LE cm.hwx t2PlaneOff (4 * 192)
     let badPlaneHwx ← putU32LE badPlaneHwx t2ResLoOff (origT2ResLo + 192)
     expectVerifyErr "2D surface plane bleed" "plane bleed" badPlaneHwx
 
     -- (c) Verifier: Win > surface width on task 0 (sfw=80; bump Win to 81)
-    let t0WinOff ← findRegFileOffsetAt cm.hwx cm.info 0 regWin
+    let t0WinOff ← findTaskRegOffset cm.hwx cm.info 0 regWin
     let badWinHwx ← putU32LE cm.hwx t0WinOff 81
     expectVerifyErr "Win > surface width" "exceeds bound input surface width" badWinHwx
 
     -- (d) Verifier: cropped L2 readEnd overrun on task 11 (col 1 strip 0 final 1x1 task:
     --     bump src1Base by +64 past producer hi; shift task 11 resStage base out of the way so S5 catches readEnd > a.hi)
-    let t11Src1Off ← findRegFileOffsetAt cm.hwx cm.info 11 regSrc1Base
+    let t11Src1Off ← findTaskRegOffset cm.hwx cm.info 11 regSrc1Base
     let origT11Src1 ← readU32LE cm.hwx t11Src1Off
-    let t11ResStageOff ← findRegFileOffsetAt cm.hwx cm.info 11 regResBase
+    let t11ResStageOff ← findTaskRegOffset cm.hwx cm.info 11 regResBase
     let origT11ResStage ← readU32LE cm.hwx t11ResStageOff
     let badL2OverrunHwx ← putU32LE cm.hwx t11Src1Off (origT11Src1 + 64)
     let badL2OverrunHwx ← putU32LE badL2OverrunHwx t11ResStageOff (origT11ResStage + 256)
@@ -780,7 +735,7 @@ public def runBackendStripDagTests (parallel : Bool := true) : IO (Array TestRes
           pure ()
 
     -- (e) Validator: tampered 2D output column offset on task 11 (shift resBaseLo from +128 to 0 — still valid in-bounds DMA!)
-    let t11ResLoOff ← findRegFileOffsetAt cm.hwx cm.info 11 regResBaseLo
+    let t11ResLoOff ← findTaskRegOffset cm.hwx cm.info 11 regResBaseLo
     let origT11ResLo ← readU32LE cm.hwx t11ResLoOff
     let badColOutHwx ← putU32LE cm.hwx t11ResLoOff (origT11ResLo - 128)
     let badColOutInfo ← validateHwx badColOutHwx

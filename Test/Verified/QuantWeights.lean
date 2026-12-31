@@ -38,95 +38,6 @@ Exercises bit-exact end-to-end `--strict-verified` compilation and execution (`M
 
 namespace VerifiedTests
 
-private def mkF16WordBytes (ws : Array UInt16) : ByteArray :=
-  Id.run do
-    let mut out := ByteArray.emptyWithCapacity (2 * ws.size)
-    for w in ws do
-      out := out.push (w &&& 0xff).toUInt8
-      out := out.push ((w >>> 8) &&& 0xff).toUInt8
-    return out
-
-private def mkIntQuantSpec (fmt : QuantFormat) (cout cin kh kw : Nat)
-    (storedScales : Array UInt16) (scalePexp : Nat := 0)
-    (zeroPoints : Option (Array UInt8) := none) (seed : Nat := 1) : QuantWeightSpec :=
-  let n := cout * cin * kh * kw
-  let codes := Id.run do
-    let mut out := ByteArray.emptyWithCapacity n
-    for i in [:n] do
-      let b : UInt8 := match fmt with
-        | .int8 =>
-          let v : Int := ((i * 19 + seed * 7 + 5) % 21 : Nat) - 10
-          if v < 0 then (256 + v).toNat.toUInt8 else v.toNat.toUInt8
-        | .uint8 => ((i * 17 + seed * 11 + 3) % 25).toUInt8
-        | .int4 =>
-          let v : Int := ((i * 13 + seed * 5 + 2) % 15 : Nat) - 7
-          if v < 0 then (256 + v).toNat.toUInt8 else v.toNat.toUInt8
-        | .uint4 => ((i * 11 + seed * 3 + 1) % 16).toUInt8
-        | .pal _ => 0
-      out := out.push b
-    return out
-  { format := fmt
-    codes := codes
-    scales := storedScales.map fun h => ldexp (f16ToFloat h) (-(scalePexp : Int))
-    scalePexp := scalePexp
-    storedScales := storedScales
-    zeroPoints := zeroPoints
-    palette := #[] }
-
-private def mkPalQuantSpec (bits : Nat) (cout cin kh kw : Nat) (seed : Nat := 1) : QuantWeightSpec :=
-  let numEntries := (1 : Nat) <<< bits
-  let basePal : Array UInt16 := #[
-    0x0000, 0x3800, 0xb800, 0x3c00, 0xbc00, 0x3400, 0xb400, 0x4000,
-    0xc000, 0x3000, 0xb000, 0x3600, 0xb600, 0x0001, 0x8001, 0x3a00
-  ]
-  let pal := Array.ofFn (n := numEntries) fun i =>
-    basePal.getD ((i.val + seed) % basePal.size) 0x3800
-  let n := cout * cin * kh * kw
-  let codes := Id.run do
-    let mut out := ByteArray.emptyWithCapacity n
-    for i in [:n] do
-      out := out.push ((i * 7 + seed * 3 + 1) % numEntries).toUInt8
-    return out
-  { format := .pal bits
-    codes := codes
-    scales := #[]
-    scalePexp := 0
-    storedScales := #[]
-    zeroPoints := none
-    palette := pal }
-
-private def mkQuantConvGraph (tgt : Target) (inTy outTy : TensorType)
-    (kh kw : Nat) (pads : Array Nat) (q : QuantWeightSpec)
-    (bias? : Option (Array UInt16)) (act : ConvActivation := .none) : SSAGraph CoreOp :=
-  let cin := inTy.shape[1]!
-  let cout := outTy.shape[1]!
-  let wShape := #[cout, cin, kh, kw]
-  let baseNodes : Array (IRNode CoreOp) := #[
-    { name := "wq", op := .const (.quant q),
-      inputs := #[], outputs := #[(1, { shape := wShape, dtype := DType.ofQuantFormat q.format })] },
-    { name := "w_deq", op := .dequantize q.format,
-      inputs := #[1], outputs := #[(2, { shape := wShape, dtype := .fp16 })] }
-  ]
-  let (nodes, outId) := match bias? with
-    | none =>
-      (baseNodes.push {
-        name := "qconv", op := .conv kh kw 1 1 pads 1 false act,
-        inputs := #[0, 2], outputs := #[(3, outTy)]
-      }, 3)
-    | some bWords =>
-      let n1 := baseNodes.push {
-        name := "b", op := .const (.fp16 (mkF16WordBytes bWords)),
-        inputs := #[], outputs := #[(3, { shape := #[cout], dtype := .fp16 })]
-      }
-      (n1.push {
-        name := "qconv", op := .conv kh kw 1 1 pads 1 true act,
-        inputs := #[0, 2, 3], outputs := #[(4, outTy)]
-      }, 4)
-  { target := tgt
-    inputs := #[(0, "x", inTy)]
-    nodes := nodes
-    outputs := #[outId] }
-
 public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → TestResult) := #[
   (fun () => checkOk "quant kernel reader: offset, nibble order and zero extension" (do
     let bytes := ByteArray.mk #[0xaa, 0xf8, 0x71]
@@ -430,11 +341,11 @@ public def quantWeightsStrictTasks (parallel : Bool := true) : Array (Unit → T
           nodes := #[
             { name := "w1q", op := .const (.quant q1), inputs := #[], outputs := #[(1, { shape := #[4, 4, 3, 3], dtype := DType.ofQuantFormat .int8 })] },
             { name := "w1d", op := .dequantize .int8, inputs := #[1], outputs := #[(2, { shape := #[4, 4, 3, 3], dtype := .fp16 })] },
-            { name := "b1", op := .const (.fp16 (mkF16WordBytes #[0x3400, 0xb400, 0x3800, 0x0000])), inputs := #[], outputs := #[(3, { shape := #[4], dtype := .fp16 })] },
+            { name := "b1", op := .const (.fp16 (u16ArrayToBytes #[0x3400, 0xb400, 0x3800, 0x0000])), inputs := #[], outputs := #[(3, { shape := #[4], dtype := .fp16 })] },
             { name := "c1", op := .conv 3 3 1 1 #[1, 1, 1, 1] 1 true .relu, inputs := #[0, 2, 3], outputs := #[(4, mkTy 4 4 4)] },
             { name := "w2q", op := .const (.quant q2), inputs := #[], outputs := #[(5, { shape := #[4, 4, 1, 1], dtype := .pal 4 })] },
             { name := "w2d", op := .dequantize (.pal 4), inputs := #[5], outputs := #[(6, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },
-            { name := "b2", op := .const (.fp16 (mkF16WordBytes #[0x3000, 0xb000, 0x3400, 0xb400])), inputs := #[], outputs := #[(7, { shape := #[4], dtype := .fp16 })] },
+            { name := "b2", op := .const (.fp16 (u16ArrayToBytes #[0x3000, 0xb000, 0x3400, 0xb400])), inputs := #[], outputs := #[(7, { shape := #[4], dtype := .fp16 })] },
             { name := "c2", op := .conv 1 1 1 1 #[0, 0, 0, 0] 1 true .none, inputs := #[4, 6, 7], outputs := #[(8, mkTy 4 4 4)] },
             { name := "w3q", op := .const (.quant q3), inputs := #[], outputs := #[(9, { shape := #[4, 4, 1, 1], dtype := DType.ofQuantFormat .int4 })] },
             { name := "w3d", op := .dequantize .int4, inputs := #[9], outputs := #[(10, { shape := #[4, 4, 1, 1], dtype := .fp16 })] },

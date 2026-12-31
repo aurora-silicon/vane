@@ -20,23 +20,8 @@ open Vane.Backend.SyncAndEmit
 
 namespace VerifyOrderingHardeningTests
 
-private def expectErrContains {α : Type} (label : String) (needles : List String)
-    (res : Except String α) : Except String Unit :=
-  match res with
-  | .ok _ => throw s!"{label}: expected error containing {repr needles}, but succeeded"
-  | .error msg => do
-    for needle in needles do
-      if (msg.splitOn needle).length <= 1 then
-        throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
-    pure ()
-
-private def mkF16Bytes (count : Nat) (word : UInt16) : ByteArray := Id.run do
-  let lo : UInt8 := (word &&& 0xff).toUInt8
-  let hi : UInt8 := (word >>> 8).toUInt8
-  let mut out := ByteArray.emptyWithCapacity (count * 2)
-  for _ in [:count] do
-    out := out.push lo |>.push hi
-  return out
+private def mkConstF16Bytes (count : Nat) (word : UInt16) : ByteArray :=
+  u16ArrayToBytes (Array.replicate count word)
 
 private def mkSrcDepWord (name : String) (code taskId depDist depKind : UInt32) : Except String UInt32 :=
   encodeWord (srcDepMultiLayout name) #[
@@ -44,10 +29,10 @@ private def mkSrcDepWord (name : String) (code taskId depDist depKind : UInt32) 
   ]
 
 private def mkConv1x1Op (cin cout : Nat) : AneOp :=
-  .neConv 1 1 1 1 .same .dense cin cout (.fp16 (mkF16Bytes (cout * cin) 0x3800)) none .none
+  .neConv 1 1 1 1 .same .dense cin cout (.fp16 (mkConstF16Bytes (cout * cin) 0x3800)) none .none
 
 private def mkConv3x3Op (cin cout : Nat) : AneOp :=
-  .neConv 3 3 1 1 .same .dense cin cout (.fp16 (mkF16Bytes (cout * cin * 9) 0x3400)) none .none
+  .neConv 3 3 1 1 .same .dense cin cout (.fp16 (mkConstF16Bytes (cout * cin * 9) 0x3400)) none .none
 
 private def mkReluCopyOp : AneOp :=
   .neAct (.act .relu) none 0
@@ -273,22 +258,22 @@ private def checkNonAdjNePeNe (target : Target) (label : String)
     pure (h6, badInfo)
   -- Neg 1a: w5 + depKind=2, depDist=1 (exact old buggy compiler output) MUST be rejected
   let (badHwx1, badInfo1) ← mkBad 2 1
-  expectErrContains s!"{label} neg dk=2/d=1 ({target.name})"
+  expectErrContainsAll s!"{label} neg dk=2/d=1 ({target.name})"
     ["S5 DRAM hazard", "[srcReadNE]"]
     (verifyHwxTasks badHwx1 badInfo1 (requireKnownTask := true))
   -- Neg 1b: w5 + depKind=1, depDist=1 (measured 14/60 H16, 0/60 H17 failure) MUST be rejected
   let (badHwx2, badInfo2) ← mkBad 1 1
-  expectErrContains s!"{label} neg dk=1/d=1 ({target.name})"
+  expectErrContainsAll s!"{label} neg dk=1/d=1 ({target.name})"
     ["S5 DRAM hazard", "[srcReadNE]"]
     (verifyHwxTasks badHwx2 badInfo2 (requireKnownTask := true))
   -- Neg 1c: w5 + depKind=1, depDist=0 WITHOUT T1 waiting on T0 (broken hbEq 0 1) MUST be rejected
   let (badHwx3, badInfo3) ← mkBad 1 0
-  expectErrContains s!"{label} neg dk=1/d=0 no-T1-wait ({target.name})"
+  expectErrContainsAll s!"{label} neg dk=1/d=0 no-T1-wait ({target.name})"
     ["S5 DRAM hazard", "[srcReadNE]"]
     (verifyHwxTasks badHwx3 badInfo3 (requireKnownTask := true))
   -- Neg 1d: w5 + depKind=2, depDist=0 EVEN WITH T1 waiting on T0 MUST be rejected
   let (badHwx4, badInfo4) ← mkBad 2 0 (clearT1Wait := false)
-  expectErrContains s!"{label} neg dk=2/d=0 with-T1-wait ({target.name})"
+  expectErrContainsAll s!"{label} neg dk=2/d=0 with-T1-wait ({target.name})"
     ["S5 DRAM hazard", "[srcReadNE]"]
     (verifyHwxTasks badHwx4 badInfo4 (requireKnownTask := true))
   pure ()
@@ -319,7 +304,7 @@ private def checkAdjNeSrc1Barrier (target : Target) (label : String) (prog : Ane
   -- Neg 2a: In-place tamper to depKind=2, depDist=0 (keeping w5) rejected
   let hBadInPlace ← putU32LE cm.hwx fC1Dep wBadDep
   let infoBadInPlace ← validateHwx hBadInPlace
-  expectErrContains s!"{label} neg in-place dk=2/d=0 ({target.name})"
+  expectErrContainsAll s!"{label} neg in-place dk=2/d=0 ({target.name})"
     ["S5"]
     (verifyHwxTasks hBadInPlace infoBadInPlace (requireKnownTask := true))
   -- Neg 2b: Shift Task 1 L2 src1Base disjoint to isolate DRAM [srcReadNE] check on depKind=2, depDist=0
@@ -327,7 +312,7 @@ private def checkAdjNeSrc1Barrier (target : Target) (label : String) (prog : Ane
   let l2Shift : UInt32 := (max 0x40000 (alignUp t0L2Hi 0x10000)).toUInt32
   let hBadDram ← putU32LE hBadInPlace fC1S1 (wC1S1 + l2Shift)
   let infoBadDram ← validateHwx hBadDram
-  expectErrContains s!"{label} neg isolated DRAM dk=2/d=0 ({target.name})"
+  expectErrContainsAll s!"{label} neg isolated DRAM dk=2/d=0 ({target.name})"
     ["S5 DRAM hazard", "[srcReadNE]"]
     (verifyHwxTasks hBadDram infoBadDram (requireKnownTask := true))
   -- Pos 2c: Restoring depKind=1, depDist=0 on the isolated-L2 binary is ACCEPTED
@@ -364,14 +349,14 @@ private def checkNeNeL2Ordering (target : Target) (pairLabel : String) (op0 op1 
   let wBarePoNe : UInt32 := (wCfg1 &&& (~~~(cfgBitWaitNe5 ||| cfgBitHandoffNe)))
   let hBadPoNe ← putU32LE cm.hwx fCfg1 wBarePoNe
   let infoBadPoNe ← validateHwx hBadPoNe
-  expectErrContains s!"ne-ne L2 {pairLabel} bare poNe 0x100 ({target.name})"
+  expectErrContainsAll s!"ne-ne L2 {pairLabel} bare poNe 0x100 ({target.name})"
     ["S5 L2 hazard"]
     (verifyHwxTasks hBadPoNe infoBadPoNe (requireKnownTask := true))
   -- Neg 3b: 0x4104 = 0x104 (handoffNe bit 2 only, no wNe5) MUST be rejected
   let wHandoffOnly : UInt32 := wBarePoNe ||| cfgBitHandoffNe
   let hBadHo ← putU32LE cm.hwx fCfg1 wHandoffOnly
   let infoBadHo ← validateHwx hBadHo
-  expectErrContains s!"ne-ne L2 {pairLabel} handoffNe 0x104 ({target.name})"
+  expectErrContainsAll s!"ne-ne L2 {pairLabel} handoffNe 0x104 ({target.name})"
     ["S5 L2 hazard"]
     (verifyHwxTasks hBadHo infoBadHo (requireKnownTask := true))
   -- Pos 3c: 0x4104 = 0x120 (wNe5 bit 5) MUST be accepted

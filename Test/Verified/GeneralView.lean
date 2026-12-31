@@ -44,14 +44,6 @@ Exercises:
 
 namespace VerifiedTests
 
-private def f16WordsToBytesGV (ws : Array UInt16) : ByteArray :=
-  Id.run do
-    let mut out := ByteArray.emptyWithCapacity (2 * ws.size)
-    for w in ws do
-      out := out.push (w &&& 0xff).toUInt8
-      out := out.push ((w >>> 8) &&& 0xff).toUInt8
-    return out
-
 private def mkQ15SafeWords (count seed : Nat) : Array UInt16 :=
   let pal : Array UInt16 := #[
     0x3c00, 0xbc00, 0x3800, 0xb800, 0x4000, 0xc000,
@@ -268,7 +260,7 @@ private def checkWideMaterializedConst (parallel : Bool) : Except String Unit :=
         target := tgt
         inputs := #[(0, "x", mkTy 2 2 160)]
         nodes := #[
-          { name := "c160", op := .const (.fp16 (f16WordsToBytesGV ws)),
+          { name := "c160", op := .const (.fp16 (u16ArrayToBytes ws)),
             inputs := #[], outputs := #[(1, { shape := #[1, 2, 2, 160], dtype := .fp16 })] },
           { name := "add160", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 2 2 160)] }
         ]
@@ -284,7 +276,7 @@ private def checkWideMaterializedConst (parallel : Bool) : Except String Unit :=
         target := tgt
         inputs := #[(0, "x", mkTy 2 2 192)]
         nodes := #[
-          { name := "c192", op := .const (.fp16 (f16WordsToBytesGV ws)),
+          { name := "c192", op := .const (.fp16 (u16ArrayToBytes ws)),
             inputs := #[], outputs := #[(1, { shape := #[192], dtype := .fp16 })] },
           { name := "mul192", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(2, mkTy 2 2 192)] }
         ]
@@ -300,7 +292,7 @@ private def checkWideMaterializedConst (parallel : Bool) : Except String Unit :=
         target := tgt
         inputs := #[(0, "x", mkTy 2 1 256)]
         nodes := #[
-          { name := "c256", op := .const (.fp16 (f16WordsToBytesGV ws)),
+          { name := "c256", op := .const (.fp16 (u16ArrayToBytes ws)),
             inputs := #[], outputs := #[(1, { shape := #[1, 2, 1, 256], dtype := .fp16 })] },
           { name := "add256", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 2 1 256)] },
           { name := "div256", op := .elemBinary .div, inputs := #[2, 1], outputs := #[(3, mkTy 2 1 256)] }
@@ -317,7 +309,7 @@ private def checkWideMaterializedConst (parallel : Bool) : Except String Unit :=
         target := tgt
         inputs := #[(0, "x", mkTy 2 2 140)]
         nodes := #[
-          { name := "c140", op := .const (.fp16 (f16WordsToBytesGV ws140)),
+          { name := "c140", op := .const (.fp16 (u16ArrayToBytes ws140)),
             inputs := #[], outputs := #[(1, { shape := #[1, 2, 2, 140], dtype := .fp16 })] },
           { name := "add140", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 2 2 140)] }
         ]
@@ -329,7 +321,7 @@ private def checkWideMaterializedConst (parallel : Bool) : Except String Unit :=
         target := tgt
         inputs := #[(0, "x", mkTy 2 1 135)]
         nodes := #[
-          { name := "c135", op := .const (.fp16 (f16WordsToBytesGV ws135)),
+          { name := "c135", op := .const (.fp16 (u16ArrayToBytes ws135)),
             inputs := #[], outputs := #[(1, { shape := #[135], dtype := .fp16 })] },
           { name := "mul135", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(2, mkTy 2 1 135)] }
         ]

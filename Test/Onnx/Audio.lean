@@ -2,7 +2,8 @@ module
 
 public import Test.Harness
 import Test.Onnx.Common
-import Vane.Spec.FrozenE2E
+import Vane.Spec.FrozenUnifiedChain
+import Vane.Frontend.Lower
 
 open Vane.TaskStream
 open Vane.Hwx
@@ -41,64 +42,12 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 
 namespace OnnxAudioTests
 
--- ============================================================================
--- Local Zero-Float Memoized Extended Spec Driver & 0-ULP Checker
--- ============================================================================
-
-private def materializeTensorValAudio (tv : TensorVal UInt16) : TensorVal UInt16 :=
-  let arr := Array.ofFn (n := shapeProd tv.shape) tv.data
-  { shape := tv.shape
-    data := fun idx => arr[idx.val]'(by simp [arr]) }
-
-private def materializeEnvPrefixAudio : Nat → OnnxValEnv → OnnxValEnv
-  | 0, env => env
-  | n + 1, (nm, tv) :: rest => (nm, materializeTensorValAudio tv) :: materializeEnvPrefixAudio n rest
-  | _ + 1, [] => []
-
-private def evalOnnxBytesExtendedMemoized (rawOnnx : ByteArray)
-    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
-  let model ← parseOnnx rawOnnx
-  let opset ← extractDefaultOnnxOpset model.opsetImports.toList
-  let g := model.graph
-  let (fp16Inits, int64Inits, quantInits, f32Inits) ← extractOnnxAllInitSpecsWithF32 g
-  let inSpecs ← extractOnnxInputSpecs g
-  if g.outputs.isEmpty then
-    throw "evalOnnxBytesExtendedMemoized: ONNX graph has 0 outputs"
-  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
-  let mut st : OnnxEvalState := {
-    fp16Inits := fp16Inits.toList
-    quantInits := quantInits
-    int64Inits := int64Inits
-    f32Inits := f32Inits
-    deqEnv := []
-    env := buildOnnxInitEnv fp16Inits.toList envIn
-  }
-  for nd in g.nodes do
-    let prevLen := st.env.length
-    let st' ← evalOnnxNodeExtended opset st nd
-    let envM :=
-      if st'.env.length > prevLen then
-        materializeEnvPrefixAudio (st'.env.length - prevLen) st'.env
-      else
-        st'.env
-    st := { st' with env := envM }
-  let outs ← collectOnnxOutputs st.env g.outputs.toList
-  pure outs.toArray
-
 private def checkOnnxAudio0Ulp (label : String) (rawOnnx : ByteArray)
     (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
     (outShape : List Nat)
     (opts : CompileOnnxOpts := {})
-    (maxStages? : Option Nat := none) (maxTasks? : Option Nat := none) : Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outD ← dimsOfShape! label outShape
-  let wantSurfs ← evalOnnxBytesExtendedMemoized rawOnnx inSurfs
-  if wantSurfs.size != 1 then
-    throw s!"{label}: expected 1 output from evalOnnxBytesExtendedMemoized, got {wantSurfs.size}"
-  let want := wantSurfs[0]!
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
+    (maxStages? : Option Nat := none) (maxTasks? : Option Nat := none) : Except String Unit :=
+  checkOnnxExtended0UlpMulti label rawOnnx inShapes inSurfs #[outShape] opts fun tgt chain _ => do
     let nSteps := unifiedChainStepCount chain
     if nSteps == 0 then
       throw s!"{label}/{tgt.name}: empty chain (0 stages)"
@@ -114,18 +63,6 @@ private def checkOnnxAudio0Ulp (label : String) (rawOnnx : ByteArray)
     if let some mt := maxTasks? then
       if totalTasks > mt then
         throw s!"{label}/{tgt.name}: task count {totalTasks} exceeds budget {mt}"
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != 1 then
-      throw s!"{label}/{tgt.name}: expected 1 output from runUnifiedChainConcurrentOnnx, got {gotSurfs.size}"
-    let got := gotSurfs[0]!
-    for hCh : ch in [:outD.c] do
-      for hR : r in [:outD.h] do
-        for hCol : col in [:outD.w] do
-          let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-          if gv != wv then
-            throw s!"{label}/{tgt.name}: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
 
 private def checkOnnxAudioCompileBudget (label : String) (rawOnnx : ByteArray)
     (maxStages : Nat) (maxTasks : Nat) (opts : CompileOnnxOpts := {}) : Except String Unit := do
@@ -144,13 +81,8 @@ private def checkOnnxAudioCompileBudget (label : String) (rawOnnx : ByteArray)
       throw s!"{label}/{tgt.name}: task count {totalTasks} exceeds budget {maxTasks}"
 
 private def expectAudioReject (label : String) (rawOnnx : ByteArray)
-    (inSurfs : Array (Machine.Surface UInt16)) (detail : String) : Except String Unit := do
-  match compileOnnxBytes rawOnnx { target := .h17 } with
-  | .ok _ => throw s!"{label}: expected compileOnnxBytes to reject {detail}"
-  | .error _ => pure ()
-  match evalOnnxBytesExtendedMemoized rawOnnx inSurfs with
-  | .ok _ => throw s!"{label}: expected evalOnnxBytesExtendedMemoized to reject {detail}"
-  | .error _ => pure ()
+    (inSurfs : Array (Machine.Surface UInt16)) (detail : String) : Except String Unit :=
+  expectOnnxExtendedReject label rawOnnx inSurfs detail
 
 -- ============================================================================
 -- 1. Sin & Cos (4D/3D/2D across 0, ±π/2, ±π, ±4π, ±8π + Snake1d pattern)

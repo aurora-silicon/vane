@@ -19,16 +19,6 @@ open Vane.Backend.SyncAndEmit
 
 namespace MultiBatchL2SyncTests
 
-private def expectErrContains {α : Type} (label : String) (needles : List String)
-    (res : Except String α) : Except String Unit :=
-  match res with
-  | .ok _ => throw s!"{label}: expected error containing {repr needles}, but succeeded"
-  | .error msg => do
-    for needle in needles do
-      if (msg.splitOn needle).length <= 1 then
-        throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
-    pure ()
-
 private def mkTwoTaskL2Program (target : Target) (inSh midSh outSh : Shape4D)
     (op0 op1 : AneOp) : AneProgram := {
   graph := {
@@ -90,14 +80,14 @@ private def checkNegativeMultiBatchL2Tamper (target : Target) : Except String Un
   let badCfgWithHandoff : UInt32 := (origCfg &&& (~~~(0x00400000 : UInt32))) ||| (0x00000008 : UInt32)
   let hwxBad1 ← putU32LE cm.hwx off badCfgWithHandoff
   let infoBad1 ← validateHwx hwxBad1
-  expectErrContains s!"neg tamper handoff-only ({target.name})"
+  expectErrContainsAll s!"neg tamper handoff-only ({target.name})"
     ["S5 L2 hazard", "[multiBatchL2]"]
     (verifyHwxTasksWithFootprints hwxBad1 infoBad1 (requireKnownTask := true))
   -- Also clear both bit 22 and bit 3 (relying on same-engine poPe / hbl alone)
   let badCfgBare : UInt32 := origCfg &&& (~~~((0x00400000 : UInt32) ||| (0x00000008 : UInt32)))
   let hwxBad2 ← putU32LE cm.hwx off badCfgBare
   let infoBad2 ← validateHwx hwxBad2
-  expectErrContains s!"neg tamper bare poPe ({target.name})"
+  expectErrContainsAll s!"neg tamper bare poPe ({target.name})"
     ["S5 L2 hazard", "[multiBatchL2]"]
     (verifyHwxTasksWithFootprints hwxBad2 infoBad2 (requireKnownTask := true))
   pure ()

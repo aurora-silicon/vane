@@ -7,7 +7,7 @@ import Vane.Backend.MemoryPlan.TilePlan
 import Vane.Backend.SyncAndEmit.Sync
 
 -- ============================================================================
--- Milestone C3: Compiler-to-Verifier Soundness Witnesses
+-- Compiler-to-Verifier Soundness Witness Tests
 -- ============================================================================
 
 namespace SoundnessWitnessesTests

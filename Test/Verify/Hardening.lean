@@ -1,12 +1,12 @@
 module
 
 public import Test.Harness
+import Test.Verify.Common
 
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
 open Vane.Hwx
-open Vane.Sections
 open Vane.Register
 open Vane.Tiling
 open Vane.Program
@@ -17,6 +17,7 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
+open VerifyCommon
 
 -- ===========================================================================
 -- Audit PR 1: TCB Hardening Tests (S-01, S-02, Duplicate Writes, S-07, S-08)
@@ -24,131 +25,21 @@ open Vane.Matmul
 
 namespace VerifyHardeningTests
 
-/-- Reconstruct a `SurfaceSpec` from a validated HWX surface. -/
-private def surfaceSpecOf (s : ValidatedSurface) : SurfaceSpec := {
-  shortName := s.shortName
-  symbolName := s.symbolName
-  direction := s.direction
-  n := s.n
-  channels := s.channels
-  height := s.height
-  width := s.width
-  rowStride := s.rowStride
-  planeStride := s.planeStride
-  batchStride := s.batchStride
-  sectionSize := some s.sect.size
-  allocSize := some s.vmSize
-}
-
-/-- Re-emit an HWX binary after transforming one task's register writes, appending extra raw
-    `RegRecord`s (for duplicate-write testing), and/or attaching extra Mach-O `__KERN_0`
-    relocations on specified `(taskIdx, regAddr)` sites. Validates the container via `validateHwx`
-    and then invokes `verifyHwxTasksWithFootprints` so any rejection comes from `Vane.Verify`. -/
-private def rebuildAndVerifyHwx
-    (hwx : ByteArray) (info : HwxInfo)
-    (targetTaskIdx : Nat := 0)
-    (transformWrites : Array DecodedWrite → Array DecodedWrite := id)
-    (extraRecs : Array RegRecord := #[])
-    (extraRelocRegs : Array (Nat × Nat) := #[])
-    (kernelOverride : Option ByteArray := none)
-    (ensureKernel : Bool := false) : Except String (TaskVerifySummary × Array VerifiedTaskFootprint) := do
-  let textBytes ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let decodedTasks ← decodeTaskStream info.target textBytes
-  let constBytes ← readSlice hwx info.constSection.offset.toNat info.constSection.size.toNat
-  let kernelBytes? : Option ByteArray ←
-    match kernelOverride with
-    | some kb => pure (some kb)
-    | none =>
-      match info.kernelSection with
-      | some kSec => some <$> readSlice hwx kSec.offset.toNat kSec.size.toNat
-      | none => pure (if ensureKernel then some (zeroBytes 64) else none)
-  let scratchSpec? : Option ScratchSpec :=
-    match info.scratchSection, info.scratchUsable with
-    | some sc, some usable => some { size := sc.size, usable := usable }
-    | _, _ => none
-
-  let mut outTasks : Array Task := #[]
-  let mut relocTargets : Array (Nat × Nat × Nat) := #[]
-
-  for ti in [:decodedTasks.size] do
-    let dt := decodedTasks[ti]!
-    let ws := if ti == targetTaskIdx then transformWrites dt.writes else dt.writes
-    let mut recs : Array RegRecord := #[]
-    let mut i := 0
-    while i < ws.size do
-      let w := ws[i]!
-      let rIdx := recs.size
-      let origReloc0 := info.relocPatchOffsets.contains w.payloadOffset.toUInt32
-      let extraReloc0 := extraRelocRegs.contains (ti, w.byteAddr)
-      if origReloc0 || extraReloc0 then
-        relocTargets := relocTargets.push (ti, rIdx, 0)
-      match w.barSlot with
-      | none =>
-        recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 none #[w.value])
-        i := i + 1
-      | some slot =>
-        if slot != barSlotConfigZero &&
-           i + 1 < ws.size &&
-           ws[i + 1]!.barSlot == some slot &&
-           ws[i + 1]!.byteAddr == w.byteAddr + 4 then
-          let w1 := ws[i + 1]!
-          if info.relocPatchOffsets.contains w1.payloadOffset.toUInt32 ||
-             extraRelocRegs.contains (ti, w1.byteAddr) then
-            relocTargets := relocTargets.push (ti, rIdx, 1)
-          recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 (some slot) #[w.value, w1.value])
-          i := i + 2
-        else
-          recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 (some slot) #[w.value])
-          i := i + 1
-    if ti == targetTaskIdx then
-      recs := recs ++ extraRecs
-    let totalWords := dt.header.size + recordWordsCount recs
-    let h0 ← encodeWord taskHeader0Layout #[("taskId", dt.taskIndex.toUInt32), ("taskWords", totalWords.toUInt32)]
-    let hdr := dt.header.set! 0 h0
-    outTasks := outTasks.push { header := hdr, records := recs }
-
-  let stream : TaskStream := {
-    prologue := info.target.profile.defaultPrologue
-    tasks := outTasks
-    trailingZeroBlocks := 0
-  }
-  let encStream ← encodeTaskStream info.target stream
-  let mut relocs : Array RelocationSpec := #[]
-  for (ti, ri, pi) in relocTargets do
-    let some (_, _, _, patchOff) :=
-      encStream.payloadSites.find? (fun (tIdx, rIdx, pIdx, _) => tIdx == ti && rIdx == ri && pIdx == pi)
-      | throw s!"rebuildAndVerifyHwx: missing payload site ({ti}, {ri}, {pi})"
-    let patchOffU32 ← natToU32Checked patchOff "rebuildAndVerifyHwx patchOffset"
-    if !relocs.any (fun r => r.patchOffset == patchOffU32) then
-      relocs := relocs.push { patchOffset := patchOffU32 }
-
-  let prog : HwxProgram := {
-    target := info.target
-    surfaces := info.surfaces.map surfaceSpecOf
-    constants := constBytes
-    kernel := kernelBytes?
-    scratch := scratchSpec?
-    taskStream := stream
-    relocations := relocs
-    ident := info.ident
-  }
-  let newHwx ← emitHwx prog
-  let newInfo ← validateHwx newHwx
-  verifyHwxTasksWithFootprints newHwx newInfo (requireKnownTask := true)
-
 /-- Attach a spurious BAR slot onto a plain register `regAddr` in task `taskIdx`. -/
 private def tamperSpuriousBarSlot
     (hwx : ByteArray) (info : HwxInfo) (regAddr : Nat)
     (slot : UInt8 := barSlotConfigZero) (taskIdx : Nat := 0) :
     Except String (TaskVerifySummary × Array VerifiedTaskFootprint) :=
-  rebuildAndVerifyHwx hwx info taskIdx fun ws =>
-    ws.map fun w => if w.byteAddr == regAddr then { w with barSlot := some slot } else w
+  rebuildAndVerifyHwxFp hwx info taskIdx
+    (transformWrites := fun ws =>
+      pure (ws.map fun w => if w.byteAddr == regAddr then { w with barSlot := some slot } else w))
 
 /-- Append a trailing duplicate plain write to `regAddr` in task `taskIdx`. -/
 private def tamperDuplicateWrite
     (hwx : ByteArray) (info : HwxInfo) (regAddr : Nat) (val : UInt32) (taskIdx : Nat := 0) :
     Except String (TaskVerifySummary × Array VerifiedTaskFootprint) :=
-  rebuildAndVerifyHwx hwx info taskIdx id #[.sequential (regAddr / 4).toUInt16 none #[val]]
+  rebuildAndVerifyHwxFp hwx info taskIdx
+    (extraRecs := #[.sequential (regAddr / 4).toUInt16 none #[val]])
 
 public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestResult) := do
   -- Shared clean fixtures across all 9 task kinds
@@ -253,43 +144,43 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
   -- 1. S-01: Universal Exact-Set Mach-O __KERN_0 Relocation Checks
   -- =========================================================================
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on neConv src1BaseLo rejected" (
-    rebuildAndVerifyHwx baseConv.hwx baseConv.info (extraRelocRegs := #[(0, regSrc1BaseLo)])
+    rebuildAndVerifyHwxFp baseConv.hwx baseConv.info (extraRelocRegs := #[(0, regSrc1BaseLo)])
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on neConv kernelBaseHi rejected" (
-    rebuildAndVerifyHwx baseConv.hwx baseConv.info (extraRelocRegs := #[(0, regKernelBaseHi)])
+    rebuildAndVerifyHwxFp baseConv.hwx baseConv.info (extraRelocRegs := #[(0, regKernelBaseHi)])
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on neAct LUT src1BaseLo rejected" (
-    rebuildAndVerifyHwx baseNeActLut.hwx baseNeActLut.info (extraRelocRegs := #[(0, regSrc1BaseLo)])
+    rebuildAndVerifyHwxFp baseNeActLut.hwx baseNeActLut.info (extraRelocRegs := #[(0, regSrc1BaseLo)])
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on non-LUT neAct in conv->relu rejected" (
-    rebuildAndVerifyHwx baseConvRelu.hwx baseConvRelu.info (extraRelocRegs := #[(1, regSrc1BaseLo)])
+    rebuildAndVerifyHwxFp baseConvRelu.hwx baseConvRelu.info (extraRelocRegs := #[(1, regSrc1BaseLo)])
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on peOp src1BaseLo rejected" (
-    rebuildAndVerifyHwx basePe1.hwx basePe1.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
+    rebuildAndVerifyHwxFp basePe1.hwx basePe1.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on neView src1BaseLo rejected" (
-    rebuildAndVerifyHwx baseNeView.hwx baseNeView.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
+    rebuildAndVerifyHwxFp baseNeView.hwx baseNeView.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on pePool src1BaseLo rejected" (
-    rebuildAndVerifyHwx basePePool.hwx basePePool.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
+    rebuildAndVerifyHwxFp basePePool.hwx basePePool.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on peReduce src1BaseLo rejected" (
-    rebuildAndVerifyHwx basePeReduce.hwx basePeReduce.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
+    rebuildAndVerifyHwxFp basePeReduce.hwx basePeReduce.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on nePool src1BaseLo rejected" (
-    rebuildAndVerifyHwx baseNePool.hwx baseNePool.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
+    rebuildAndVerifyHwxFp baseNePool.hwx baseNePool.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: spurious __KERN_0 reloc on neChannelReduce src1BaseLo rejected" (
-    rebuildAndVerifyHwx baseNeChanRed.hwx baseNeChanRed.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
+    rebuildAndVerifyHwxFp baseNeChanRed.hwx baseNeChanRed.info (extraRelocRegs := #[(0, regSrc1BaseLo)]) (ensureKernel := true)
   ) "Mach-O __KERN_0 relocation")
 
   tasks := tasks.push (fun () => checkErr "hardening S-01 neg: dangling whole-program __KERN_0 reloc rejected by vCheckProgramRelocs" (do
@@ -382,8 +273,9 @@ public def runVerifyHardeningTests (parallel : Bool := true) : IO (Array TestRes
     let some kSec := baseConv.info.kernelSection | throw "missing __KERN_0"
     let origK ← readSlice baseConv.hwx kSec.offset.toNat kSec.size.toNat
     let paddedK := origK ++ zeroBytes 64
-    rebuildAndVerifyHwx baseConv.hwx baseConv.info 0
-      (fun ws => ws.map fun w => if w.byteAddr == regKernelBaseLo then { w with value := 32 } else w)
+    rebuildAndVerifyHwxFp baseConv.hwx baseConv.info 0
+      (transformWrites := fun ws =>
+        pure (ws.map fun w => if w.byteAddr == regKernelBaseLo then { w with value := 32 } else w))
       (kernelOverride := some paddedK)
   ) "not 64-byte aligned")
 

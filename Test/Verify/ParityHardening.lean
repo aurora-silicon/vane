@@ -1,12 +1,12 @@
 module
 
 public import Test.Harness
+import Test.Verify.Common
 
 open Vane.Binary
 open Vane.Float16
 open Vane.TaskStream
 open Vane.Hwx
-open Vane.Sections
 open Vane.Register
 open Vane.Tiling
 open Vane.Program
@@ -17,6 +17,7 @@ open Vane.Pool
 open Vane.Conv
 open Vane.View
 open Vane.Matmul
+open VerifyCommon
 
 -- ===========================================================================
 -- Verify.lean vs Machine.lean Parity Hardening
@@ -24,121 +25,18 @@ open Vane.Matmul
 
 namespace VerifyParityHardeningTests
 
-/-- Reconstruct a `SurfaceSpec` from a validated HWX surface. -/
-private def surfaceSpecOf (s : ValidatedSurface) : SurfaceSpec := {
-  shortName := s.shortName
-  symbolName := s.symbolName
-  direction := s.direction
-  n := s.n
-  channels := s.channels
-  height := s.height
-  width := s.width
-  rowStride := s.rowStride
-  planeStride := s.planeStride
-  batchStride := s.batchStride
-  sectionSize := some s.sect.size
-  allocSize := some s.vmSize
-}
-
-/-- Re-emit an HWX binary after transforming one task's header, register writes, and/or
-    appending extra raw `RegRecord`s, preserving Mach-O `__KERN_0` relocations. -/
-private def rebuildAndVerifyHwx
-    (hwx : ByteArray) (info : HwxInfo)
-    (targetTaskIdx : Nat := 0)
-    (transformHeader : Array UInt32 → Except String (Array UInt32) := pure)
-    (transformWrites : Array DecodedWrite → Except String (Array DecodedWrite) := pure)
-    (extraRecs : Array RegRecord := #[]) :
-    Except String (TaskVerifySummary × Array VerifiedTaskFootprint) := do
-  let textBytes ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let decodedTasks ← decodeTaskStream info.target textBytes
-  let constBytes ← readSlice hwx info.constSection.offset.toNat info.constSection.size.toNat
-  let kernelBytes? : Option ByteArray ←
-    match info.kernelSection with
-    | some kSec => some <$> readSlice hwx kSec.offset.toNat kSec.size.toNat
-    | none => pure none
-  let scratchSpec? : Option ScratchSpec :=
-    match info.scratchSection, info.scratchUsable with
-    | some sc, some usable => some { size := sc.size, usable := usable }
-    | _, _ => none
-
-  let mut outTasks : Array Task := #[]
-  let mut relocTargets : Array (Nat × Nat × Nat) := #[]
-
-  for ti in [:decodedTasks.size] do
-    let dt := decodedTasks[ti]!
-    let ws ← if ti == targetTaskIdx then transformWrites dt.writes else pure dt.writes
-    let mut recs : Array RegRecord := #[]
-    let mut i := 0
-    while i < ws.size do
-      let w := ws[i]!
-      let rIdx := recs.size
-      if info.relocPatchOffsets.contains w.payloadOffset.toUInt32 then
-        relocTargets := relocTargets.push (ti, rIdx, 0)
-      match w.barSlot with
-      | none =>
-        recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 none #[w.value])
-        i := i + 1
-      | some slot =>
-        if slot != barSlotConfigZero &&
-           i + 1 < ws.size &&
-           ws[i + 1]!.barSlot == some slot &&
-           ws[i + 1]!.byteAddr == w.byteAddr + 4 then
-          let w1 := ws[i + 1]!
-          if info.relocPatchOffsets.contains w1.payloadOffset.toUInt32 then
-            relocTargets := relocTargets.push (ti, rIdx, 1)
-          recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 (some slot) #[w.value, w1.value])
-          i := i + 2
-        else
-          recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 (some slot) #[w.value])
-          i := i + 1
-    if ti == targetTaskIdx then
-      recs := recs ++ extraRecs
-    let hdr0 ← if ti == targetTaskIdx then transformHeader dt.header else pure dt.header
-    let totalWords := hdr0.size + recordWordsCount recs
-    let h0 ← encodeWord taskHeader0Layout #[("taskId", dt.taskIndex.toUInt32), ("taskWords", totalWords.toUInt32)]
-    let hdr := hdr0.set! 0 h0
-    outTasks := outTasks.push { header := hdr, records := recs }
-
-  let stream : TaskStream := {
-    prologue := info.target.profile.defaultPrologue
-    tasks := outTasks
-    trailingZeroBlocks := 0
-  }
-  let encStream ← encodeTaskStream info.target stream
-  let mut relocs : Array RelocationSpec := #[]
-  for (ti, ri, pi) in relocTargets do
-    let some (_, _, _, patchOff) :=
-      encStream.payloadSites.find? (fun (tIdx, rIdx, pIdx, _) => tIdx == ti && rIdx == ri && pIdx == pi)
-      | throw s!"rebuildAndVerifyHwx: missing payload site ({ti}, {ri}, {pi})"
-    let patchOffU32 ← natToU32Checked patchOff "rebuildAndVerifyHwx patchOffset"
-    if !relocs.any (fun r => r.patchOffset == patchOffU32) then
-      relocs := relocs.push { patchOffset := patchOffU32 }
-
-  let prog : HwxProgram := {
-    target := info.target
-    surfaces := info.surfaces.map surfaceSpecOf
-    constants := constBytes
-    kernel := kernelBytes?
-    scratch := scratchSpec?
-    taskStream := stream
-    relocations := relocs
-    ident := info.ident
-  }
-  let newHwx ← emitHwx prog
-  let newInfo ← validateHwx newHwx
-  verifyHwxTasksWithFootprints newHwx newInfo (requireKnownTask := true)
-
 /-- Inject a raw unmodelled DMA register write into task `taskIdx` and run the verifier. -/
 private def tamperUnmodelledDmaReg
     (hwx : ByteArray) (info : HwxInfo) (regAddr : Nat) (taskIdx : Nat := 0) :
     Except String (TaskVerifySummary × Array VerifiedTaskFootprint) :=
-  rebuildAndVerifyHwx hwx info taskIdx pure pure #[.sequential (regAddr / 4).toUInt16 none #[0x40]]
+  rebuildAndVerifyHwxFp hwx info taskIdx
+    (extraRecs := #[.sequential (regAddr / 4).toUInt16 none #[0x40]])
 
 /-- Replace `F` in `neMatmulCommon` (`0x003c`) and `ene = F + 1` in task header word 8. -/
 private def tamperMatmulF
     (hwx : ByteArray) (info : HwxInfo) (newF : UInt32) (taskIdx : Nat := 0) :
     Except String (TaskVerifySummary × Array VerifiedTaskFootprint) :=
-  rebuildAndVerifyHwx hwx info taskIdx
+  rebuildAndVerifyHwxFp hwx info taskIdx
     (transformHeader := fun hdr => do
       let h8 := hdr[8]!
       -- ene is bits [18:16] in taskHeader8MultiLayout

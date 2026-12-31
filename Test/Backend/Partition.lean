@@ -3,6 +3,7 @@ module
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 public import Test.Harness
+import Test.Verify.Common
 import Vane.Backend.Partition
 import Vane.Spec.Machine
 import Vane.Backend.SyncAndEmit
@@ -26,6 +27,7 @@ open Vane.Backend.Partition
 open Vane.Graph
 open Vane.Spec
 open Vane.Spec.Machine
+open VerifyCommon
 
 /-!
 # Track 1b Tests — Automatic Multi-HWX `AneProgram` DAG Partitioning
@@ -40,32 +42,11 @@ private def partPalette : Array UInt16 := #[
   0x4600, 0xc600, 0x3000, 0xb000, 0x2c00, 0xac00, 0x3600, 0xb600
 ]
 
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
+private def mkSurfaceBytes (d : TensorDims) (seed : Nat) : ByteArray :=
+  mkSurfaceBytesWithPalette partPalette 13 d seed
 
-private def mkSurfaceBytes (d : TensorDims) (seed : Nat) : ByteArray := Id.run do
-  let rowSt := alignUp (2 * d.w) dmaLineBytes
-  let planeSt := d.h * rowSt
-  let span := d.c * planeSt
-  let mut bs := ByteArray.mk (Array.replicate span 0)
-  for ch in [:d.c] do
-    for r in [:d.h] do
-      for col in [:d.w] do
-        let idx := (ch * 31 + r * 13 + col * 7 + seed) % partPalette.size
-        let v := partPalette.getD idx 0x3c00
-        let off := ch * planeSt + r * rowSt + 2 * col
-        bs := bs.set! off (v &&& 0xff).toUInt8
-        bs := bs.set! (off + 1) ((v >>> 8) &&& 0xff).toUInt8
-  return bs
-
-private def mkConvWeights (cout cin : Nat) (seed : Nat) : ByteArray := Id.run do
-  let n := cout * cin
-  let mut bs := ByteArray.emptyWithCapacity (2 * n)
-  let vals : Array UInt16 := #[0x3400, 0xb400, 0x3000, 0xb000, 0x3800, 0xb800, 0x2c00, 0xac00]
-  for i in [:n] do
-    let w := vals.getD ((i * 5 + seed) % vals.size) 0x3400
-    bs := pushU16LE bs w
-  return bs
+private def mkConvWeights (cout cin : Nat) (seed : Nat) : ByteArray :=
+  VerifyCommon.mkConvWeights (cout * cin) seed
 
 /-- Simulate a `PartitionedProgram` end-to-end by running each stage through `Machine.runBytes`,
     unpacking multi-output packed surfaces using `st.compiled.machine.outputs`, and routing

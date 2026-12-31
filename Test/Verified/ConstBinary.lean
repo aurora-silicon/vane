@@ -50,13 +50,6 @@ Exercises under `--strict-verified` (0-ULP bit-exact against `coreFp16Sem` and `
 
 namespace VerifiedTests
 
-private def f16WordsToBytesTest (ws : Array UInt16) : ByteArray := Id.run do
-  let mut out := ByteArray.emptyWithCapacity (2 * ws.size)
-  for w in ws do
-    out := out.push (w &&& 0xff).toUInt8
-    out := out.push ((w >>> 8) &&& 0xff).toUInt8
-  return out
-
 private def edgeInputEnv (vid : ValueId) (d : TensorDims) : Env UInt16 :=
   -- Covers +0.0, -0.0, min/max subnormals, +/-0.5, +/-1.0, +/-3.0, +/-40000.0 (exceeds Q15.16!),
   -- +/-max finite (65504), +/-Inf, and qNaN.
@@ -138,7 +131,7 @@ private def checkScalarUniformConstBinary (parallel : Bool) : Except String Unit
             target := tgt
             inputs := #[(0, "x", mkTy d.c d.h d.w)]
             nodes := #[
-              { name := "c", op := .const (.fp16 (f16WordsToBytesTest #[0x4200])),
+              { name := "c", op := .const (.fp16 (u16ArrayToBytes #[0x4200])),
                 inputs := #[], outputs := #[(1, { shape := #[], dtype := .fp16 })] },
               { name := "op", op := .elemBinary bop,
                 inputs := if constOnLeft then #[1, 0] else #[0, 1],
@@ -159,7 +152,7 @@ private def checkScalarUniformConstBinary (parallel : Bool) : Except String Unit
           target := tgt
           inputs := #[(0, "x", mkTy d.c d.h d.w)]
           nodes := #[
-            { name := "c0", op := .const (.fp16 (f16WordsToBytesTest #[0x0000, 0x8000])),
+            { name := "c0", op := .const (.fp16 (u16ArrayToBytes #[0x0000, 0x8000])),
               inputs := #[], outputs := #[(1, { shape := #[1, 2, 1, 1], dtype := .fp16 })] },
             { name := "op", op := .elemBinary bop,
               inputs := if constOnLeft then #[1, 0] else #[0, 1],
@@ -177,7 +170,7 @@ private def checkScalarUniformConstBinary (parallel : Bool) : Except String Unit
           target := tgt
           inputs := #[(0, "x", mkTy d.c d.h d.w)]
           nodes := #[
-            { name := "c", op := .const (.fp16 (f16WordsToBytesTest #[divBits])),
+            { name := "c", op := .const (.fp16 (u16ArrayToBytes #[divBits])),
               inputs := #[], outputs := #[(1, { shape := #[], dtype := .fp16 })] },
             { name := "div", op := .elemBinary .div, inputs := #[0, 1], outputs := #[(2, mkTy d.c d.h d.w)] }
           ]
@@ -188,7 +181,7 @@ private def checkScalarUniformConstBinary (parallel : Bool) : Except String Unit
           target := tgt
           inputs := #[(0, "x", mkTy d.c d.h d.w)]
           nodes := #[
-            { name := "c", op := .const (.fp16 (f16WordsToBytesTest #[divBits, divBits])),
+            { name := "c", op := .const (.fp16 (u16ArrayToBytes #[divBits, divBits])),
               inputs := #[], outputs := #[(1, { shape := #[1, 2, 1, 1], dtype := .fp16 })] },
             { name := "div", op := .elemBinary .div, inputs := #[0, 1], outputs := #[(2, mkTy d.c d.h d.w)] }
           ]
@@ -220,7 +213,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
             target := tgt
             inputs := #[(0, "x", mkTy dEdge.c dEdge.h dEdge.w)]
             nodes := #[
-              { name := "c", op := .const (.fp16 (f16WordsToBytesTest chanWords)),
+              { name := "c", op := .const (.fp16 (u16ArrayToBytes chanWords)),
                 inputs := #[], outputs := #[(1, { shape := #[1, 4, 1, 1], dtype := .fp16 })] },
               { name := "op", op := .elemBinary bop,
                 inputs := if constOnLeft then #[1, 0] else #[0, 1],
@@ -241,9 +234,9 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "x", mkTy dEdge.c dEdge.h dEdge.w)]
         nodes := #[
-          { name := "gamma", op := .const (.fp16 (f16WordsToBytesTest wWords)),
+          { name := "gamma", op := .const (.fp16 (u16ArrayToBytes wWords)),
             inputs := #[], outputs := #[(1, { shape := #[5], dtype := .fp16 })] },
-          { name := "beta", op := .const (.fp16 (f16WordsToBytesTest #[0x3400, 0xb400, 0x0000, 0x3800, 0xb800])),
+          { name := "beta", op := .const (.fp16 (u16ArrayToBytes #[0x3400, 0xb400, 0x0000, 0x3800, 0xb800])),
             inputs := #[], outputs := #[(2, { shape := #[1, 1, 1, 5], dtype := .fp16 })] },
           { name := "m", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(3, mkTy dEdge.c dEdge.h dEdge.w)] },
           { name := "a", op := .elemBinary .add, inputs := #[3, 2], outputs := #[(4, mkTy dEdge.c dEdge.h dEdge.w)] }
@@ -285,7 +278,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "scores", mkTy 2 4 4)]
         nodes := #[
-          { name := "mask_inf", op := .const (.fp16 (f16WordsToBytesTest maskF16)),
+          { name := "mask_inf", op := .const (.fp16 (u16ArrayToBytes maskF16)),
             inputs := #[], outputs := #[(1, { shape := #[1, 1, 4, 4], dtype := .fp16 })] },
           { name := "add_m", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 2 4 4)] }
         ]
@@ -350,7 +343,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "x", mkTy 192 1 197)]
         nodes := #[
-          { name := "pos_embed", op := .const (.fp16 (f16WordsToBytesTest posWords)),
+          { name := "pos_embed", op := .const (.fp16 (u16ArrayToBytes posWords)),
             inputs := #[], outputs := #[(1, { shape := #[1, 192, 1, 197], dtype := .fp16 })] },
           { name := "add_pos", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 192 1 197)] }
         ]
@@ -375,9 +368,9 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "x", mkTy 192 1 16)]
         nodes := #[
-          { name := "gamma", op := .const (.fp16 (f16WordsToBytesTest gammaWords)),
+          { name := "gamma", op := .const (.fp16 (u16ArrayToBytes gammaWords)),
             inputs := #[], outputs := #[(1, { shape := #[1, 192, 1, 1], dtype := .fp16 })] },
-          { name := "beta", op := .const (.fp16 (f16WordsToBytesTest betaWords)),
+          { name := "beta", op := .const (.fp16 (u16ArrayToBytes betaWords)),
             inputs := #[], outputs := #[(2, { shape := #[1, 192, 1, 1], dtype := .fp16 })] },
           { name := "mul_g", op := .elemBinary .mul, inputs := #[0, 1], outputs := #[(3, mkTy 192 1 16)] },
           { name := "add_b", op := .elemBinary .add, inputs := #[3, 2], outputs := #[(4, mkTy 192 1 16)] }
@@ -407,7 +400,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "patches", { shape := #[1, 196, 192], dtype := .fp16 })]
         nodes := #[
-          { name := "cls", op := .const (.fp16 (f16WordsToBytesTest clsWords)),
+          { name := "cls", op := .const (.fp16 (u16ArrayToBytes clsWords)),
             inputs := #[], outputs := #[(1, { shape := #[1, 1, 192], dtype := .fp16 })] },
           { name := "cat", op := .concat 1, inputs := #[1, 0],
             outputs := #[(2, { shape := #[1, 197, 192], dtype := .fp16 })] }
@@ -422,7 +415,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "patches", mkTy 1 196 192)]
         nodes := #[
-          { name := "cls", op := .const (.fp16 (f16WordsToBytesTest clsWords)),
+          { name := "cls", op := .const (.fp16 (u16ArrayToBytes clsWords)),
             inputs := #[], outputs := #[(1, mkTy 1 1 192)] },
           { name := "cat", op := .concat 2, inputs := #[1, 0],
             outputs := #[(2, mkTy 1 197 192)] }
@@ -437,7 +430,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "patches", mkTy 196 1 192)]
         nodes := #[
-          { name := "cls", op := .const (.fp16 (f16WordsToBytesTest clsWords)),
+          { name := "cls", op := .const (.fp16 (u16ArrayToBytes clsWords)),
             inputs := #[], outputs := #[(1, mkTy 1 1 192)] },
           { name := "cat", op := .concat 1, inputs := #[1, 0],
             outputs := #[(2, mkTy 197 1 192)] }
@@ -455,7 +448,7 @@ private def checkMaterializedConstBinary (parallel : Bool) : Except String Unit 
         target := tgt
         inputs := #[(0, "x", mkTy 1 7 8)]
         nodes := #[
-          { name := "cls", op := .const (.fp16 (f16WordsToBytesTest clsSmall)),
+          { name := "cls", op := .const (.fp16 (u16ArrayToBytes clsSmall)),
             inputs := #[], outputs := #[(1, mkTy 1 1 8)] },
           { name := "r", op := .lut .relu, inputs := #[0], outputs := #[(2, mkTy 1 7 8)] },
           { name := "cat", op := .concat 2, inputs := #[1, 2], outputs := #[(3, mkTy 1 8 8)] }
@@ -482,7 +475,7 @@ private def checkConstBinaryNegative : Except String Unit := do
     target := .h16
     inputs := #[(0, "x", mkTy 2 2 4)]
     nodes := #[
-      { name := "z", op := .const (.fp16 (f16WordsToBytesTest #[0x0000])),
+      { name := "z", op := .const (.fp16 (u16ArrayToBytes #[0x0000])),
         inputs := #[], outputs := #[(1, { shape := #[], dtype := .fp16 })] },
       { name := "div0", op := .elemBinary .div, inputs := #[0, 1], outputs := #[(2, mkTy 2 2 4)] }
     ]
@@ -498,7 +491,7 @@ private def checkConstBinaryNegative : Except String Unit := do
       target := .h16
       inputs := #[(0, "x", mkTy 2 2 4)]
       nodes := #[
-        { name := "c", op := .const (.fp16 (f16WordsToBytesTest #[badW, 0x3c00])),
+        { name := "c", op := .const (.fp16 (u16ArrayToBytes #[badW, 0x3c00])),
           inputs := #[], outputs := #[(1, mkTy 2 1 1)] },
         { name := "div", op := .elemBinary .div, inputs := #[0, 1], outputs := #[(2, mkTy 2 2 4)] }
       ]
@@ -514,7 +507,7 @@ private def checkConstBinaryNegative : Except String Unit := do
       target := .h16
       inputs := #[(0, "x", mkTy 2 1 4)]
       nodes := #[
-        { name := "cls", op := .const (.fp16 (f16WordsToBytesTest #[badW, 0x3c00])),
+        { name := "cls", op := .const (.fp16 (u16ArrayToBytes #[badW, 0x3c00])),
           inputs := #[], outputs := #[(1, mkTy 2 1 1)] },
         { name := "cat", op := .concat 3, inputs := #[1, 0], outputs := #[(2, mkTy 2 1 5)] }
       ]
@@ -531,7 +524,7 @@ private def checkConstBinaryNegative : Except String Unit := do
     target := .h16
     inputs := #[(0, "x", mkTy 4 2 4)]
     nodes := #[
-      { name := "c", op := .const (.fp16 (f16WordsToBytesTest #[0x3c00, 0xc000, 0x3800, 0x4200])),
+      { name := "c", op := .const (.fp16 (u16ArrayToBytes #[0x3c00, 0xc000, 0x3800, 0x4200])),
         inputs := #[], outputs := #[(1, { shape := #[1, 4, 1, 1], dtype := .fp16 })] },
       { name := "add", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 4 2 4)] }
     ]
@@ -541,7 +534,7 @@ private def checkConstBinaryNegative : Except String Unit := do
     target := .h16
     inputs := #[(0, "x", mkTy 4 2 4)]
     nodes := #[
-      { name := "c", op := .const (.fp16 (f16WordsToBytesTest #[0x3c00, 0xc000, 0x3800, 0x4400])),
+      { name := "c", op := .const (.fp16 (u16ArrayToBytes #[0x3c00, 0xc000, 0x3800, 0x4400])),
         inputs := #[], outputs := #[(1, { shape := #[1, 4, 1, 1], dtype := .fp16 })] },
       { name := "add", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 4 2 4)] }
     ]
@@ -551,7 +544,7 @@ private def checkConstBinaryNegative : Except String Unit := do
     target := .h16
     inputs := #[(0, "x", mkTy 4 2 4)]
     nodes := #[
-      { name := "c1", op := .const (.fp16 (f16WordsToBytesTest #[0x3c00])),
+      { name := "c1", op := .const (.fp16 (u16ArrayToBytes #[0x3c00])),
         inputs := #[], outputs := #[(1, { shape := #[], dtype := .fp16 })] },
       { name := "add1", op := .elemBinary .add, inputs := #[0, 1], outputs := #[(2, mkTy 4 2 4)] }
     ]

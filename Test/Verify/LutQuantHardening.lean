@@ -38,19 +38,6 @@ private def verifyFp (hwx : ByteArray) :
   let info ← validateHwx hwx
   verifyHwxTasksWithFootprints hwx info (requireKnownTask := true)
 
-private def expectErrContains {α : Type} (label needle : String) (res : Except String α) :
-    Except String Unit :=
-  match res with
-  | .ok _ => throw s!"{label}: expected error containing {repr needle}, but succeeded"
-  | .error msg =>
-    if (msg.splitOn needle).length > 1 then pure ()
-    else throw s!"{label}: expected error containing {repr needle}, got {repr msg}"
-
-private def patchReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) (val : UInt32) :
-    Except String ByteArray := do
-  let off ← findTaskRegOffset hwx info taskIdx regAddr
-  putU32LE hwx off val
-
 private def readReg (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) :
     Except String UInt32 := do
   let off ← findTaskRegOffset hwx info taskIdx regAddr
@@ -165,7 +152,7 @@ public def runVerifyLutQuantHardeningTests (parallel : Bool := true) : IO (Array
     let c1 ← compileConv1x1Quant .h17 sh1 q1 none false
     let _ ← verifyFp c1.hwx
     let origNeOp ← readReg c1.hwx c1.info 0 regNeOp
-    let badPerLane ← patchReg c1.hwx c1.info 0 regNeOp (origNeOp ||| ((1 : UInt32) <<< 14))
+    let badPerLane ← patchTaskRegBytes c1.hwx c1.info 0 regNeOp (origNeOp ||| ((1 : UInt32) <<< 14))
     expectErrContains "quant Cout=1 perLaneScale=1" "Cout=1 requires perLaneScale=0" (verifyFp badPerLane)
 
     -- Negative 7: biasShift > 0 && !biasInKernel
@@ -175,7 +162,7 @@ public def runVerifyLutQuantHardeningTests (parallel : Bool := true) : IO (Array
     }
     let cUnbiased ← compileConv1x1Quant .h17 sh32 q32 none false
     let _ ← verifyFp cUnbiased.hwx
-    let badBiasShift ← patchReg cUnbiased.hwx cUnbiased.info 0 regScalarBias 0x00010000
+    let badBiasShift ← patchTaskRegBytes cUnbiased.hwx cUnbiased.info 0 regScalarBias 0x00010000
     expectErrContains "quant biasShift>0 unbiased" "must be 0 when biasInKernel=0" (verifyFp badBiasShift)
     pure ()
   ))
@@ -187,42 +174,42 @@ public def runVerifyLutQuantHardeningTests (parallel : Bool := true) : IO (Array
     let t ← chooseConvTiling .h17 sh
     let cFused ← compileConvSingleWithTiling .h17 sh (mkTaggedWeights 16 16) none (.lut .gelu) t
     let _ ← verifyFp cFused.hwx
-    let badConvScaleNan ← patchReg cFused.hwx cFused.info 0 regNeScale 0x7e00
+    let badConvScaleNan ← patchTaskRegBytes cFused.hwx cFused.info 0 regNeScale 0x7e00
     expectErrContains "fused conv neScale NaN" "must be finite normalized fp16" (verifyFp badConvScaleNan)
-    let badConvScaleInf ← patchReg cFused.hwx cFused.info 0 regNeScale 0x7c00
+    let badConvScaleInf ← patchTaskRegBytes cFused.hwx cFused.info 0 regNeScale 0x7c00
     expectErrContains "fused conv neScale +Inf" "must be finite normalized fp16" (verifyFp badConvScaleInf)
-    let badConvScaleNeg0 ← patchReg cFused.hwx cFused.info 0 regNeScale 0x8000
+    let badConvScaleNeg0 ← patchTaskRegBytes cFused.hwx cFused.info 0 regNeScale 0x8000
     expectErrContains "fused conv neScale -0.0" "must be finite normalized fp16" (verifyFp badConvScaleNeg0)
 
     -- 8b. Standalone LUT neAct: NaN, -Inf, and -0.0 neScale
     let cLut ← compileNeAct .h17 (.lut .gelu) 8 4 16
     let _ ← verifyFp cLut.hwx
-    let badActScaleNan ← patchReg cLut.hwx cLut.info 0 regNeScale 0x7e00
+    let badActScaleNan ← patchTaskRegBytes cLut.hwx cLut.info 0 regNeScale 0x7e00
     expectErrContains "neAct LUT neScale NaN" "must be finite normalized fp16" (verifyFp badActScaleNan)
-    let badActScaleInf ← patchReg cLut.hwx cLut.info 0 regNeScale 0xfc00
+    let badActScaleInf ← patchTaskRegBytes cLut.hwx cLut.info 0 regNeScale 0xfc00
     expectErrContains "neAct LUT neScale -Inf" "must be finite normalized fp16" (verifyFp badActScaleInf)
-    let badActScaleNeg0 ← patchReg cLut.hwx cLut.info 0 regNeScale 0x8000
+    let badActScaleNeg0 ← patchTaskRegBytes cLut.hwx cLut.info 0 regNeScale 0x8000
     expectErrContains "neAct LUT neScale -0.0" "must be finite normalized fp16" (verifyFp badActScaleNeg0)
 
     -- 8c. Cout=1 dense fp16 conv: NaN and +Inf scalarBias rejected, -0.0 accepted (matches Machine.lean:2394-2395)
     let sh1 : Conv1x1Shape := { h := 4, w := 8, cin := 16, cout := 1 }
     let cC1 ← compileConv1x1 .h17 sh1 (mkTaggedWeights 1 16) (some (mkTaggedBias 1)) false
     let _ ← verifyFp cC1.hwx
-    let okConvBiasNeg0 ← patchReg cC1.hwx cC1.info 0 regScalarBias 0x8000
+    let okConvBiasNeg0 ← patchTaskRegBytes cC1.hwx cC1.info 0 regScalarBias 0x8000
     let _ ← verifyFp okConvBiasNeg0
-    let badConvBiasNan ← patchReg cC1.hwx cC1.info 0 regScalarBias 0x7e00
+    let badConvBiasNan ← patchTaskRegBytes cC1.hwx cC1.info 0 regScalarBias 0x7e00
     expectErrContains "Cout=1 conv scalarBias NaN" "must be finite fp16" (verifyFp badConvBiasNan)
-    let badConvBiasInf ← patchReg cC1.hwx cC1.info 0 regScalarBias 0x7c00
+    let badConvBiasInf ← patchTaskRegBytes cC1.hwx cC1.info 0 regScalarBias 0x7c00
     expectErrContains "Cout=1 conv scalarBias +Inf" "must be finite fp16" (verifyFp badConvBiasInf)
 
     -- 8d. Shifted neAct (noShift=0): NaN, -Inf, and -0.0 scalarBias (rsqrt with eps > 0 emits inputShift via regScalarBias)
     let cShift ← compileNeAct .h17 (.lut (.rsqrt 0.001)) 8 4 16
     let _ ← verifyFp cShift.hwx
-    let badActBiasNan ← patchReg cShift.hwx cShift.info 0 regScalarBias 0x7e00
+    let badActBiasNan ← patchTaskRegBytes cShift.hwx cShift.info 0 regScalarBias 0x7e00
     expectErrContains "shifted neAct scalarBias NaN" "must be finite normalized fp16" (verifyFp badActBiasNan)
-    let badActBiasInf ← patchReg cShift.hwx cShift.info 0 regScalarBias 0xfc00
+    let badActBiasInf ← patchTaskRegBytes cShift.hwx cShift.info 0 regScalarBias 0xfc00
     expectErrContains "shifted neAct scalarBias -Inf" "must be finite normalized fp16" (verifyFp badActBiasInf)
-    let badActBiasNeg0 ← patchReg cShift.hwx cShift.info 0 regScalarBias 0x8000
+    let badActBiasNeg0 ← patchTaskRegBytes cShift.hwx cShift.info 0 regScalarBias 0x8000
     expectErrContains "shifted neAct scalarBias -0.0" "must be finite normalized fp16" (verifyFp badActBiasNeg0)
     pure ()
   ))
@@ -376,7 +363,7 @@ public def runVerifyLutQuantHardeningTests (parallel : Bool := true) : IO (Array
       format := .int8, codes := mkQuantCodes 32 256 3, scales := #[0.0625]
     } none false
     let _ ← verifyFp cI8.hwx
-    let badI8Sb ← patchReg cI8.hwx cI8.info 0 regScalarBias 0x00003c00
+    let badI8Sb ← patchTaskRegBytes cI8.hwx cI8.info 0 regScalarBias 0x00003c00
     expectErrContains "int8 Cout=1 scalarBias=1.0" "must be 0 for quantized weights" (verifyFp badI8Sb)
 
     let pal4 : Array UInt16 := Array.ofFn (n := 16) fun i => (0x3800 + i.val * 0x0040).toUInt16
@@ -384,7 +371,7 @@ public def runVerifyLutQuantHardeningTests (parallel : Bool := true) : IO (Array
       format := .pal 4, codes := mkQuantCodes 32 16 5, palette := pal4
     } none false
     let _ ← verifyFp cPal.hwx
-    let badPalSb ← patchReg cPal.hwx cPal.info 0 regScalarBias 0x00003c00
+    let badPalSb ← patchTaskRegBytes cPal.hwx cPal.info 0 regScalarBias 0x00003c00
     expectErrContains "pal4 Cout=1 scalarBias=1.0" "must be 0 for palette weights" (verifyFp badPalSb)
     pure ()
   ))

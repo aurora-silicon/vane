@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Verify.Common
 import Vane.VerifyTileView
 import Vane.Backend.SyncAndEmit
 
@@ -17,6 +18,7 @@ open Vane.Ane
 open Vane.Backend.SyncAndEmit
 open Vane.Backend.SpatialTile
 open Vane.VerifyTileView
+open VerifyCommon
 
 /-!
 # Formal 2D Spatial Tiling Verification Tests (`Test.VerifyTile`)
@@ -26,25 +28,6 @@ Positive and negative tamper-rejection tests for `Vane.VerifyTileView.validateSp
 -/
 
 namespace VerifyTileTests
-
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
-
-private def mkSmallFp16Bytes (count : Nat) (seed : Nat) : ByteArray := Id.run do
-  let vals : Array UInt16 := #[0x3000, 0xb000, 0x2c00, 0xac00, 0x3400, 0xb400, 0x2800, 0xa800]
-  let mut bs := ByteArray.emptyWithCapacity (2 * count)
-  for i in [:count] do
-    let w := vals.getD ((i * 5 + seed) % vals.size) 0x3000
-    bs := pushU16LE bs w
-  return bs
-
-private def mkBiasBytes (cout : Nat) (seed : Nat) : ByteArray := Id.run do
-  let vals : Array UInt16 := #[0x3400, 0xb400, 0x3800, 0xb800, 0x3000, 0xb000, 0x3c00, 0xbc00]
-  let mut bs := ByteArray.emptyWithCapacity (2 * cout)
-  for i in [:cout] do
-    let b := vals.getD ((i * 3 + seed) % vals.size) 0x3400
-    bs := pushU16LE bs b
-  return bs
 
 private def mkConv1x1Relu (target : Target) (c h w : Nat) (seed : Nat := 1) : AneProgram :=
   let ty := mkTy c h w
@@ -98,35 +81,6 @@ private def mkTwoLayerConv3x3Residual (target : Target) (c h w : Nat) (seed : Na
         }
       ]
       outputs := #[3]
-    }
-    outputNames := #["y"]
-  }
-
-private def mkTwoLayerConv3x3 (target : Target) (c h w : Nat) (seed : Nat := 11) : AneProgram :=
-  let ty := mkTy c h w
-  let w1 := mkSmallFp16Bytes (c * c * 9) seed
-  let b1 := mkBiasBytes c (seed + 3)
-  let w2 := mkSmallFp16Bytes (c * c * 9) (seed + 17)
-  let b2 := mkBiasBytes c (seed + 7)
-  {
-    graph := {
-      target := target
-      inputs := #[(0, "x", ty)]
-      nodes := #[
-        {
-          name := "conv1"
-          op := .neConv 3 3 1 1 .same .dense c c (.fp16 w1) (some b1) .relu none 1 "conv3x3"
-          inputs := #[0]
-          outputs := #[(1, ty)]
-        },
-        {
-          name := "conv2"
-          op := .neConv 3 3 1 1 .same .dense c c (.fp16 w2) (some b2) .none none 2 "conv3x3"
-          inputs := #[1]
-          outputs := #[(2, ty)]
-        }
-      ]
-      outputs := #[2]
     }
     outputNames := #["y"]
   }
@@ -210,19 +164,9 @@ private def mkBroadcastConstAdd (target : Target) (c h w : Nat) : AneProgram :=
     outputNames := #["y"]
   }
 
-private def containsSubstr (s sub : String) : Bool :=
-  (s.splitOn sub).length > 1
-
 private def expectRejected (label : String) (expectedSub : String)
-    (res : Except String VerifiedTiledWithViews) : Except String Unit := do
-  if expectedSub.isEmpty then
-    throw s!"{label}: test bug — expectedSub must be non-empty"
-  match res with
-  | .error msg =>
-    if !containsSubstr msg expectedSub then
-      throw s!"{label}: expected error containing '{expectedSub}', got '{msg}'"
-    pure ()
-  | .ok _ => throw s!"{label}: expected verifyAndSealTiledWithViews rejection containing '{expectedSub}', but got .ok"
+    (res : Except String VerifiedTiledWithViews) : Except String Unit :=
+  expectErrContains label expectedSub res
 
 public def runVerifyTileTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]

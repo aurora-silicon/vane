@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Backend.Common
 import Vane.Backend.LayoutSelect
 import Vane.IR.Pipeline
 import Vane.Backend.SyncAndEmit
@@ -18,6 +19,7 @@ open Vane.Backend.ValidateCoreToAne
 open Vane.Backend.SyncAndEmit
 open Vane.Spec
 open Vane.Spec.Machine
+open BackendCommon
 
 /-!
 # Target 4 Tests — End-to-End CoreIR → CoreFuse → LayoutSelect → compileAneProgram → HWX
@@ -34,23 +36,13 @@ private def edgePalette : Array UInt16 := #[
   0x7e00, 0xfe00, 0x7fff, 0xffff
 ]
 
-private def mkTy (c h w : Nat) (dt : DType := .fp16) : TensorType :=
-  { shape := #[1, c, h, w], dtype := dt }
-
 private def mkTensor (d : TensorDims) (seed : Nat) : Tensor UInt16 d :=
   fun ch r col =>
     let idx := (ch.val * 37 + r.val * 13 + col.val * 5 + seed) % edgePalette.size
     edgePalette.getD idx 0x3c00
 
-private def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) := do
-  let mut env : Env UInt16 := Env.empty
-  for h : i in [:g.inputs.size] do
-    let (vid, _, ty) := g.inputs[i]
-    let some d := parseDims4D? ty.shape
-      | throw s!"mkCoreEnv: input %{vid} does not have positive 4D shape {ty.shape.toList}"
-    let t := mkTensor d (seed + i * 17)
-    env := Env.set env vid (tensorToTensorVal d t)
-  pure env
+private def mkCoreEnv (g : SSAGraph CoreOp) (seed : Nat) : Except String (Env UInt16) :=
+  mkCoreEnv4D mkTensor g seed
 
 private def checkContains (label msg wantSubstr : String) : Except String Unit :=
   if (msg.splitOn wantSubstr).length <= 1 then

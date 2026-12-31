@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Verify.Common
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 import Vane.Cli.Emit
@@ -43,17 +44,8 @@ Tests covering:
 
 namespace UnifiedChainTests
 
-private def mkTy (c h w : Nat) : TensorType :=
-  { shape := #[1, c, h, w], dtype := .fp16 }
-
-private def mkSmallWeights (cout cin kArea : Nat) (seed : Nat) : ByteArray := Id.run do
-  let n := cout * cin * kArea
-  let mut bs := ByteArray.emptyWithCapacity (2 * n)
-  let vals : Array UInt16 := #[0x3400, 0xb400, 0x3000, 0xb000, 0x3800, 0xb800, 0x2c00, 0xac00]
-  for i in [:n] do
-    let w := vals.getD ((i * 5 + seed) % vals.size) 0x3400
-    bs := pushU16LE bs w
-  return bs
+private def mkSmallWeights (cout cin kArea : Nat) (seed : Nat) : ByteArray :=
+  VerifyCommon.mkConvWeights (cout * cin * kArea) seed
 
 private def parseJsonObj (label raw : String) : Except String Json :=
   match Json.parse raw with

@@ -19,7 +19,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ===========================================================================
--- Milestone 8A Tests: Native NE Weight Quantization (int8, uint8, int4, uint4, pal*)
+-- Native NE Weight Quantization Tests (int8, uint8, int4, uint4, pal*)
 -- ===========================================================================
 
 private def mkQuantCodes (n : Nat) (modVal : Nat) (seed : Nat := 1) : ByteArray :=

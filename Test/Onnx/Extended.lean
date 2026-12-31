@@ -2,7 +2,8 @@ module
 
 public import Test.Harness
 import Test.Onnx.Common
-import Vane.Spec.FrozenE2E
+import Vane.Spec.FrozenUnifiedChain
+import Vane.Frontend.Lower
 
 open Vane.Binary
 open Vane.Float16
@@ -53,101 +54,19 @@ End-to-end 0-ULP bit-exact tests exercising real ONNX protobuf bytes →
 
 namespace OnnxExtendedTests
 
--- ============================================================================
--- Local Zero-Float Protobuf Helpers & Memoized Extended Spec Driver
--- ============================================================================
-
-/-- Encode raw IEEE-754 FLOAT32 `UInt32` bit words into a `TensorProto` (`data_type = 1`,
-    zero `Float` usage). -/
-private def pbF32BitsRawTensor (name : String) (dims : Array Int) (bits : Array UInt32) : ProtoBuilder :=
-  let raw := bits.foldl (init := ByteArray.emptyWithCapacity (4 * bits.size)) fun acc w =>
-    pushU32LE acc w
-  let b := (ProtoBuilder.empty.writeString 8 name).writeInt64 2 onnxFloat
-  let b := if dims.isEmpty then b else b.writePackedInt64 1 dims
-  b.writeBytes 9 raw
-
 private def pbConstTensorNode (name outName : String) (tb : ProtoBuilder) : ProtoBuilder :=
   pbNode "Constant" name #[] #[outName] #[pbAttrTensor "value" tb]
 
 private def pbCastNode (name inName outName : String) (toType : Int) : ProtoBuilder :=
   pbNode "Cast" name #[inName] #[outName] #[pbAttrInt "to" toType]
 
-/-- Exact memoized driver for `evalOnnxGraphExtended`: materializes newly produced `TensorVal`
-    closures after each node so deep graphs evaluate in linear time while preserving bit-exact
-    equality with `evalOnnxBytes`. -/
-private def materializeTensorValExt (tv : TensorVal UInt16) : TensorVal UInt16 :=
-  let arr := Array.ofFn (n := shapeProd tv.shape) tv.data
-  { shape := tv.shape
-    data := fun idx => arr[idx.val]'(by simp [arr]) }
-
-private def materializeEnvPrefixExt : Nat → OnnxValEnv → OnnxValEnv
-  | 0, env => env
-  | n + 1, (nm, tv) :: rest => (nm, materializeTensorValExt tv) :: materializeEnvPrefixExt n rest
-  | _ + 1, [] => []
-
-private def evalOnnxBytesExtendedMemoized (rawOnnx : ByteArray)
-    (inputs : Array (Machine.Surface UInt16)) : Except String (Array (Machine.Surface UInt16)) := do
-  let model ← parseOnnx rawOnnx
-  let opset ← extractDefaultOnnxOpset model.opsetImports.toList
-  let g := model.graph
-  let (fp16Inits, int64Inits, quantInits, f32Inits) ← extractOnnxAllInitSpecsWithF32 g
-  let inSpecs ← extractOnnxInputSpecs g
-  if g.outputs.isEmpty then
-    throw "evalOnnxBytesExtendedMemoized: ONNX graph has 0 outputs"
-  let envIn ← buildOnnxInputEnv inSpecs.toList inputs.toList []
-  let mut st : OnnxEvalState := {
-    fp16Inits := fp16Inits.toList
-    quantInits := quantInits
-    int64Inits := int64Inits
-    f32Inits := f32Inits
-    deqEnv := []
-    env := buildOnnxInitEnv fp16Inits.toList envIn
-  }
-  for nd in g.nodes do
-    let prevLen := st.env.length
-    let st' ← evalOnnxNodeExtended opset st nd
-    let envM :=
-      if st'.env.length > prevLen then
-        materializeEnvPrefixExt (st'.env.length - prevLen) st'.env
-      else
-        st'.env
-    st := { st' with env := envM }
-  let outs ← collectOnnxOutputs st.env g.outputs.toList
-  pure outs.toArray
-
 private def checkOnnxExtendedMemoized0Ulp (label : String) (rawOnnx : ByteArray)
     (inShapes : Array (List Nat)) (inSurfs : Array (Machine.Surface UInt16))
     (outShapes : Array (List Nat))
     (opts : CompileOnnxOpts := {})
     (checkChain : Target → VerifiedUnifiedChain → TaskVerifySummary → Except String Unit := fun _ _ _ => pure ()) :
-    Except String Unit := do
-  if inShapes.size != inSurfs.size then
-    throw s!"{label}: inShapes/inSurfs size mismatch"
-  let outDims ← outShapes.mapM (dimsOfShape! label)
-  let wantSurfs ← evalOnnxBytesExtendedMemoized rawOnnx inSurfs
-  if wantSurfs.size != outShapes.size then
-    throw s!"{label}: expected {outShapes.size} outputs, got {wantSurfs.size}"
-  for tgt in #[Target.h16, Target.h17] do
-    let chain ← compileOnnxBytes rawOnnx { opts with target := tgt }
-    let some (hwx0, info0) := unifiedChainStepHwx? chain 0
-      | throw s!"{label}/{tgt.name}: missing step 0 HWX"
-    let (summary, _) ← verifyHwxTasksWithFootprints hwx0 info0 true
-    checkChain tgt chain summary
-    let stepTraces ← buildConcurrentTraces s!"{label}/{tgt.name}" chain
-    let gotSurfs ← runUnifiedChainConcurrentOnnx chain inSurfs stepTraces
-    if gotSurfs.size != outShapes.size then
-      throw s!"{label}/{tgt.name}: expected {outShapes.size} outputs, got {gotSurfs.size}"
-    for oIdx in [:outDims.size] do
-      let outD := outDims[oIdx]!
-      let want := wantSurfs[oIdx]!
-      let got := gotSurfs[oIdx]!
-      for hCh : ch in [:outD.c] do
-        for hR : r in [:outD.h] do
-          for hCol : col in [:outD.w] do
-            let wv := elem outD want ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-            let gv := elem outD got ⟨ch, hCh.2.1⟩ ⟨r, hR.2.1⟩ ⟨col, hCol.2.1⟩
-            if gv != wv then
-              throw s!"{label}/{tgt.name} out[{oIdx}]: 0-ULP mismatch at ({ch},{r},{col}): got={repr gv} want={repr wv}"
+    Except String Unit :=
+  checkOnnxExtended0UlpMulti label rawOnnx inShapes inSurfs outShapes opts checkChain
 
 -- ============================================================================
 -- 1. Constant, Shape, Identity, Extended Cast, & Static INT64 Shape-Graph Ops

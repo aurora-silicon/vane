@@ -920,7 +920,7 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
           throw s!"rn18_l4_residual: expected 5 neConv (3+2 SOK) + 1 peOp + 0 neView, got {repr s}")
   ))
 
-  -- Milestone 5 C3+C4: ONNX MaxPool & AveragePool E2E positive, negative, and ResNet stem+block tests
+  -- ONNX MaxPool & AveragePool E2E positive, negative, and ResNet stem+block tests
   let mkPoolOnnx (opType name : String) (inDims outDims : Array Int) (attrs : Array ProtoBuilder)
       (outs : Array String := #["y"]) : ByteArray :=
     let outVIs := outs.map fun o => pbVITyped o outDims onnxFloat16
@@ -1202,7 +1202,7 @@ public def runE2ETests (parallel : Bool := true) : IO (Array TestResult) := do
   ))
 
   -- ==========================================================================
-  -- M6 Commit C2a: Mul, Concat(axis ∈ {1, -3}), and Pool ceil_mode ∈ {0, 1}
+  -- ONNX Mul, Concat(axis ∈ {1, -3}), and Pool ceil_mode ∈ {0, 1} tests
   -- ==========================================================================
 
   tasks := tasks.push (fun () => checkOk "v3 e2e m6c2a: Mul (4D elemwise, 4D SE broadcast both directions, 2D [1,C]) 0-ULP on h16 & h17" (do

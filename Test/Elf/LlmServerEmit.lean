@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Test.Backend.VaneSim
+import Test.Elf.LlmServerSpec
 import Test.Onnx.Common
 import Vane.Elf.Common
 import Vane.Elf.LlmServerEmit
@@ -42,6 +43,7 @@ namespace LlmServerEmitTests
 open Arm64
 open Test.VaneSim
 open OnnxCommon
+open LlmServerSpecTests (checkShmWellFormedBool)
 open Vane.Elf
 open Vane.Elf.AArch64
 open Vane.Spec
@@ -52,23 +54,6 @@ open Vane.Spec.VaneMachine
 -- ============================================================================
 -- 1. Synthetic Tiny Multi-Layer ONNX LLM Graph Builders
 -- ============================================================================
-
-private def mkU16Table (ws : Array UInt16) : ByteArray := Id.run do
-  let mut ba := ByteArray.emptyWithCapacity (ws.size * 2)
-  for w in ws do
-    ba := ba.push (w &&& 0xff).toUInt8
-    ba := ba.push ((w >>> 8) &&& 0xff).toUInt8
-  return ba
-
-private def checkShmWellFormedBool (lay : ShmSlotLayout) : Bool :=
-  2 ≤ lay.numSlots &&
-  0 < lay.inBytes &&
-  0 < lay.outBytes &&
-  (lay.inOffset + lay.inBytes ≤ lay.outOffset || lay.outOffset + lay.outBytes ≤ lay.inOffset) &&
-  lay.inOffset + lay.inBytes ≤ lay.slotStride &&
-  lay.outOffset + lay.outBytes ≤ lay.slotStride &&
-  lay.numSlots * lay.slotStride ≤ lay.totalSize &&
-  lay.totalSize % ANE_PAGE_SIZE_16K == 0
 
 /-- Build a genuine 1-layer synthetic ONNX decoder chunk consuming ALL 6 inputs
     (`x`, `cos`, `sin`, `mask`, `k_cache`, `v_cache`) and emitting `(x_out, k_new, v_new)`
@@ -166,9 +151,9 @@ private def mkTinyLlmModelSpec (withPrefill : Bool) (withFinalNorm : Bool := tru
     maxSlots         := 3
     topK             := 4
     maxPrefillTokens := ctxLen
-    embedTable       := mkU16Table embedWords
-    cosTable         := mkU16Table cosWords
-    sinTable         := mkU16Table sinWords
+    embedTable       := u16ArrayToBytes embedWords
+    cosTable         := u16ArrayToBytes cosWords
+    sinTable         := u16ArrayToBytes sinWords
     maskFP16         := 0xb400 -- -0.25 (clean finite FP16)
     prefillChunks    := preChunks
     decodeChunks     := #[
@@ -669,9 +654,9 @@ public def runLlmServerEmitTests (parallel : Bool) : IO (Array TestResult) := do
       maxSlots         := 2
       topK             := 2
       maxPrefillTokens := ctxLen
-      embedTable       := mkU16Table (mkDetFp16Words (vocabSize * hiddenSize) 11 smallFp16Vals)
-      cosTable         := mkU16Table (mkDetFp16Words (ctxLen * (headDim / 2)) 23 smallFp16Vals)
-      sinTable         := mkU16Table (mkDetFp16Words (ctxLen * (headDim / 2)) 37 smallFp16Vals)
+      embedTable       := u16ArrayToBytes (mkDetFp16Words (vocabSize * hiddenSize) 11 smallFp16Vals)
+      cosTable         := u16ArrayToBytes (mkDetFp16Words (ctxLen * (headDim / 2)) 23 smallFp16Vals)
+      sinTable         := u16ArrayToBytes (mkDetFp16Words (ctxLen * (headDim / 2)) 37 smallFp16Vals)
       maskFP16         := 0xb400
       prefillChunks    := #[{ rawOnnx := preOnnx, layerStart := 0, layerCount := 1 }]
       decodeChunks     := #[{ rawOnnx := decOnnx, layerStart := 0, layerCount := 1 }]

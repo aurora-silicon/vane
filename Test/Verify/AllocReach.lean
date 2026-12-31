@@ -23,7 +23,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   let mut tasks : Array (Unit → TestResult) := #[]
 
   -- =========================================================================
-  -- Milestone 4: Vane.Alloc & Vane.Reach Unit Tests
+  -- Vane.Alloc & Vane.Reach Unit Tests
   -- =========================================================================
 
   tasks := tasks.push (fun () => checkOk "m4 unit: Vane.Alloc overlapping disjointness, reuse, capacity, 64B alignment" (do
@@ -80,7 +80,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   ))
 
   -- =========================================================================
-  -- Milestone 4: End-to-End Multi-Task Graph Compilation (H17 & H16)
+  -- End-to-End Multi-Task Graph Compilation (H17 & H16)
   -- =========================================================================
 
   let mkGraphW1x1 (cin cout : Nat) (seed : Nat := 1) : ByteArray := Id.run do
@@ -115,7 +115,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
       throw s!"verified task count {s.total} != {expTasks}"
     pure s
 
-  -- M4 E2E 1: 2-layer & 4-layer conv chains in L2, DRAM (verifying scratch reuse!), and auto on H17 & H16
+  -- Multi-Task E2E 1: 2-layer & 4-layer conv chains in L2, DRAM (verifying scratch reuse!), and auto on H17 & H16
   for tgt in #[Target.h17, Target.h16] do
     tasks := tasks.push (fun () => checkOk s!"m4 ({tgt.name}): 4-layer conv chain (1x1+3x3 dense+dw+stride2) in L2, DRAM (with reuse), and auto" (do
       let makeChain (mode : Vane.Graph.EdgePlacementMode) : Vane.Graph.GraphSpec := {
@@ -152,7 +152,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
       pure ()
     ))
 
-    -- M4 E2E 2: Mixed NE + PE + standalone LUT pipelines + fused LUT conv
+    -- Multi-Task E2E 2: Mixed NE + PE + standalone LUT pipelines + fused LUT conv
     tasks := tasks.push (fun () => checkOk s!"m4 ({tgt.name}): mixed conv -> pe1 -> lut(silu) -> conv & fused conv+gelu -> pe2(add)" (do
       let spec1 : Vane.Graph.GraphSpec := {
         target := tgt
@@ -191,7 +191,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
       pure ()
     ))
 
-    -- M4 E2E 3: Residual blocks (L2, DRAM, hybrid L2+DRAM), 2-input graph, and broadcast skip
+    -- Multi-Task E2E 3: Residual blocks (L2, DRAM, hybrid L2+DRAM), 2-input graph, and broadcast skip
     tasks := tasks.push (fun () => checkOk s!"m4 ({tgt.name}): residual block (L2, DRAM, hybrid), 2-input graph, and broadcast skip" (do
       -- Residual: conv3x3 -> conv1x1 -> pe add(c2, x) in L2, DRAM, and hybrid (c1=l2, c2=dram)
       let mkRes (p1 p2 : Option Vane.Graph.EdgePlacementMode) (defP : Vane.Graph.EdgePlacementMode) : Vane.Graph.GraphSpec := {
@@ -245,7 +245,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
       pure ()
     ))
 
-  -- M4 E2E 4: Auto-spill from L2 to DRAM when simultaneous live tensors exceed 2 MiB
+  -- Multi-Task E2E 4: Auto-spill from L2 to DRAM when simultaneous live tensors exceed 2 MiB
   tasks := tasks.push (fun () => checkOk "m4: auto-spill moves oversized live intermediate from L2 to DRAM scratch" (do
     -- Shape [64, 128, 128]: 1 tensor = 64 * 128 * 256 = 2,097,152B (2 MiB exactly -> ineligible/spilled!)
     -- Use [32, 128, 128]: 1 tensor = 32 * 128 * 256 = 1,048,576B (1 MiB) -> 2 simultaneous live tensors (c0 + c1)
@@ -271,7 +271,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
     pure ()
   ))
 
-  -- M4 E2E 5: PE [DL] rule forces staged mode when k = 4, W > 16 (e.g. W = 64, stripW = 16)
+  -- Multi-Task E2E 5: PE [DL] rule forces staged mode when k = 4, W > 16 (e.g. W = 64, stripW = 16)
   tasks := tasks.push (fun () => checkOk "m4: PE [DL] forces staged mode for W=64 (k=4, stripW=16 % 32 != 0)" (do
     -- Shape [16, 4, 64] on H17/H16: W=64, 64 > 16 and stripW(k=4)=16 % 32 != 0 -> direct MUST be false!
     -- Wait: choosePeTiling prefers k=5 (stripW=32) when it fits! To hit k=4 (stripW=16) naturally,
@@ -301,7 +301,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   ))
 
   -- =========================================================================
-  -- Milestone 4: All 11 Mandatory Negative Multi-Task Verifier Tests
+  -- All 11 Mandatory Negative Multi-Task Verifier Tests
   -- =========================================================================
 
   let findTaskRegFileOffset (hwx : ByteArray) (info : HwxInfo) (taskIdx regAddr : Nat) : Except String Nat := do
@@ -633,7 +633,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   ) "[DL]")
 
   -- =========================================================================
-  -- Milestone 4 Silicon-Contract Fixes:
+  -- Multi-Task Silicon-Contract Fixes:
   -- 1. BAR 3 DRAM-scratch read coherence (depKind = 2 on PE 0x4d00 / 0x4d04)
   -- 2. PE P=1 DMA-fed L2 channel-row stride 64-byte DMA line floor max(T, 32)
   -- =========================================================================
@@ -790,7 +790,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   ) "64B DMA line floor")
 
   -- =========================================================================
-  -- Milestone 4 Review Hardening Tests (M1 header[7] liveL2Mask, M2 uninit scratch)
+  -- Multi-Task Review Hardening Tests (header[7] liveL2Mask, uninit scratch)
   -- =========================================================================
 
   -- M1a: Clearing a required bit in header[7] (to 0) on a non-last L2-chained task is rejected
@@ -840,7 +840,7 @@ public def runAllocReachTests (parallel : Bool := true) : IO (Array TestResult) 
   ) "scratch coherence")
 
   -- =========================================================================
-  -- Milestone 4 neSrcStageAhead: NE DMA src1Stage fill over draining resStage
+  -- Multi-Task neSrcStageAhead: NE DMA src1Stage fill over draining resStage
   -- =========================================================================
 
   let baseNeSrcStageAhead ← match Vane.Graph.compileGraph {

@@ -20,7 +20,7 @@ open Vane.View
 open Vane.Matmul
 
 -- ===========================================================================
--- Milestone 5B Tests: Pooling, Reductions, L2 PE2 Broadcast, Verifier Tampers
+-- Pooling, Reductions, L2 PE2 Broadcast, and Verifier Tamper Tests
 -- ===========================================================================
 
 public def runPoolReduceTests (parallel : Bool := true) : IO (Array TestResult) := do

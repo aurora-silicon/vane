@@ -7,7 +7,7 @@ import Vane.IR.Passes.CoreFuse
 open Vane.Float16
 
 -- ============================================================================
--- Milestone C5a: Semantic Pass Regression Tests
+-- Semantic Pass Regression Tests
 -- ============================================================================
 
 namespace FusionRegressionsTests

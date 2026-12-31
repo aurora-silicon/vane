@@ -1,6 +1,7 @@
 module
 
 public import Test.Harness
+import Test.Verify.Common
 import Vane.Cli.Emit
 import Vane.Proofs.VerifiedHwx
 
@@ -17,20 +18,13 @@ open Vane.Backend.SyncAndEmit
 open Vane.VerifiedHwx
 open Vane.UnifiedChain
 open Vane.Cli
+open VerifyCommon
 
 namespace VerifiedHwxTests
 
 private def expectReject {α : Type} (label : String) (res : Except String α) (needle : String) :
-    Except String Unit := do
-  if needle.isEmpty then
-    throw s!"{label}: test bug: needle must be non-empty"
-  match res with
-  | .ok _ => throw s!"{label}: expected rejection containing '{needle}', but succeeded"
-  | .error e =>
-    if (e.splitOn needle).length > 1 then
-      pure ()
-    else
-      throw s!"{label}: error '{e}' did not contain '{needle}'"
+    Except String Unit :=
+  expectErrContains label needle res
 
 private def buildSyntheticDemo (target : Target) : Except String (ByteArray × LoadSections) := do
   let sIn := surfaceSpecPacked "in0" "input_0" .input 1 16 8 8
@@ -51,21 +45,6 @@ private def buildSyntheticDemo (target : Target) : Except String (ByteArray × L
   let secs ← buildSections hwx
   pure (hwx, secs)
 
-private def surfaceSpecOf (s : ValidatedSurface) : SurfaceSpec := {
-  shortName := s.shortName
-  symbolName := s.symbolName
-  direction := s.direction
-  n := s.n
-  channels := s.channels
-  height := s.height
-  width := s.width
-  rowStride := s.rowStride
-  planeStride := s.planeStride
-  batchStride := s.batchStride
-  sectionSize := some s.sect.size
-  allocSize := some s.vmSize
-}
-
 /-- Re-emit a compiled HWX binary after mutating task 0's decoded register writes, preserving
     container validity and rebuilding matching LOAD sections so S1–S5 verifier rejections
     can be tested in isolation through `sealHwx`. -/
@@ -73,49 +52,8 @@ private def rebuildTask0Writes
     (hwx : ByteArray) (info : HwxInfo)
     (mutate : Array DecodedWrite → Array DecodedWrite) :
     Except String (ByteArray × LoadSections) := do
-  let textBytes ← readSlice hwx info.textSection.offset.toNat info.textSection.size.toNat
-  let decodedTasks ← decodeTaskStream info.target textBytes
-  let constBytes ← readSlice hwx info.constSection.offset.toNat info.constSection.size.toNat
-  let mut outTasks : Array Task := #[]
-  for ti in [:decodedTasks.size] do
-    let dt := decodedTasks[ti]!
-    let ws := if ti == 0 then mutate dt.writes else dt.writes
-    let mut recs : Array RegRecord := #[]
-    let mut i := 0
-    while i < ws.size do
-      let w := ws[i]!
-      match w.barSlot with
-      | none =>
-        recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 none #[w.value])
-        i := i + 1
-      | some slot =>
-        if slot != barSlotConfigZero &&
-           i + 1 < ws.size &&
-           ws[i + 1]!.barSlot == some slot &&
-           ws[i + 1]!.byteAddr == w.byteAddr + 4 then
-          let w1 := ws[i + 1]!
-          recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 (some slot) #[w.value, w1.value])
-          i := i + 2
-        else
-          recs := recs.push (.sequential (w.byteAddr / 4).toUInt16 (some slot) #[w.value])
-          i := i + 1
-    let totalWords := dt.header.size + recordWordsCount recs
-    let h0 ← encodeWord taskHeader0Layout #[("taskId", dt.taskIndex.toUInt32), ("taskWords", totalWords.toUInt32)]
-    let hdr := dt.header.set! 0 h0
-    outTasks := outTasks.push { header := hdr, records := recs }
-  let stream : TaskStream := {
-    prologue := info.target.profile.defaultPrologue
-    tasks := outTasks
-    trailingZeroBlocks := 0
-  }
-  let prog : HwxProgram := {
-    target := info.target
-    surfaces := info.surfaces.map surfaceSpecOf
-    constants := constBytes
-    taskStream := stream
-    ident := some "vane"
-  }
-  let newHwx ← emitHwx prog
+  let (newHwx, _) ← rebuildHwxCore hwx info
+    (transformTask := fun ti hdr ws => pure (hdr, if ti == 0 then mutate ws else ws))
   let newSecs ← buildSections newHwx
   pure (newHwx, newSecs)
 
