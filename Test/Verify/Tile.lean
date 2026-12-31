@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.VerifyTileView
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.TaskStream

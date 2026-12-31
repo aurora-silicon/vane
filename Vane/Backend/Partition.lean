@@ -1,7 +1,8 @@
 module
 
-public import Vane.Backend.SyncAndEmit
-import Vane.Backend.MemoryPlan
+public import Vane.Backend.SyncAndEmit.Types
+import Vane.Backend.MemoryPlan.TilePlan
+import Vane.Backend.SyncAndEmit
 
 public section
 

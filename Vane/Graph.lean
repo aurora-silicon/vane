@@ -1,6 +1,7 @@
 module
 
-public import Vane.Backend.SyncAndEmit
+public import Vane.Backend.SyncAndEmit.Types
+import Vane.Backend.SyncAndEmit
 
 public section
 

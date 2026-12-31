@@ -1,6 +1,7 @@
 module
 
 public import Vane.UnifiedChain
+import Vane.Backend.SyncAndEmit
 
 public section
 

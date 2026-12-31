@@ -1,7 +1,8 @@
 module
 
 public import Test.Harness
-import Vane.Backend.MemoryPlan
+import Vane.Backend.MemoryPlan.TilePlan
+import Vane.Backend.SyncAndEmit
 
 public section
 

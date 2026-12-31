@@ -5,6 +5,7 @@ import Test.Verified.Common
 import Vane.IR.Passes.Decompose
 import Vane.Spec.MachineMicroOp
 import Vane.Backend.ValidateDag
+import Vane.Pool.Tiling
 
 open Vane.Binary
 open Vane.Float16

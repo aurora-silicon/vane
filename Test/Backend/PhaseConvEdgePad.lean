@@ -2,6 +2,7 @@ module
 
 public import Test.Harness
 import Vane.Backend.ValidateDag
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16

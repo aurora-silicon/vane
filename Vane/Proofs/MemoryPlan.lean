@@ -1,10 +1,9 @@
 module
 
-public import Vane.Backend.MemoryPlan
 import all Vane.View
-import all Vane.Backend.MemoryPlan
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.WordLayout
+public import Vane.Backend.MemoryPlan.TilePlan
 
 public section
 

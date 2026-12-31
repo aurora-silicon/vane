@@ -5,6 +5,7 @@ import Vane.IR.Pipeline
 import Test.Verified.Common
 import Vane.Backend.LayoutSelect
 import Vane.Backend.ValidateStripDag
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16

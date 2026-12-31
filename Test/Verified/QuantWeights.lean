@@ -4,6 +4,7 @@ public import Test.Harness
 import Test.Verified.Common
 import Vane.Backend.LayoutSelect
 import Vane.WeightTemplate
+import Vane.Backend.SyncAndEmit
 
 open Vane.Binary
 open Vane.Float16

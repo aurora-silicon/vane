@@ -1,6 +1,5 @@
 module
 
-import all Vane.Backend.SyncAndEmit
 public import Vane.Proofs.Sync.StepBasics
 import Vane.Proofs.Sync.StepCore
 import Vane.Proofs.Sync.Basic

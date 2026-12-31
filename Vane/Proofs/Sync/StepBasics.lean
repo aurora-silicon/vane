@@ -1,10 +1,8 @@
 module
 
-import all Vane.Backend.SyncAndEmit
-public import Vane.Backend.SyncAndEmit
-public import Vane.Reach
 import Vane.Proofs.Sync.Coverage
 import Vane.Proofs.Verify.Basic
+public import Vane.Backend.SyncAndEmit.Sync
 
 public section
 

@@ -50,6 +50,7 @@ public import Vane.Proofs.BackendPe
 public import Vane.Proofs.BackendNeAct
 public import Vane.Proofs.BackendDag.Core.MemPort
 public import Vane.Proofs.BackendDag.Core.NeNorm
+public import Vane.Proofs.BackendDag.MatmulHelpers
 public import Vane.Proofs.BackendDag.View.Helpers
 public import Vane.Proofs.BackendDag.View.Dma
 public import Vane.Proofs.BackendDag.Shared
@@ -96,6 +97,7 @@ public import Vane.Proofs.MachineFootprint.Concurrency.Actions
 public import Vane.Proofs.MachineFootprint.Concurrency
 public import Vane.Proofs.MachineFootprint.StepEquiv.Helpers
 public import Vane.Proofs.MachineFootprint.Refinement
+public import Vane.Proofs.DonatedConcurrent.Helpers
 public import Vane.Proofs.DonatedConcurrent
 public import Vane.Proofs.BackendStripDag.Common
 public import Vane.Proofs.BackendWStripDag.Helpers
@@ -133,6 +135,7 @@ public import Vane.Proofs.VerifyChain.StageInit
 public import Vane.Proofs.VerifyChain.StageInputs
 public import Vane.Proofs.VerifyChain.StageStep
 public import Vane.Proofs.VerifyChain
+public import Vane.Proofs.VerifyTileView.MacrosCommon
 public import Vane.Proofs.VerifyTileView.MacrosH
 public import Vane.Proofs.VerifyTileView.MacrosW
 public import Vane.Proofs.VerifyTileView

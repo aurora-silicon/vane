@@ -4,8 +4,6 @@ public import Vane.Proofs.MemoryPlan
 public import Vane.Proofs.Sync
 import all Vane.Verify
 import all Vane.View
-import all Vane.Backend.MemoryPlan
-import all Vane.Backend.SyncAndEmit
 import Vane.Proofs.Alloc
 import Vane.Proofs.Emit
 import Vane.Proofs.CoreIR
@@ -16,6 +14,7 @@ public import Vane.Backend.ChannelSplit
 public import Vane.Proofs.BackendPass.Decompose
 import Vane.Proofs.BackendPass
 public import Vane.Proofs.Verify.Basic
+public import Vane.Backend.SyncAndEmit.Emit
 
 public section
 
