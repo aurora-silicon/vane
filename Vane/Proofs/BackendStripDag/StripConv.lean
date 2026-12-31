@@ -452,7 +452,8 @@ private theorem sliceTensor_bget {d outD : TensorDims} {lo hi : Nat}
     have hOut1 : outD.h = 1 := hdH.symm.trans hd1
     have hLo0 : lo = 0 := by have := oy.isLt; omega
     have hSub1 : (hi - lo == 1) = true := beq_iff_eq.mpr (by have := oy.isLt; omega)
-    rw [hSub1, if_pos (rfl : true = true), if_pos (rfl : true = true)]
+    rw [hSub1]
+    simp only [↓reduceIte]
     omega
   | false =>
     simp only [Bool.false_eq_true, ↓reduceIte]
