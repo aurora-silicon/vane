@@ -250,7 +250,7 @@ def propagateStripIntervals
         if rowOff > 0 then
           let pSh ← lookupShape shMap g.nodes[prodIdx]!.outputs[0]!.1 g.nodes[prodIdx]!.name
           let l2Row := pSh.c * (2 * alignUp pSh.w 8)
-          if (rowOff * l2Row) % dmaLineBytes != 0 then
+          if (rowOff * l2Row) % Vane.Program.dmaLineBytes != 0 then
             throw s!"spatial strip fusion ineligible: internal skip crop on node '{g.nodes[prodIdx]!.name}' requires 64B-aligned L2 row offset (rowOff={rowOff}, rowBytes={l2Row})"
 
   pure (outIntervals, reqIn)

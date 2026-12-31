@@ -410,7 +410,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   -- 13. Positive: all 5 scale-decomposed FSR 4.0.3 U-Net stage topologies + 3-stage middle (T09..T40) on H17
   --     auto-strip to 0 B DRAM scratch and pass full HWX verification!
   tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 1 Enc (T00..T08, conv2x2 s=2 + 2 ResBlocks) H17 auto-strip achieves 0B scratch" (do
-    let mut nodes : Array Vane.Graph.GraphNode := #[
+    let nodes : Array Vane.Graph.GraphNode := #[
       { id := "down1", inputs := #["x"], op := .conv 2 2 .dense 16 32 2 2 .valid (mkTestW2x2 16 32 1) (some (mkTestBias 32)) .relu }
     ]
     let (nodes1, r1) := pushResBlock nodes "s1_r1" "down1" 32 3
@@ -427,7 +427,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   ))
 
   tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 2 Enc (T09..T17, conv2x2 s=2 + 2 ResBlocks) H17 auto-strip achieves 0B scratch" (do
-    let mut nodes : Array Vane.Graph.GraphNode := #[
+    let nodes : Array Vane.Graph.GraphNode := #[
       { id := "down2", inputs := #["p2"], op := .conv 2 2 .dense 32 64 2 2 .valid (mkTestW2x2 32 64 2) (some (mkTestBias 64)) .relu }
     ]
     let (nodes1, r1) := pushResBlock nodes "s2_r1" "down2" 64 5
@@ -444,7 +444,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   ))
 
   tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Bottleneck (T18..T30, conv2x2 s=2 + 3 ResBlocks) H17 auto-strip achieves 0B scratch" (do
-    let mut nodes : Array Vane.Graph.GraphNode := #[
+    let nodes : Array Vane.Graph.GraphNode := #[
       { id := "down3", inputs := #["p5"], op := .conv 2 2 .dense 64 64 2 2 .valid (mkTestW2x2 64 64 3) (some (mkTestBias 64)) .relu }
     ]
     let (nodes1, r1) := pushResBlock nodes "bn_r1" "down3" 64 11
@@ -462,7 +462,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   ))
 
   tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 2 Dec (T31..T40, 2-input phase_conv1x1 + pe_add + 2 ResBlocks) H17 auto-strip achieves 0B scratch" (do
-    let mut nodes : Array Vane.Graph.GraphNode := #[
+    let nodes : Array Vane.Graph.GraphNode := #[
       { id := "up2", inputs := #["p9"], op := .conv1x1 64 64 (mkTestWPhase1x1 64 64 4) (some (mkTestBias (64 * 4))) .none none 2 2 false },
       { id := "fuse2", inputs := #["p5", "up2"], op := .pe2 .add false }
     ]
@@ -483,7 +483,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   ))
 
   tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 1 Dec (T41..T51, 2-input phase_conv1x1 + pe_add + 2 ResBlocks + phase_conv1x1) H17 auto-strip achieves 0B scratch" (do
-    let mut nodes : Array Vane.Graph.GraphNode := #[
+    let nodes : Array Vane.Graph.GraphNode := #[
       { id := "up1", inputs := #["p11"], op := .conv1x1 64 32 (mkTestWPhase1x1 64 32 6) (some (mkTestBias (32 * 4))) .none none 2 2 false },
       { id := "fuse1", inputs := #["p2", "up1"], op := .pe2 .add false }
     ]
@@ -510,7 +510,7 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
   ))
 
   tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 3-Stage Middle (T09..T40 fused Stage 2 Enc + Bottleneck + Stage 2 Dec) H17 auto-strip achieves 0B scratch" (do
-    let mut nodes : Array Vane.Graph.GraphNode := #[
+    let nodes : Array Vane.Graph.GraphNode := #[
       { id := "down2", inputs := #["p2"], op := .conv 2 2 .dense 32 32 2 2 .valid (mkTestW2x2 32 32 2) (some (mkTestBias 32)) .relu }
     ]
     let (nodes, r1) := pushResBlock nodes "m_s2_r1" "down2" 32 5

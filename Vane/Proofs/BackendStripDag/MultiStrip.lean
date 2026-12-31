@@ -415,7 +415,7 @@ private theorem validateMultiStripStep_sound
     {nd : DagAneNode} {nds : List DagAneNode} {task : DecodedTask}
     {restTasks remTasks : List DecodedTask} {outLo outHi inLo inHi : Nat}
     {ivs : List ((Nat × Nat) × (Nat × Nat))} {stripLoc : StripLiveLocMap} {st : ProgState}
-    (hFullGt1 : 1 < hFull) (hY01 : y0 < y1) (hY1Le : y1 ≤ hFull)
+    (_hFullGt1 : 1 < hFull) (hY01 : y0 < y1) (hY1Le : y1 ≤ hFull)
     (hOutNd : (outputs.toList.map (·.id)).Nodup)
     (hAllOutsH : ∀ j : Fin outputs.size, (outputs[j]'j.isLt).dims.h = hFull)
     (hNdV : nd.Valid sEnv) (hRestV : DagNodesValid ((nd.outId, nd.outDims) :: sEnv) nds sEnvOut)

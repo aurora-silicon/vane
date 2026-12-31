@@ -409,10 +409,10 @@ private theorem resolveStripInput_sound
     apply strip_ebind_guard hRes; clear hRes; intro hCond hPure; cases hPure
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
     rcases hCond with ⟨⟨⟨_, _⟩, hFullEq⟩, _⟩
-    subst hFullEq
-    rcases hInv.2.1 v surf inFullD (lookupStripInput_mem hIn) with ⟨_, _, _, t, htLookup, hRead⟩
-    exact ⟨t, htLookup, surfaceOf inFullD t, hRead, fun ch oy col =>
-      surfaceOf_getD_stripInputPort surf inFullD t hHi ch oy col⟩
+    subst inFullD
+    rcases hInv.2.1 v surf fullD (lookupStripInput_mem hIn) with ⟨_, _, _, t, htLookup, hRead⟩
+    exact ⟨t, htLookup, surfaceOf fullD t, hRead, fun ch oy col =>
+      surfaceOf_getD_stripInputPort surf fullD t hHi ch oy col⟩
   | none =>
     rw [hIn] at hRes; dsimp only at hRes
     apply strip_ebind_some hRes; clear hRes; intro locEntry hLoc hRest
@@ -424,7 +424,7 @@ private theorem resolveStripInput_sound
       ⟨_, _, _, fullD', hVHi, t, hFull'H, hDEq2, htLookup, hRegM⟩
     have hFD : fullD' = fullD := by
       subst hDEq2; cases fullD'; cases fullD
-      simp only [TensorDims.mk.injEq] at hCEq hWEq hFull'H hFullHEq ⊢
+      simp only [TensorDims.mk.injEq]
       exact ⟨hCEq, hFull'H.trans hFullHEq, hWEq⟩
     subst hFD
     exact ⟨t, htLookup, shiftRegionRows_regionMatches hVHi hLoLe hInHiLeV hRegM⟩
@@ -671,7 +671,7 @@ theorem stripDag_validateStripNodeTask_sound
       hOutPres, hFrame⟩
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
     dsimp only [validateStripNodeTask, DagAneNode.outDims] at hBody
-    rcases strip_guard3_ok hBody with ⟨hOutIv, hInIv, hNoEdge, hBody1⟩
+    rcases strip_guard3_ok hBody with ⟨hOutIv, _, hNoEdge, hBody1⟩
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOutIv
     rcases hOutIv with ⟨hOutLoHi, hOutHiLe⟩
     have hEdgeF : edgePad = false := Bool.not_eq_true'.mp hNoEdge
@@ -686,35 +686,32 @@ theorem stripDag_validateStripNodeTask_sound
     apply strip_ebind_guard hBody4; clear hBody4; intro hClsB hConv
     have hCls : classifyTask task = .neConv := by
       cases hC : classifyTask task <;> rw [hC] at hClsB <;> first | rfl | cases hClsB
-    let is1x1Phase := kh == 1 && kw == 1 && sy == 1 && sx == 1 && pt == 0 && pl == 0 &&
-      (hx == 1 || hx == 2) && (vy == 1 || vy == 2) &&
-      outDims.h == inDims.h * vy && outDims.w == inDims.w * hx
-    let is3x3 := kh == 3 && kw == 3 && sy == 1 && sx == 1 && pt == 1 && pl == 1 &&
-      hx == 1 && vy == 1 && outDims.h == inDims.h && outDims.w == inDims.w
-    let is2x2s2 := kh == 2 && kw == 2 && sy == 2 && sx == 2 && pt == 0 && pl == 0 &&
-      hx == 1 && vy == 1 && !isDw &&
-      inDims.h == 2 * outDims.h && inDims.w == 2 * outDims.w
     have hInHiDim : inHi ≤ inDims.h := by
-      by_cases h3 : is3x3 = true
-      · simp only [is3x3, h3, ↓reduceIte, decide_eq_true_eq] at hIvOk
+      cases h3 : (kh == 3 && kw == 3 && sy == 1 && sx == 1 && pt == 1 && pl == 1 &&
+          hx == 1 && vy == 1 && outDims.h == inDims.h && outDims.w == inDims.w) with
+      | true =>
+        simp only [h3, ↓reduceIte, decide_eq_true_eq] at hIvOk
         have hHiEq := congrArg Prod.snd hIvOk
         simp only [haloInBand] at hHiEq
         rw [hHiEq]; exact Nat.min_le_left _ _
-      · by_cases h2 : is2x2s2 = true
-        · simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+      | false =>
+        cases h2 : (kh == 2 && kw == 2 && sy == 2 && sx == 2 && pt == 0 && pl == 0 &&
+            hx == 1 && vy == 1 && !isDw &&
+            inDims.h == 2 * outDims.h && inDims.w == 2 * outDims.w) with
+        | true =>
+          simp only [h3, h2, Bool.false_eq_true, ↓reduceIte,
             Bool.and_eq_true, beq_iff_eq] at hIvOk
-          simp only [is2x2s2, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h2
+          simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h2
           rcases hIvOk with ⟨_, hInHiEq⟩
           rcases h2 with ⟨⟨_, hIn2Out⟩, _⟩
           omega
-        · have h1 : is1x1Phase = true := by
-            simp only [is1x1Phase, is3x3, is2x2s2, h3, h2, Bool.or_false] at hKindOk ⊢
-            exact hKindOk
-          simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+        | false =>
+          simp only [h3, h2, Bool.or_false] at hKindOk
+          simp only [h3, h2, Bool.false_eq_true, ↓reduceIte,
             Bool.and_eq_true, beq_iff_eq] at hIvOk
-          simp only [is1x1Phase, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h1
+          simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hKindOk
           rcases hIvOk with ⟨⟨⟨_, _⟩, _⟩, hInHiEq⟩
-          rcases h1 with ⟨⟨⟨_, hVy⟩, hOutHVy⟩, _⟩
+          rcases hKindOk with ⟨⟨⟨_, hVy⟩, hOutHVy⟩, _⟩
           rcases hVy with rfl | rfl <;> omega
     rcases resolveStripInput_sound hInv hInHiDim hResIn with ⟨t, htLookup, hSrcM⟩
     rcases validateDagNeConv_sound (inDims := { inDims with h := inHi - inLo })
@@ -742,30 +739,37 @@ theorem stripDag_validateStripNodeTask_sound
     have hDstM' : RegionMatches st' dst { outDims with h := outHi - outLo }
         (sliceTensor outDims outT outLo outHi hOutHiLe) := by
       refine ⟨dstBuf, hReadDst, fun ch oy col => ?_⟩
-      rw [hDstElem ch oy col]; dsimp only [sliceTensor, outT]
-      by_cases h3 : is3x3 = true
-      · simp only [is3x3, h3, ↓reduceIte, decide_eq_true_eq] at hIvOk ⊢
-        simp only [is3x3, Bool.and_eq_true, beq_iff_eq] at h3
+      cases h3 : (kh == 3 && kw == 3 && sy == 1 && sx == 1 && pt == 1 && pl == 1 &&
+          hx == 1 && vy == 1 && outDims.h == inDims.h && outDims.w == inDims.w) with
+      | true =>
+        rw [hDstElem ch oy col]; dsimp only [sliceTensor, outT]
+        simp only [h3, ↓reduceIte, decide_eq_true_eq] at hIvOk ⊢
+        simp only [Bool.and_eq_true, beq_iff_eq] at h3
         rcases h3 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hOutInH⟩, _⟩
         simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
         exact congrArg (fun x => some (act.eval x))
           (strip_neConv_eval_eq (hFull := inDims.h) t rfl ⟨hOutLoHi, hOutInH ▸ hOutHiLe⟩ hInHiDim
             (Or.inr ⟨rfl, rfl, rfl, rfl⟩) hIvOk ch.val oy.val col.val oy.isLt)
-      · by_cases h2 : is2x2s2 = true
-        · simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+      | false =>
+        cases h2 : (kh == 2 && kw == 2 && sy == 2 && sx == 2 && pt == 0 && pl == 0 &&
+            hx == 1 && vy == 1 && !isDw &&
+            inDims.h == 2 * outDims.h && inDims.w == 2 * outDims.w) with
+        | true =>
+          rw [hDstElem ch oy col]; dsimp only [sliceTensor, outT]
+          simp only [h3, h2, Bool.false_eq_true, ↓reduceIte,
             Bool.and_eq_true, beq_iff_eq] at hIvOk ⊢
-          simp only [is2x2s2, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h2
+          simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at h2
           rcases h2 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, _⟩, _⟩
           simp only [Nat.div_one, Nat.mod_one, Nat.mul_one, Nat.add_zero]
           exact congrArg (fun x => some (act.eval x))
             (strip_neConv_conv2x2_eval_eq t hInHiDim hIvOk.1 hIvOk.2 ch.val oy.val col.val oy.isLt)
-        · have h1 : is1x1Phase = true := by
-            simp only [is1x1Phase, is3x3, is2x2s2, h3, h2, Bool.or_false] at hKindOk ⊢
-            exact hKindOk
-          simp only [is3x3, is2x2s2, h3, h2, Bool.false_eq_true, ↓reduceIte,
+        | false =>
+          rw [hDstElem ch oy col]; dsimp only [sliceTensor, outT]
+          simp only [h3, h2, Bool.or_false] at hKindOk
+          simp only [h3, h2, Bool.false_eq_true, ↓reduceIte,
             Bool.and_eq_true, beq_iff_eq] at hIvOk ⊢
-          simp only [is1x1Phase, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h1
-          rcases h1 with ⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, _⟩, hVy⟩, hOutHVy⟩, _⟩
+          simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hKindOk
+          rcases hKindOk with ⟨⟨⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, rfl⟩, rfl⟩, _⟩, hVy⟩, hOutHVy⟩, _⟩
           rcases hIvOk with ⟨⟨⟨hLoMod, hHiMod⟩, hInLoEq⟩, hInHiEq⟩
           have hPy : (outLo + oy.val) % vy = oy.val % vy := by rcases hVy with rfl | rfl <;> omega
           have hQyIdx : inLo + oy.val / vy = (outLo + oy.val) / vy := by rcases hVy with rfl | rfl <;> omega
@@ -799,7 +803,7 @@ theorem stripDag_validateStripNodeTask_sound
       (kh := kh) (kw := kw) (pt := pt) (pl := pl) (act := act) hBiasOk t with ⟨outT, hEvalQ⟩
     have hEval : evalDagNode vEnv (.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act) =
         some ((outId, ⟨outDims, outT⟩) :: vEnv) := by dsimp only [evalDagNode]; rw [htLookup]; simp only [hEvalQ, ↓reduceDIte]
-    have hStripEval := evalNeConvQuantTensor_strip_eq (hFull := inDims.h) rfl ⟨hOutLoHi, hInOutH ▸ hOutHiLe⟩ hInHiDim hOutHiLe hKernel hHalo hEvalQ
+    have hStripEval := evalNeConvQuantTensor_strip_eq (hFull := inDims.h) rfl ⟨hOutLoHi, hInOutH.symm ▸ hOutHiLe⟩ hInHiDim hOutHiLe hKernel hHalo hEvalQ
     rcases validateDagNeConvQuant_sound (inDims := { inDims with h := inHi - inLo })
         (outDims := { outDims with h := outHi - outLo })
         ⟨hc0, Nat.sub_pos_of_lt hOutLoHi, hw0⟩ hActV hStripEval hInv.1 hSrcM hConv with
