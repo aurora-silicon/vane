@@ -5,7 +5,8 @@ import all Vane.Proofs.Elf.Llm.StepRules
 public import Vane.Proofs.Elf.Llm.Inv
 import Vane.Proofs.Elf.Llm.SurfaceBridge
 import Vane.Proofs.Elf.Server.LoadLoop
-import Vane.Proofs.Elf.Server.Resp
+import Vane.Proofs.Elf.Server.Inv
+import Vane.Proofs.Elf.Core.OnnxFramingComb
 import Vane.Proofs.Elf.Llm.DecodeCoreHelpers
 import Vane.Proofs.Elf.Llm.LeafLoopsIo
 
@@ -102,45 +103,13 @@ theorem readBytes_split_left {m : Arm64.Memory} {addr : BitVec 64} {a b : Nat}
 
 theorem read32_of_readBytes_u32 {m : Arm64.Memory} {addr : BitVec 64} {v : UInt32}
     (h : m.readBytes addr 4 = encodeU32LE v) :
-    m.read32 addr = v.toBitVec := by
-  have hAt : ∀ k (hk : k < 4), m.read8 (addr + BitVec.ofNat 64 k) = (encodeU32LE v)[k]'(by simp [encodeU32LE]; omega) := fun k hk => by
-    have hg := congrArg (fun l => l[k]?) h
-    rw [List.getElem?_eq_getElem (by rw [readBytes_len]; exact hk),
-        List.getElem?_eq_getElem (by simp [encodeU32LE]; exact hk), Option.some.injEq,
-        readBytes_getElem m addr 4 k hk] at hg
-    exact hg
-  unfold Mem.read32
-  rw [hAt 0 (by decide), hAt 1 (by decide), hAt 2 (by decide), hAt 3 (by decide)]
-  unfold encodeU32LE; dsimp only [List.getElem_cons_zero, List.getElem_cons_succ]
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_append, BitVec.getLsbD_ofNat, Nat.testBit_and, Nat.testBit_shiftRight]
-  have hmask : ∀ j < 8, (0xff : Nat).testBit j = true := fun j hj => by
-    match j with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl | _ + 8 => omega
-  by_cases h1 : i < 8
-  · simp [h1, hmask i h1, BitVec.getLsbD]
-  · by_cases h2 : i < 16
-    · simp [h1, show i - 8 < 8 by omega, hmask (i - 8) (by omega), show 8 + (i - 8) = i by omega, BitVec.getLsbD]
-    · by_cases h3 : i < 24
-      · simp [h1, show ¬(i - 8 < 8) by omega, show i - 8 - 8 < 8 by omega,
-          hmask (i - 8 - 8) (by omega), show 16 + (i - 8 - 8) = i by omega, BitVec.getLsbD]
-      · simp [h1, show ¬(i - 8 < 8) by omega, show ¬(i - 8 - 8 < 8) by omega,
-          show i - 8 - 8 - 8 < 8 by omega, hmask (i - 8 - 8 - 8) (by omega),
-          show 24 + (i - 8 - 8 - 8) = i by omega, BitVec.getLsbD]
-
-private theorem read64_of_readBytes_u64 {m : Arm64.Memory} {addr : BitVec 64} {v : UInt64}
-    (h : m.readBytes addr 8 = encodeU64LE v) :
-    m.read64 addr = v.toBitVec :=
-  Vane.Proofs.Elf.ServerResp.read64_of_encodeU64LE h
+    m.read32 addr = v.toBitVec :=
+  Vane.Proofs.Elf.Core.OnnxFramingComb.read32_of_encodeU32LE h
 
 private theorem readBytes_header_decode {m : Arm64.Memory} {addr : BitVec 64} {hdr : VanePacketHeader}
     (h : m.readBytes addr 16 = encodePacketHeader hdr) :
-    m.read32 addr = hdr.tag.toBitVec ∧ m.read64 (addr + 8#64) = hdr.reqId.toBitVec := by
-  unfold encodePacketHeader at h
-  rw [List.append_assoc] at h
-  obtain ⟨hTag, hRest⟩ := readBytes_split_left (a := 4) (b := 12) (by simp [encodeU32LE]) h
-  obtain ⟨_, hReqId⟩ := readBytes_split_left (a := 4) (b := 8) (by simp [encodeU32LE]) hRest
-  rw [bv64_add_ofNat_eq] at hReqId
-  exact ⟨read32_of_readBytes_u32 hTag, read64_of_readBytes_u64 hReqId⟩
+    m.read32 addr = hdr.tag.toBitVec ∧ m.read64 (addr + 8#64) = hdr.reqId.toBitVec :=
+  Vane.Proofs.Elf.Core.OnnxFramingComb.readBytes16_parts h
 
 theorem readBytes_u32List_decode {m : Arm64.Memory} {addr : BitVec 64} (xs : List UInt32)
     (h : m.readBytes addr (4 * xs.length) = xs.flatMap encodeU32LE) :
@@ -220,17 +189,8 @@ theorem readBytes_20b_resp_eq {m : Arm64.Memory} {respBuf : BitVec 64}
     (h4 : m.read32 (respBuf + 4#64) = 0#32)
     (h8 : m.read64 (respBuf + 8#64) = reqId.toBitVec)
     (h16 : m.read32 (respBuf + 16#64) = val.toBitVec) :
-    m.readBytes respBuf 20 = encodePacketHeader { tag := tag, reqId := reqId } ++ encodeU32LE val := by
-  unfold encodePacketHeader
-  have h20 : (20 : Nat) = 4 + (4 + (8 + 4)) := rfl
-  rw [h20, readBytes_add, readBytes_add, readBytes_add]
-  simp only [List.append_assoc]
-  rw [readBytes4_eq_encodeU32LE m respBuf tag h0,
-      readBytes4_eq_encodeU32LE m (respBuf + BitVec.ofNat 64 4) 0 h4,
-      bv64_add_ofNat_eq,
-      readBytes8_eq_encodeU64LE m (respBuf + BitVec.ofNat 64 (4 + 4)) reqId h8,
-      bv64_add_ofNat_eq,
-      readBytes4_eq_encodeU32LE m (respBuf + BitVec.ofNat 64 (4 + 4 + 8)) val h16]
+    m.readBytes respBuf 20 = encodePacketHeader { tag := tag, reqId := reqId } ++ encodeU32LE val :=
+  Vane.Proofs.Elf.Core.OnnxFramingComb.readBytes_20b_resp_eq h0 h4 h8 h16
 
 -- ============================================================================
 -- 3. Shared I/O Helpers: `llm_read_reqBuf_full`, `llm_read_hdr_from_96`,

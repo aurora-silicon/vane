@@ -4,7 +4,7 @@ import all Vane.Proofs.Elf.Server.Loader
 import Vane.Proofs.Elf.ServerStepComb
 public import Vane.Proofs.Elf.Server.Inv
 public import Vane.Proofs.Elf.Core.GuardBridge
-import all Vane.Proofs.Elf.Core.GuardBridge
+import Vane.Proofs.Elf.Core.OnnxFramingComb
 import Vane.Proofs.Elf.Core.VaneSep.Hoare
 
 /-!
@@ -46,6 +46,7 @@ open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Loader
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.GuardBridge
+open Vane.Proofs.Elf.Core.OnnxFramingComb
 open Vane.Proofs.Elf.ServerDecode
 open Vane.Proofs.Elf.ServerLayout
 open Vane.Proofs.Elf.ServerLoader
@@ -702,6 +703,18 @@ theorem shm_out_copy_run {target : TaskStream.Target} {chain buf srv} {P : Compi
 -- 4. Two-Pass FP16 Input-Domain Guard Loops (`pcAt 107 .. 138`)
 -- ============================================================================
 
+private theorem srvFp16GuardFetches {chain buf srv} {P : CompiledServerPlan chain buf srv}
+    {ctx : ServerLoadedCtx P} {m : Arm64.Memory} (hmem : ServerMemOk P ctx m) :
+    Fp16GuardFetches m 107 226 228 0x1b4#64 0x184#64 0x178#64 :=
+  { fetch := fun k hk => by
+      match k with
+      | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30 =>
+        exact fetch_serverStart_eq hmem (by decide) rfl
+      | _ + 31 => omega
+    hErrNan := by unfold pcAt; decide
+    hErrNeEq := by unfold pcAt; decide
+    hErrNeHi := by unfold pcAt; decide }
+
 /-- Pass 1 halfword scan (`check_nan_loop`, `pcAt 113`): scans `rem = 2 * k` remaining bytes
     starting at `inPtr + 2 * i`. Branches to `pcAt 226` (`err_fp16_nan`) on any NaN; otherwise
     exits to `pcAt 121` (`check_nenorm_start`) leaving `mem`, `os`, `dev`, and `x15` untouched. -/
@@ -730,68 +743,10 @@ theorem check_nan_loop_run {target : TaskStream.Target} {chain buf srv} {P : Com
        (s'.cpu.pc = pcAt 226 ∧ ¬(∀ j, i ≤ j → 2 * j + 1 < frameBytes.length → isF16NaN (readHalfwordLE frameBytes j) = false))) →
       VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr := by
-  have hLen : frameBytes.length = P.L.totalInputBytes := by rw [← hfb, readBytes_len]
   have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  induction k generalizing s i with
-  | zero =>
-    refine ss_cbz_true 113 121 .x10 0x20#64 hinv.running hpc hinv.memOk (by simpa using hx10) ?_
-    exact hcont _ (serverExecInv_of_unchanged hinv hinv.running rfl rfl rfl (fun _ _ => rfl))
-      rfl rfl rfl hx15 (Or.inl ⟨rfl, fun j hj1 hj2 => by omega⟩)
-  | succ k' ih =>
-    have hnz : s.cpu.readReg64 Reg.x10 ≠ 0#64 := by
-      rw [hx10]; exact bss_addr_ne_of_disjoint (a := 2 * (k' + 1)) (b := 0) (by omega) (by omega) (by decide)
-    have hsplit : P.L.totalInputBytes = 2 * i + (2 + 2 * k') := by omega
-    have hr2 : s.cpu.mem.canRead (inPtr + BitVec.ofNat 64 (2 * i)) 2 = true :=
-      (canRead_add_split (canRead_add_split (hsplit ▸ hread)).2).1
-    let u : BitVec 16 := s.cpu.mem.read16 (inPtr + BitVec.ofNat 64 (2 * i))
-    have hHwEq : UInt16.ofBitVec u = readHalfwordLE frameBytes i := read16_of_readBytes_bv hfb (by omega)
-    have hHiIff : (u.zeroExtend 64 &&& 0x7fff#64).toNat > 0x7c00 ↔ isF16NaN (readHalfwordLE frameBytes i) = true := by
-      rw [← hHwEq]; exact bv64_nan_check_iff u
-    refine ss_cbz_false 113 .x10 0x20#64 hinv.running hpc hinv.memOk hnz ?_
-    refine ss_ldrh 114 .x0 .x9 0#64 (inPtr + BitVec.ofNat 64 (2 * i)) u hinv.running rfl hinv.memOk
-      (by rw [setPC_readReg64, hx9, BitVec.add_zero]) hr2 rfl ?_
-    refine ss_andReg 115 .x0 .x0 .x12 (u.zeroExtend 64 &&& 0x7fff#64) hinv.running rfl hinv.memOk
-      (by simp only [setPC_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide,
-            show (12#5 == 31#5) = false by decide, show (12#5 == 0#5) = false by decide,
-            Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx12]) ?_
-    refine ss_cmpReg 116 .x0 .x13 hinv.running rfl hinv.memOk ?_
-    by_cases hBad : (u.zeroExtend 64 &&& 0x7fff#64).toNat > 0x7c00
-    · have hCondTrue : ConditionHolds .HI (AddWithCarry64 (u.zeroExtend 64 &&& 0x7fff#64) (~~~0x7c00#64) true).2 = true := by
-        rw [(condHolds_after_cmp64 _ _).2.2.2.2.1, decide_eq_true_iff]; exact hBad
-      refine ss_bCond_true 117 226 .HI 0x1b4#64 hinv.running rfl hinv.memOk (by
-        simp only [setPC_pstate, setPState_pstate, setPC_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide, show (13#5 == 31#5) = false by decide, show (13#5 == 0#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx13]; exact hCondTrue) ?_
-      apply srv_with_state; intro sE hsE
-      refine hcont sE (serverExecInv_of_unchanged hinv (by rw [hsE]; exact hinv.running) (by rw [hsE]; rfl) (by rw [hsE]; rfl)
-        (by rw [hsE]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, hsE, readReg64_writeReg64_gpr]))
-        (by rw [hsE]; rfl) (by rw [hsE]; rfl) (by rw [hsE]) (by rw [hsE]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx15])
-        (Or.inr ⟨by rw [hsE]; rfl, fun hall => by
-          have := hall i (Nat.le_refl _) (by omega); have htrue := hHiIff.mp hBad; rw [this] at htrue; cases htrue⟩)
-    · have hCondFalse : ConditionHolds .HI (AddWithCarry64 (u.zeroExtend 64 &&& 0x7fff#64) (~~~0x7c00#64) true).2 = false := by
-        rw [(condHolds_after_cmp64 _ _).2.2.2.2.1, decide_eq_false_iff_not]; exact hBad
-      have hOkI : isF16NaN (readHalfwordLE frameBytes i) = false := by
-        cases hc : isF16NaN (readHalfwordLE frameBytes i) with
-        | false => rfl | true => exact False.elim (hBad (hHiIff.mpr hc))
-      refine ss_bCond_false 117 .HI 0x1b4#64 hinv.running rfl hinv.memOk (by
-        simp only [setPC_pstate, setPState_pstate, setPC_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide, show (13#5 == 31#5) = false by decide, show (13#5 == 0#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx13]; exact hCondFalse) ?_
-      refine ss_addImm 118 .x9 .x9 2#12 false (inPtr + BitVec.ofNat 64 (2 * (i + 1))) hinv.running rfl hinv.memOk
-        (by simp only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (9#5 == 31#5) = false by decide, show (9#5 == 0#5) = false by decide, Bool.false_eq_true, ↓reduceIte, hx9]; change inPtr + BitVec.ofNat 64 (2 * i) + BitVec.ofNat 64 2 = _; rw [bv64_add_add_ofNat, show 2 * i + 2 = 2 * (i + 1) by omega]) ?_
-      refine ss_subImm 119 .x10 .x10 2#12 false (BitVec.ofNat 64 (2 * k')) hinv.running rfl hinv.memOk
-        (by simp only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (10#5 == 31#5) = false by decide, show (10#5 == 9#5) = false by decide, show (10#5 == 0#5) = false by decide, Bool.false_eq_true, ↓reduceIte, hx10]; change BitVec.ofNat 64 (2 * (k' + 1)) - BitVec.ofNat 64 2 = _; rw [bv64_sub_ofNat (by omega) (by omega), show 2 * (k' + 1) - 2 = 2 * k' by omega]) ?_
-      refine ss_b 120 113 0xffffffffffffffe4#64 hinv.running rfl hinv.memOk ?_
-      apply srv_with_state; intro s1 hs1
-      refine ih (s := s1) (i := i + 1) (by omega)
-        (serverExecInv_of_unchanged hinv (by rw [hs1]; exact hinv.running) (by rw [hs1]; rfl) (by rw [hs1]; rfl)
-          (by rw [hs1]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, hs1, readReg64_writeReg64_gpr]))
-        (by rw [hs1]; rfl) (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx15])
-        (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr]) (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr])
-        (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx12]) (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx13])
-        (by rw [hs1]; exact hread) (by rw [hs1]; exact hfb) ?_
-      intro s' hinv' hmem' hos' hdev' hx15' hres'
-      rcases hres' with ⟨hpc', hall'⟩ | ⟨hpc', hnot'⟩
-      · exact hcont s' hinv' (hmem'.trans (by rw [hs1]; rfl)) (hos'.trans (by rw [hs1]; rfl)) (hdev'.trans (by rw [hs1])) hx15'
-          (Or.inl ⟨hpc', fun j hj1 hj2 => if hjeq : j = i then hjeq ▸ hOkI else hall' j (by omega) hj2⟩)
-      · exact hcont s' hinv' (hmem'.trans (by rw [hs1]; rfl)) (hos'.trans (by rw [hs1]; rfl)) (hdev'.trans (by rw [hs1])) hx15'
-          (Or.inr ⟨hpc', fun hall => hnot' fun j hj1 hj2 => hall j (by omega) hj2⟩)
+  exact check_nan_loop_core k (by omega) hsum hinv.running hpc (srvFp16GuardFetches hinv.memOk)
+    hx15 hx9 hx10 hx12 hx13 hread hfb fun s' hrun' hmem' hos' hdev' hcs' hx15' hres' =>
+      hcont s' (serverExecInv_of_unchanged hinv hrun' hmem' (by rw [hos']) (by rw [hdev']) hcs') hmem' hos' hdev' hx15' hres'
 
 /-- Pass 2 halfword scan (`check_nenorm_loop`, `pcAt 128`): scans `rem = 2 * k` remaining bytes
     starting at `inPtr + 2 * i`. Branches to `pcAt 228` (`err_fp16_nenorm`) on `-0.0` or NaN;
@@ -822,82 +777,10 @@ theorem check_nenorm_loop_run {target : TaskStream.Target} {chain buf srv} {P : 
        (s'.cpu.pc = pcAt 228 ∧ ¬(∀ j, i ≤ j → 2 * j + 1 < frameBytes.length → neNorm (readHalfwordLE frameBytes j) = readHalfwordLE frameBytes j))) →
       VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr := by
-  have hLen : frameBytes.length = P.L.totalInputBytes := by rw [← hfb, readBytes_len]
   have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  induction k generalizing s i with
-  | zero =>
-    refine ss_cbz_true 128 138 .x10 0x28#64 hinv.running hpc hinv.memOk (by simpa using hx10) ?_
-    exact hcont _ (serverExecInv_of_unchanged hinv hinv.running rfl rfl rfl (fun _ _ => rfl))
-      rfl rfl rfl hx15 (Or.inl ⟨rfl, fun j hj1 hj2 => by omega⟩)
-  | succ k' ih =>
-    have hnz : s.cpu.readReg64 Reg.x10 ≠ 0#64 := by
-      rw [hx10]; exact bss_addr_ne_of_disjoint (a := 2 * (k' + 1)) (b := 0) (by omega) (by omega) (by decide)
-    have hsplit : P.L.totalInputBytes = 2 * i + (2 + 2 * k') := by omega
-    have hr2 : s.cpu.mem.canRead (inPtr + BitVec.ofNat 64 (2 * i)) 2 = true :=
-      (canRead_add_split (canRead_add_split (hsplit ▸ hread)).2).1
-    let u : BitVec 16 := s.cpu.mem.read16 (inPtr + BitVec.ofNat 64 (2 * i))
-    have hHwEq : UInt16.ofBitVec u = readHalfwordLE frameBytes i := read16_of_readBytes_bv hfb (by omega)
-    have hBadIff : (u.zeroExtend 64 = 0x8000#64 ∨ (u.zeroExtend 64 &&& 0x7fff#64).toNat > 0x7c00) ↔
-        neNorm (readHalfwordLE frameBytes i) ≠ readHalfwordLE frameBytes i := by
-      rw [← hHwEq]; exact bv64_nenorm_check_iff u
-    refine ss_cbz_false 128 .x10 0x28#64 hinv.running hpc hinv.memOk hnz ?_
-    refine ss_ldrh 129 .x0 .x9 0#64 (inPtr + BitVec.ofNat 64 (2 * i)) u hinv.running rfl hinv.memOk
-      (by rw [setPC_readReg64, hx9, BitVec.add_zero]) hr2 rfl ?_
-    refine ss_cmpReg 130 .x0 .x14 hinv.running rfl hinv.memOk ?_
-    by_cases hNeg0 : u.zeroExtend 64 = 0x8000#64
-    · have hEqT : ConditionHolds .EQ (AddWithCarry64 (u.zeroExtend 64) (~~~0x8000#64) true).2 = true := by
-        rw [(condHolds_after_cmp64 _ _).1, hNeg0]; rfl
-      refine ss_bCond_true 131 228 .EQ 0x184#64 hinv.running rfl hinv.memOk (by
-        simp only [setPC_pstate, setPState_pstate, setPC_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide, show (14#5 == 31#5) = false by decide, show (14#5 == 0#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx14]; exact hEqT) ?_
-      apply srv_with_state; intro sE hsE
-      refine hcont sE (serverExecInv_of_unchanged hinv (by rw [hsE]; exact hinv.running) (by rw [hsE]; rfl) (by rw [hsE]; rfl)
-        (by rw [hsE]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, hsE, readReg64_writeReg64_gpr]))
-        (by rw [hsE]; rfl) (by rw [hsE]; rfl) (by rw [hsE]) (by rw [hsE]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx15])
-        (Or.inr ⟨by rw [hsE]; rfl, fun hall => hBadIff.mp (Or.inl hNeg0) (hall i (Nat.le_refl _) (by omega))⟩)
-    · have hEqF : ConditionHolds .EQ (AddWithCarry64 (u.zeroExtend 64) (~~~0x8000#64) true).2 = false := by
-        rw [(condHolds_after_cmp64 _ _).1]; exact beq_false_of_ne hNeg0
-      refine ss_bCond_false 131 .EQ 0x184#64 hinv.running rfl hinv.memOk (by
-        simp only [setPC_pstate, setPState_pstate, setPC_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide, show (14#5 == 31#5) = false by decide, show (14#5 == 0#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx14]; exact hEqF) ?_
-      refine ss_andReg 132 .x0 .x0 .x12 (u.zeroExtend 64 &&& 0x7fff#64) hinv.running rfl hinv.memOk
-        (by simp only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide,
-              show (12#5 == 31#5) = false by decide, show (12#5 == 0#5) = false by decide,
-              Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx12]) ?_
-      refine ss_cmpReg 133 .x0 .x13 hinv.running rfl hinv.memOk ?_
-      by_cases hBad : (u.zeroExtend 64 &&& 0x7fff#64).toNat > 0x7c00
-      · have hCondTrue : ConditionHolds .HI (AddWithCarry64 (u.zeroExtend 64 &&& 0x7fff#64) (~~~0x7c00#64) true).2 = true := by
-          rw [(condHolds_after_cmp64 _ _).2.2.2.2.1, decide_eq_true_iff]; exact hBad
-        refine ss_bCond_true 134 228 .HI 0x178#64 hinv.running rfl hinv.memOk (by
-          simp only [setPC_pstate, setPState_pstate, setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide, show (13#5 == 31#5) = false by decide, show (13#5 == 0#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx13]; exact hCondTrue) ?_
-        apply srv_with_state; intro sE hsE
-        refine hcont sE (serverExecInv_of_unchanged hinv (by rw [hsE]; exact hinv.running) (by rw [hsE]; rfl) (by rw [hsE]; rfl)
-          (by rw [hsE]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, hsE, readReg64_writeReg64_gpr]))
-          (by rw [hsE]; rfl) (by rw [hsE]; rfl) (by rw [hsE]) (by rw [hsE]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx15])
-          (Or.inr ⟨by rw [hsE]; rfl, fun hall => hBadIff.mp (Or.inr hBad) (hall i (Nat.le_refl _) (by omega))⟩)
-      · have hCondFalse : ConditionHolds .HI (AddWithCarry64 (u.zeroExtend 64 &&& 0x7fff#64) (~~~0x7c00#64) true).2 = false := by
-          rw [(condHolds_after_cmp64 _ _).2.2.2.2.1, decide_eq_false_iff_not]; exact hBad
-        have hOkI : neNorm (readHalfwordLE frameBytes i) = readHalfwordLE frameBytes i :=
-          Decidable.byContradiction fun hne => (hBadIff.mpr hne).elim hNeg0 hBad
-        refine ss_bCond_false 134 .HI 0x178#64 hinv.running rfl hinv.memOk (by
-          simp only [setPC_pstate, setPState_pstate, setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (0#5 == 31#5) = false by decide, show (13#5 == 31#5) = false by decide, show (13#5 == 0#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte, hx13]; exact hCondFalse) ?_
-        refine ss_addImm 135 .x9 .x9 2#12 false (inPtr + BitVec.ofNat 64 (2 * (i + 1))) hinv.running rfl hinv.memOk
-          (by simp only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (9#5 == 31#5) = false by decide, show (9#5 == 0#5) = false by decide, Bool.false_eq_true, ↓reduceIte, hx9]; change inPtr + BitVec.ofNat 64 (2 * i) + BitVec.ofNat 64 2 = _; rw [bv64_add_add_ofNat, show 2 * i + 2 = 2 * (i + 1) by omega]) ?_
-        refine ss_subImm 136 .x10 .x10 2#12 false (BitVec.ofNat 64 (2 * k')) hinv.running rfl hinv.memOk
-          (by simp only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_gpr, show (10#5 == 31#5) = false by decide, show (10#5 == 9#5) = false by decide, show (10#5 == 0#5) = false by decide, Bool.false_eq_true, ↓reduceIte, hx10]; change BitVec.ofNat 64 (2 * (k' + 1)) - BitVec.ofNat 64 2 = _; rw [bv64_sub_ofNat (by omega) (by omega), show 2 * (k' + 1) - 2 = 2 * k' by omega]) ?_
-        refine ss_b 137 128 0xffffffffffffffdc#64 hinv.running rfl hinv.memOk ?_
-        apply srv_with_state; intro s1 hs1
-        refine ih (s := s1) (i := i + 1) (by omega)
-          (serverExecInv_of_unchanged hinv (by rw [hs1]; exact hinv.running) (by rw [hs1]; rfl) (by rw [hs1]; rfl)
-            (by rw [hs1]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, hs1, readReg64_writeReg64_gpr]))
-          (by rw [hs1]; rfl) (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx15])
-          (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr]) (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr])
-          (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx12]) (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx13])
-          (by rw [hs1]; simp [-BitVec.truncate_eq_setWidth, -BitVec.zeroExtend_eq_setWidth, readReg64_writeReg64_gpr, hx14]) (by rw [hs1]; exact hread) (by rw [hs1]; exact hfb) ?_
-        intro s' hinv' hmem' hos' hdev' hx15' hres'
-        rcases hres' with ⟨hpc', hall'⟩ | ⟨hpc', hnot'⟩
-        · exact hcont s' hinv' (hmem'.trans (by rw [hs1]; rfl)) (hos'.trans (by rw [hs1]; rfl)) (hdev'.trans (by rw [hs1])) hx15'
-            (Or.inl ⟨hpc', fun j hj1 hj2 => if hjeq : j = i then hjeq ▸ hOkI else hall' j (by omega) hj2⟩)
-        · exact hcont s' hinv' (hmem'.trans (by rw [hs1]; rfl)) (hos'.trans (by rw [hs1]; rfl)) (hdev'.trans (by rw [hs1])) hx15'
-            (Or.inr ⟨hpc', fun hall => hnot' fun j hj1 hj2 => hall j (by omega) hj2⟩)
+  exact check_nenorm_loop_core k (by omega) hsum hinv.running hpc (srvFp16GuardFetches hinv.memOk)
+    hx15 hx9 hx10 hx12 hx13 hx14 hread hfb fun s' hrun' hmem' hos' hdev' hcs' hx15' hres' =>
+      hcont s' (serverExecInv_of_unchanged hinv hrun' hmem' (by rw [hos']) (by rw [hdev']) hcs') hmem' hos' hdev' hx15' hres'
 
 /-- Complete two-pass FP16 input-domain guard (`in_ptr_ready`, `pcAt 107`) on `inPtr` holding
     `surfacesToBytes frame`:
@@ -924,93 +807,15 @@ theorem srv_fp16_guard_run {target : TaskStream.Target} {chain buf srv} {P : Com
        (s'.cpu.pc = pcAt 138 ∧ FramePreconditionsOk P.L.reqNonNaN P.L.reqNeNorm frame)) →
       VaneServerStepReachesTrace target done s' tr) :
     VaneServerStepReachesTrace target done s tr := by
+  have hB := srvBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
   have hMod64 := srvTotalInputBytes_mod64 P
-  have hcfg6 := srvCfg_read64_at hinv.memOk 6 P.L.totalInputBytes
-  have hcfg11 := srvCfg_read64_at hinv.memOk 11 (if P.L.reqNonNaN then 1 else 0)
-  have hcfg14 := srvCfg_read64_at hinv.memOk 14 (if P.L.reqNeNorm then 1 else 0)
-  have hPass2 : ∀ s121 : VaneState,
-      ServerExecInv P ctx s121 loaded shmBase → s121.cpu.pc = pcAt 121 →
-      s121.cpu.mem = s.cpu.mem → s121.cpu.os = s.cpu.os → s121.dev = s.dev →
-      s121.cpu.readReg64 Reg.x15 = inPtr → (P.L.reqNonNaN = false ∨ InputsNonNaN frame) →
-      VaneServerStepReachesTrace target done s121 tr := by
-    intro s121 hinv121 hpc121 hmem121 hos121 hdev121 hx15_121 hNanOk
-    refine ss_ldr64 121 .x11 .x19 0x70#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 14))
-      (BitVec.ofNat 64 (if P.L.reqNeNorm then 1 else 0)) hinv121.running hpc121 hinv121.memOk
-      (by rw [hinv121.x19_eq]; unfold CFG_VADDR; decide)
-      (by rw [hmem121]; exact hcfg14.2) (by rw [hmem121]; exact hcfg14.1) ?_
-    cases hNe : P.L.reqNeNorm with
-    | false =>
-      refine ss_cbz_true 122 138 .x11 0x40#64 hinv121.running rfl hinv121.memOk (by simp [readReg64_writeReg64_gpr]) ?_
-      apply srv_with_state; intro s' hs'
-      have hFP : FramePreconditionsOk P.L.reqNonNaN P.L.reqNeNorm frame :=
-        ⟨fun h => hNanOk.elim (fun hf => by rw [hf] at h; cases h) id, fun h => by rw [hNe] at h; cases h⟩
-      exact hcont s' (serverExecInv_of_unchanged hinv121 (by rw [hs']; exact hinv121.running) (by rw [hs']; rfl) (by rw [hs']; rfl)
-        (by rw [hs']) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs', readReg64_writeReg64_gpr]))
-        (by rw [hs']; exact hmem121) (by rw [hs']; exact hos121) (by rw [hs']; exact hdev121)
-        (by rw [hs']; simp [readReg64_writeReg64_gpr, hx15_121]) (Or.inr (Or.inr ⟨by rw [hs']; rfl, hFP⟩))
-    | true =>
-      refine ss_cbz_false 122 .x11 0x40#64 hinv121.running rfl hinv121.memOk (by simp [readReg64_writeReg64_gpr]) ?_
-      refine ss_movReg 123 .x9 .x15 inPtr hinv121.running rfl hinv121.memOk (by simp [readReg64_writeReg64_gpr, hx15_121]) ?_
-      refine ss_ldr64 124 .x10 .x19 0x30#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 6)) (BitVec.ofNat 64 P.L.totalInputBytes)
-        hinv121.running rfl hinv121.memOk (by simp [readReg64_writeReg64_gpr, hinv121.x19_eq]; unfold CFG_VADDR; decide)
-        (by simpa [hmem121] using hcfg6.2) (by simpa [hmem121] using hcfg6.1) ?_
-      refine ss_movz 125 .x12 0x7fff#16 0 0x7fff#64 hinv121.running rfl hinv121.memOk ?_
-      refine ss_movz 126 .x13 0x7c00#16 0 0x7c00#64 hinv121.running rfl hinv121.memOk ?_
-      refine ss_movz 127 .x14 0x8000#16 0 0x8000#64 hinv121.running rfl hinv121.memOk ?_
-      apply srv_with_state; intro sL hsL
-      refine check_nenorm_loop_run (inPtr := inPtr) (frameBytes := surfacesToBytes frame) (P.L.totalInputBytes / 2) (i := 0) (by omega)
-        (serverExecInv_of_unchanged hinv121 (by rw [hsL]; exact hinv121.running) (by rw [hsL]; rfl) (by rw [hsL]; rfl)
-          (by rw [hsL]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, readReg64_writeReg64_gpr]))
-        (by rw [hsL]; rfl) (by rw [hsL]; simp [readReg64_writeReg64_gpr, hx15_121])
-        (by rw [hsL]; simp only [setPC_readReg64, readReg64_writeReg64_gpr, show (9#5 == 31#5) = false by decide, show (9#5 == 14#5) = false by decide, show (9#5 == 13#5) = false by decide, show (9#5 == 12#5) = false by decide, show (9#5 == 10#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]; exact (BitVec.add_zero inPtr).symm)
-        (by rw [hsL, show 2 * (P.L.totalInputBytes / 2) = P.L.totalInputBytes by omega]; simp [readReg64_writeReg64_gpr])
-        (by rw [hsL]; simp [readReg64_writeReg64_gpr]) (by rw [hsL]; simp [readReg64_writeReg64_gpr])
-        (by rw [hsL]; simp [readReg64_writeReg64_gpr]) (by simpa [hsL, hmem121] using hread) (by simpa [hsL, hmem121] using hfb) ?_
-      intro s' hinv' hmem' hos' hdev' hx15' hres'
-      have hNeIff := bytesPassCheckMode_two_iff_inputsNeNorm frame
-      unfold bytesPassCheckMode at hNeIff; simp only [show ¬(2 = 0) by decide, show ¬(2 = 1) by decide, ↓reduceIte] at hNeIff
-      rcases hres' with ⟨hpc', hall⟩ | ⟨hpc', hnot⟩
-      · have hFP : FramePreconditionsOk P.L.reqNonNaN P.L.reqNeNorm frame :=
-          ⟨fun h => hNanOk.elim (fun hf => by rw [hf] at h; cases h) id, fun _ => hNeIff.mp fun j hj => hall j (Nat.zero_le _) hj⟩
-        exact hcont s' hinv' (hmem'.trans (by rw [hsL]; exact hmem121)) (hos'.trans (by rw [hsL]; exact hos121))
-          (hdev'.trans (by rw [hsL]; exact hdev121)) hx15' (Or.inr (Or.inr ⟨hpc', hFP⟩))
-      · exact hcont s' hinv' (hmem'.trans (by rw [hsL]; exact hmem121)) (hos'.trans (by rw [hsL]; exact hos121))
-          (hdev'.trans (by rw [hsL]; exact hdev121)) hx15' (Or.inr (Or.inl ⟨hpc', hNanOk, hNe, fun h => hnot fun j _ hj => hNeIff.mpr h j hj⟩))
-  refine ss_ldr64 107 .x11 .x19 0x58#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 11))
-    (BitVec.ofNat 64 (if P.L.reqNonNaN then 1 else 0)) hinv.running hpc hinv.memOk
-    (by rw [hinv.x19_eq]; unfold CFG_VADDR; decide) hcfg11.2 hcfg11.1 ?_
-  cases hNan : P.L.reqNonNaN with
-  | false =>
-    refine ss_cbz_true 108 121 .x11 0x34#64 hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr]) ?_
-    apply srv_with_state; intro s121 hs121
-    exact hPass2 s121 (serverExecInv_of_unchanged hinv (by rw [hs121]; exact hinv.running) (by rw [hs121]; rfl) (by rw [hs121]; rfl)
-      (by rw [hs121]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hs121, readReg64_writeReg64_gpr]))
-      (by rw [hs121]; rfl) (by rw [hs121]; rfl) (by rw [hs121]; rfl) (by rw [hs121])
-      (by rw [hs121]; simp [readReg64_writeReg64_gpr, hx15]) (Or.inl hNan)
-  | true =>
-    refine ss_cbz_false 108 .x11 0x34#64 hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr]) ?_
-    refine ss_movReg 109 .x9 .x15 inPtr hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hx15]) ?_
-    refine ss_ldr64 110 .x10 .x19 0x30#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 6)) (BitVec.ofNat 64 P.L.totalInputBytes)
-      hinv.running rfl hinv.memOk (by simp [readReg64_writeReg64_gpr, hinv.x19_eq]; unfold CFG_VADDR; decide) hcfg6.2 hcfg6.1 ?_
-    refine ss_movz 111 .x12 0x7fff#16 0 0x7fff#64 hinv.running rfl hinv.memOk ?_
-    refine ss_movz 112 .x13 0x7c00#16 0 0x7c00#64 hinv.running rfl hinv.memOk ?_
-    apply srv_with_state; intro sL hsL
-    refine check_nan_loop_run (inPtr := inPtr) (frameBytes := surfacesToBytes frame) (P.L.totalInputBytes / 2) (i := 0) (by omega)
-      (serverExecInv_of_unchanged hinv (by rw [hsL]; exact hinv.running) (by rw [hsL]; rfl) (by rw [hsL]; rfl)
-        (by rw [hsL]) (fun r hr => by rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [hsL, readReg64_writeReg64_gpr]))
-      (by rw [hsL]; rfl) (by rw [hsL]; simp [readReg64_writeReg64_gpr, hx15])
-      (by rw [hsL]; simp only [setPC_readReg64, readReg64_writeReg64_gpr, show (9#5 == 31#5) = false by decide, show (9#5 == 13#5) = false by decide, show (9#5 == 12#5) = false by decide, show (9#5 == 10#5) = false by decide, Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]; exact (BitVec.add_zero inPtr).symm)
-      (by rw [hsL, show 2 * (P.L.totalInputBytes / 2) = P.L.totalInputBytes by omega]; simp [readReg64_writeReg64_gpr])
-      (by rw [hsL]; simp [readReg64_writeReg64_gpr]) (by rw [hsL]; simp [readReg64_writeReg64_gpr])
-      (by simpa [hsL] using hread) (by simpa [hsL] using hfb) ?_
-    intro s' hinv' hmem' hos' hdev' hx15' hres'
-    have hNanIff := bytesPassCheckMode_one_iff_inputsNonNaN frame
-    unfold bytesPassCheckMode at hNanIff; simp only [show ¬(1 = 0) by decide, ↓reduceIte] at hNanIff
-    rcases hres' with ⟨hpc', hall⟩ | ⟨hpc', hnot⟩
-    · exact hPass2 s' hinv' hpc' (hmem'.trans (by rw [hsL]; rfl)) (hos'.trans (by rw [hsL]; rfl)) (hdev'.trans (by rw [hsL]))
-        hx15' (Or.inr (hNanIff.mp fun j hj => hall j (Nat.zero_le _) hj))
-    · exact hcont s' hinv' (hmem'.trans (by rw [hsL]; rfl)) (hos'.trans (by rw [hsL]; rfl)) (hdev'.trans (by rw [hsL]))
-        hx15' (Or.inl ⟨hpc', hNan, fun h => hnot fun j _ hj => hNanIff.mpr h j hj⟩)
+  exact fp16_guard_core (by omega) (by omega) hinv.running hpc (srvFp16GuardFetches hinv.memOk)
+    hx15 hinv.x19_eq
+    (srvCfg_read64_at hinv.memOk 6 P.L.totalInputBytes)
+    (srvCfg_read64_at hinv.memOk 11 (if P.L.reqNonNaN then 1 else 0))
+    (srvCfg_read64_at hinv.memOk 14 (if P.L.reqNeNorm then 1 else 0))
+    hread hfb fun s' hrun' hmem' hos' hdev' hcs' hx15' hres' =>
+      hcont s' (serverExecInv_of_unchanged hinv hrun' hmem' (by rw [hos']) (by rw [hdev']) hcs') hmem' hos' hdev' hx15' hres'
 
 end
 

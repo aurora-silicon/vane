@@ -2,6 +2,7 @@ module
 
 import all Vane.Proofs.Elf.Llm.TopKProps
 import Vane.Proofs.Elf.Core.StepRules
+import Vane.Proofs.Elf.Core.OnnxFramingComb
 public import Vane.Proofs.Elf.Llm.TopKLoopHelpers
 public import Vane.Proofs.Elf.Llm.TopKProps
 import Vane.Proofs.Elf.Llm.SurfaceBridgeBase
@@ -92,29 +93,8 @@ private theorem nat_and_255 (n : Nat) : n &&& 255 = n % 256 := by
 /-- `m.readBytes ptr 4 = encodeU32LE v` iff `m.read32 ptr = v.toBitVec`. -/
 theorem readBytes4_eq_encodeU32LE (m : Arm64.Memory) (ptr : BitVec 64) (v : UInt32)
     (h : m.read32 ptr = v.toBitVec) :
-    m.readBytes ptr 4 = encodeU32LE v := by
-  apply List.ext_getElem (by rw [readBytes_len, encodeU32LE_length])
-  intro k hk1 _
-  have hk : k < 4 := by rw [readBytes_len] at hk1; exact hk1
-  rw [readBytes_getElem _ _ _ k hk]
-  have hByte : ∀ j < 4, m.read8 (ptr + BitVec.ofNat 64 j) = (m.read32 ptr).extractLsb' (8 * j) 8 := by
-    intro j hj
-    unfold Mem.read32
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp only [BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and, BitVec.getLsbD_append]
-    match j with
-    | 0 => simp [hi]
-    | 1 => simp [hi, show ¬(8 + i < 8) by omega, show 8 + i - 8 = i by omega]
-    | 2 => simp [hi, show ¬(16 + i < 8) by omega, show ¬(16 + i - 8 < 8) by omega,
-                 show 16 + i - 8 - 8 = i by omega]
-    | 3 => simp [hi, show ¬(24 + i < 8) by omega, show ¬(24 + i - 8 < 8) by omega,
-                 show ¬(24 + i - 8 - 8 < 8) by omega, show 24 + i - 8 - 8 - 8 = i by omega]
-  rw [hByte k hk, h]
-  match k with
-  | 0 => apply BitVec.eq_of_toNat_eq; simp [encodeU32LE, UInt32.toNat_toBitVec, nat_and_255]
-  | 1 => apply BitVec.eq_of_toNat_eq; simp [encodeU32LE, UInt32.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 2 => apply BitVec.eq_of_toNat_eq; simp [encodeU32LE, UInt32.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 3 => apply BitVec.eq_of_toNat_eq; simp [encodeU32LE, UInt32.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
+    m.readBytes ptr 4 = encodeU32LE v :=
+  Vane.Proofs.Elf.Core.OnnxFramingComb.readBytes4_eq_encodeU32LE m ptr v h
 
 /-- `m.readBytes ptr 2 = encodeU16LE v` iff `m.read16 ptr = v.toBitVec`. -/
 theorem readBytes2_eq_encodeU16LE (m : Arm64.Memory) (ptr : BitVec 64) (v : UInt16)
@@ -138,47 +118,8 @@ theorem readBytes2_eq_encodeU16LE (m : Arm64.Memory) (ptr : BitVec 64) (v : UInt
 /-- `m.readBytes ptr 8 = encodeU64LE v` iff `m.read64 ptr = v.toBitVec`. -/
 theorem readBytes8_eq_encodeU64LE (m : Arm64.Memory) (ptr : BitVec 64) (v : UInt64)
     (h : m.read64 ptr = v.toBitVec) :
-    m.readBytes ptr 8 = encodeU64LE v := by
-  apply List.ext_getElem (by rw [readBytes_len]; rfl)
-  intro k hk1 _
-  have hk : k < 8 := by rw [readBytes_len] at hk1; exact hk1
-  rw [readBytes_getElem _ _ _ k hk]
-  have hByte : ∀ j < 8, m.read8 (ptr + BitVec.ofNat 64 j) = (m.read64 ptr).extractLsb' (8 * j) 8 := by
-    intro j hj
-    unfold Mem.read64
-    apply BitVec.eq_of_getLsbD_eq; intro i hi
-    simp only [BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and, BitVec.getLsbD_append]
-    match j with
-    | 0 => simp [hi]
-    | 1 => simp [hi, show ¬(8 + i < 8) by omega, show 8 + i - 8 = i by omega]
-    | 2 => simp [hi, show ¬(16 + i < 8) by omega, show ¬(16 + i - 8 < 8) by omega,
-                 show 16 + i - 8 - 8 = i by omega]
-    | 3 => simp [hi, show ¬(24 + i < 8) by omega, show ¬(24 + i - 8 < 8) by omega,
-                 show ¬(24 + i - 8 - 8 < 8) by omega, show 24 + i - 8 - 8 - 8 = i by omega]
-    | 4 => simp [hi, show ¬(32 + i < 8) by omega, show ¬(32 + i - 8 < 8) by omega,
-                 show ¬(32 + i - 8 - 8 < 8) by omega, show ¬(32 + i - 8 - 8 - 8 < 8) by omega,
-                 show 32 + i - 8 - 8 - 8 - 8 = i by omega]
-    | 5 => simp [hi, show ¬(40 + i < 8) by omega, show ¬(40 + i - 8 < 8) by omega,
-                 show ¬(40 + i - 8 - 8 < 8) by omega, show ¬(40 + i - 8 - 8 - 8 < 8) by omega,
-                 show ¬(40 + i - 8 - 8 - 8 - 8 < 8) by omega, show 40 + i - 8 - 8 - 8 - 8 - 8 = i by omega]
-    | 6 => simp [hi, show ¬(48 + i < 8) by omega, show ¬(48 + i - 8 < 8) by omega,
-                 show ¬(48 + i - 8 - 8 < 8) by omega, show ¬(48 + i - 8 - 8 - 8 < 8) by omega,
-                 show ¬(48 + i - 8 - 8 - 8 - 8 < 8) by omega, show ¬(48 + i - 8 - 8 - 8 - 8 - 8 < 8) by omega,
-                 show 48 + i - 8 - 8 - 8 - 8 - 8 - 8 = i by omega]
-    | 7 => simp [hi, show ¬(56 + i < 8) by omega, show ¬(56 + i - 8 < 8) by omega,
-                 show ¬(56 + i - 8 - 8 < 8) by omega, show ¬(56 + i - 8 - 8 - 8 < 8) by omega,
-                 show ¬(56 + i - 8 - 8 - 8 - 8 < 8) by omega, show ¬(56 + i - 8 - 8 - 8 - 8 - 8 < 8) by omega,
-                 show ¬(56 + i - 8 - 8 - 8 - 8 - 8 - 8 < 8) by omega, show 56 + i - 8 - 8 - 8 - 8 - 8 - 8 - 8 = i by omega]
-  rw [hByte k hk, h]
-  match k with
-  | 0 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, nat_and_255]
-  | 1 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 2 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 3 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 4 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 5 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 6 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
-  | 7 => apply BitVec.eq_of_toNat_eq; simp [encodeU64LE, UInt64.toNat_toBitVec, Nat.shiftRight_eq_div_pow, nat_and_255]
+    m.readBytes ptr 8 = encodeU64LE v :=
+  Vane.Proofs.Elf.Core.OnnxFramingComb.readBytes8_eq_encodeU64LE m ptr v h
 
 /-- Split `m.readBytes ptr (a + b)` into `m.readBytes ptr a ++ m.readBytes (ptr + a) b`. -/
 theorem readBytes_add (m : Arm64.Memory) (ptr : BitVec 64) (a b : Nat) :

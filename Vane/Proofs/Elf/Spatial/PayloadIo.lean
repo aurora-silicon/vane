@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.Elf.Spatial.Inv
+import Vane.Proofs.Elf.Spatial.Io
 import Vane.Proofs.Elf.Core.IoComb
 import all Vane.Proofs.Elf.Spatial.Decode
 
@@ -32,12 +33,7 @@ open Vane.Proofs.Elf.SpatialServerDecode
 open Vane.Proofs.Elf.SpatialServerLayout
 open Vane.Proofs.Elf.SpatialServerLoader
 open Vane.Proofs.Elf.SpatialServerInv
-
-private theorem spMemOk_of_frame {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
-    {ctx : SpatialLoadedCtx P} {m m' : Arm64.Memory}
-    (hmem : SpatialMemOk P ctx m) (hf : MemFramePreserved m m') :
-    SpatialMemOk P ctx m' :=
-  hmem.of_perm_meta_frozen hf.1 hf.2.1 hf.2.2
+open Vane.Proofs.Elf.SpatialServerIo
 
 private theorem spReadPayloadFetches {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {m : Arm64.Memory} (hmem : SpatialMemOk P ctx m) :
@@ -72,67 +68,6 @@ private theorem spWriteRespFetches {chain vt buf srv} {P : SpatialServerPlan cha
     fAddPtr  := hmem.codeLoaded.fetch_eq (idx := 232) (by decide) rfl
     fSubRem  := hmem.codeLoaded.fetch_eq (idx := 233) (by decide) rfl
     fBack    := hmem.codeLoaded.fetch_eq (idx := 234) (by decide) rfl }
-
-private theorem spExecInv_after_payload_read {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
-    {ctx : SpatialLoadedCtx P} {s s' : VaneState} {loaded : Nat} {shmBase : BitVec 64}
-    {off rem : Nat} (hfit : off + rem ≤ 64)
-    (hinv : SpatialExecInv P ctx s loaded shmBase)
-    (hrun' : s'.cpu.status = .Running)
-    (hf : MemFramePreserved s.cpu.mem s'.cpu.mem)
-    (hout : ∀ a, (∀ j < rem, a ≠ spBssAddr P.L (P.L.reqBufBssOff + off) + BitVec.ofNat 64 j) →
-      s'.cpu.mem.read8 a = s.cpu.mem.read8 a)
-    (hq' : s'.cpu.os.fs.stdinQueue = [])
-    (hcl' : s'.cpu.os.fs.stdioClosed = s.cpu.os.fs.stdioClosed)
-    (hfd0' : ∃ d0', s'.cpu.os.fs.fds 0#64 = some d0' ∧ d0'.kind = .stdio ∧ d0'.accMode.canRead = true)
-    (hfdn' : ∀ fd : BitVec 64, fd ≠ 0#64 → s'.cpu.os.fs.fds fd = s.cpu.os.fs.fds fd)
-    (hane' : s'.dev.ane = s.dev.ane)
-    (hregs : ∀ r : BitVec 5,
-      r = 19#5 ∨ r = 20#5 ∨ r = 21#5 ∨ r = 23#5 ∨ r = 24#5 ∨ r = 25#5 ∨ r = 28#5 →
-      s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) :
-    SpatialExecInv P ctx s' loaded shmBase := by
-  have hB := spBss_bounds P; have hMax := P.L.userEnd_le
-  have hMaxV : MAX_USER_END = 2 ^ 37 := rfl; have hMaxFds : AsmCore.FsState.maxOpenFds = 1024 := rfl
-  have hld := hinv.loadedLe
-  have hSlotFds : ∀ j < loaded, s'.cpu.mem.read64 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * j)) = BitVec.ofNat 64 (4 + j) := by
-    intro j hj; rw [← hinv.slotFdsMem j hj]
-    apply read64_eq_of_read8; intro b hb
-    rw [spBssAddr_add]
-    exact hout _ fun k hk heq => by
-      rw [spBssAddr_add] at heq; exact bss_addr_ne_of_disjoint (by omega) (by omega) (by omega) heq
-  exact {
-    running := hrun'
-    memOk := spMemOk_of_frame hinv.memOk hf
-    shmMapped := hinv.shmMapped.of_perm_meta hf.2.1 hf.2.2
-    shmState := by rw [hane']; exact hinv.shmState
-    loadedLe := hinv.loadedLe
-    x19_eq := by rw [hregs 19#5 (by simp), hinv.x19_eq]
-    x20_eq := by rw [hregs 20#5 (by simp), hinv.x20_eq]
-    x21_eq := by rw [hregs 21#5 (by simp), hinv.x21_eq]
-    x23_eq := by rw [hregs 23#5 (by simp), hinv.x23_eq]
-    x24_eq := by rw [hregs 24#5 (by simp), hinv.x24_eq]
-    x25_eq := by rw [hregs 25#5 (by simp), hinv.x25_eq]
-    x28_eq := by rw [hregs 28#5 (by simp), hinv.x28_eq]
-    stdioClosed0 := by rw [hcl']; exact hinv.stdioClosed0
-    stdinQueueNil := hq'
-    fd0 := hfd0'
-    fd1 := by rw [hfdn' 1#64 (by decide)]; exact hinv.fd1
-    fd3 := by rw [hfdn' 3#64 (by decide)]; exact hinv.fd3
-    aneOpen := fun j hj => by
-      have hne : BitVec.ofNat 64 (4 + j) ≠ 0#64 :=
-        bss_addr_ne_of_disjoint (a := 4 + j) (b := 0) (by omega) (by omega) (by decide)
-      unfold isAneFd; rw [hfdn' _ hne]; exact hinv.aneOpen j hj
-    fdsFree := fun n h1 h2 => by
-      have hne : BitVec.ofNat 64 n ≠ 0#64 :=
-        bss_addr_ne_of_disjoint (a := n) (b := 0) (by omega) (by omega) (by decide)
-      rw [hfdn' _ hne]; exact hinv.fdsFree n h1 h2
-    slotFdsMem := hSlotFds
-    aneSlots := by rw [hane']; exact hinv.aneSlots
-    dmabufsNone := by rw [hane']; exact hinv.dmabufsNone
-    fencesNone := by rw [hane']; exact hinv.fencesNone
-    weightsNone := by rw [hane']; exact hinv.weightsNone
-    deviceFaultNone := by rw [hane']; exact hinv.deviceFaultNone
-    loadsTotalEq := by rw [hane']; exact hinv.loadsTotalEq
-  }
 
 -- ============================================================================
 -- 2. `read_payload_loop` (`pcAt 84`): Complete 4B & Truncated Payload
@@ -175,7 +110,7 @@ theorem sp_read_payload_loop_full {target : TaskStream.Target} {chain vt buf srv
     (fun m' hf => spReadPayloadFetches (spMemOk_of_frame hinv.memOk hf))
     hx9 hx10 hx14 (hinv.memOk.canWrite_bss (by omega)) hfd0 hdk0 hdr0 hdrop ?_
   intro s' hrun' hpc' hf' hrb' hout' hdrop' hq' hcl' hfd0' hfdn' hane' htr' hreg'
-  have hinv' := spExecInv_after_payload_read (off := 16 + got) (rem := rem) (by omega) hinv hrun' hf'
+  have hinv' := spExecInv_after_pipe_read (off := 16 + got) (rem := rem) (by omega) hinv hrun' hf'
     (by simpa [Nat.add_assoc] using hout') (hq'.trans hinv.stdinQueueNil) hcl' hfd0' hfdn' hane'
     (fun r hr => by
       rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
@@ -219,7 +154,7 @@ theorem sp_read_payload_loop_trunc {target : TaskStream.Target} {chain vt buf sr
   intro s' hrun' hpc' hf' hout' hq' hcl' hfd0' hfdn' hane' htr' hreg'
   have houtAssoc : ∀ a, (∀ j < rem, a ≠ spBssAddr P.L (P.L.reqBufBssOff + (16 + got)) + BitVec.ofNat 64 j) →
       s'.cpu.mem.read8 a = s.cpu.mem.read8 a := by simpa [Nat.add_assoc] using hout'
-  have hinv' := spExecInv_after_payload_read (off := 16 + got) (rem := rem) (by omega) hinv hrun' hf' houtAssoc
+  have hinv' := spExecInv_after_pipe_read (off := 16 + got) (rem := rem) (by omega) hinv hrun' hf' houtAssoc
     hq' hcl' hfd0' hfdn' hane'
     (fun r hr => by
       rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>

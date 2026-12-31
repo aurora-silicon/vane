@@ -1,6 +1,7 @@
 module
 
 public import Vane.Proofs.Elf.Spatial.Inv
+public import Vane.Proofs.Elf.Core.LeafMem
 import Vane.Proofs.Elf.Core.IoComb
 import all Vane.Proofs.Elf.Spatial.Decode
 
@@ -36,7 +37,7 @@ open Vane.Proofs.Elf.SpatialServerLayout
 open Vane.Proofs.Elf.SpatialServerLoader
 open Vane.Proofs.Elf.SpatialServerInv
 
-private theorem spMemOk_of_frame {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
+theorem spMemOk_of_frame {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {m m' : Arm64.Memory}
     (hmem : SpatialMemOk P ctx m) (hf : MemFramePreserved m m') :
     SpatialMemOk P ctx m' :=
@@ -61,7 +62,7 @@ private theorem spReadHdrFetches {chain vt buf srv} {P : SpatialServerPlan chain
     fSubRem  := hmem.codeLoaded.fetch_eq (idx := 74) (by decide) rfl
     fBack    := hmem.codeLoaded.fetch_eq (idx := 75) (by decide) rfl }
 
-private theorem spExecInv_after_pipe_read {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
+theorem spExecInv_after_pipe_read {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {s s' : VaneState} {loaded : Nat} {shmBase : BitVec 64}
     {off rem : Nat} (hfit : off + rem ≤ 64)
     (hinv : SpatialExecInv P ctx s loaded shmBase)
