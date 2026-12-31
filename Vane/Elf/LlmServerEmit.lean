@@ -3,7 +3,7 @@ module
 public import Vane.Elf.AArch64Emit
 import Vane.Elf.LlmServerAsm
 public import Vane.Elf.LlmBundle
-import Vane.Elf.Common
+import Vane.Elf.ServerCommonAsm
 
 public section
 
@@ -69,52 +69,19 @@ def llmServerStartAsmItems : List AsmItem := [
   .op (.movz64 x21 0#16 0#2),             -- x21 = loadedCount = 0
   .op (.movz64 x22 0#16 0#2),             -- x22 = weightsBase = 0
   .op (.ldr64Imm x23 x19 5#12),           -- x23 = loadArgsAddr
-  .op (.movz64 x28 0#16 0#2),             -- x28 = shmBase = 0 (unmapped)
-
+  .op (.movz64 x28 0#16 0#2)              -- x28 = shmBase = 0 (unmapped)
+] ++ (
   -- Phase 0b: mmap inherited read-only weights bundle (fd = 4, PROT_READ, MAP_SHARED)
-  .op (.movz64 x0 0#16 0#2),              -- addr = NULL
-  .op (.ldr64Imm x1 x19 3#12),            -- len = bundleSize
-  .op (.movz64 x2 1#16 0#2),              -- prot = PROT_READ (1)
-  .op (.movz64 x3 1#16 0#2),              -- flags = MAP_SHARED (1)
-  .op (.movz64 x4 4#16 0#2),              -- fd = 4 (WEIGHTS_FD)
-  .op (.movz64 x5 0#16 0#2),              -- offset = 0
-  .op (.movz64 x8 ABI_SYS_MMAP 0#2),
-  .op .svc0,
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .lt "shutdown_err_3",
-  .op (.movReg64 x22 x0),                 -- x22 = weightsBase
-
+  serverMmapFdAsm 3#12 1#16 4#16 x22 ++ ([
   -- ==========================================================================
   -- Phase 1: Startup — open /dev/accel/accel0 and H16_LOAD_EXT all numProgs stages once
   -- ==========================================================================
   .op (.ldr64Imm x24 x19 1#12),           -- x24 = numProgs
-  .op (.ldr64Imm x25 x19 2#12),           -- x25 = progPtr = progTableAddr
-  .label "load_loop",
-  .op (.cmpReg64 x21 x24),
-  .bCondTo .hs "mmap_shm",
-
-  -- openat(AT_FDCWD, devPathAddr, O_RDWR | O_CLOEXEC, 0)
-  .op (.movn64 x0 ABI_AT_FDCWD_NOT 0#2),
-  .op (.ldr64Imm x1 x19 0#12),
-  .op (.movz64 x2 (lo16 ABI_O_RDWR_CLOEXEC) 0#2),
-  .op (.movk64 x2 (hi16 ABI_O_RDWR_CLOEXEC) 1#2),
-  .op (.movz64 x3 0#16 0#2),
-  .op (.movz64 x8 ABI_SYS_OPENAT 0#2),
-  .op .svc0,
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .lt "shutdown_err_3",
-
-  -- Record open fd in slotFds[x21] and increment loadedCount immediately
-  .op (.addRegLsl64 x9 x20 x21 3#6),
-  .op (.str64Imm x0 x9 0#12),
-  .op (.movReg64 x26 x0),                 -- x26 = fd
-  .op (.addImm64 x21 x21 1#12),
-
+  .op (.ldr64Imm x25 x19 2#12)            -- x25 = progPtr = progTableAddr
+] ++ (
+  serverOpenAneFdAsm x26 ++ (
   -- Zero 248 bytes of H16LoadExtArgs at x23
-  .op (.movReg64 x0 x23),
-  .op (.movz64 x1 248#16 0#2),
-  .blTo "fn_memzero8",
-
+  callMemzeroLoadArgsAsm ++ ([
   -- Build 4 x H16Section in secScratch = x23 + 256 (64 B)
   .op (.addImm64 x9 x23 256#12),
   -- sec[0]: GENERIC (1)
@@ -158,34 +125,15 @@ def llmServerStartAsmItems : List AsmItem := [
   .op (.str64Imm x10 x23 1#12),           -- hwxSize (+0x08)
   .op (.str64Imm x9 x23 2#12),            -- sectionsPtr = secScratch (+0x10)
   .op (.movz64 x10 4#16 0#2),             -- sectionCount = 4 (lo32), flags = 0 (hi32)
-  .op (.str64Imm x10 x23 3#12),           -- (+0x18..+0x1f)
-
+  .op (.str64Imm x10 x23 3#12)            -- (+0x18..+0x1f)
+] ++ (
   -- ioctl(fd, IOCTL_ANE_H16_LOAD_EXT, loadArgsAddr)
-  .op (.movReg64 x0 x26),
-  .op (.movz64 x1 (lo16 ABI_IOCTL_H16_LOAD_EXT) 0#2),
-  .op (.movk64 x1 (hi16 ABI_IOCTL_H16_LOAD_EXT) 1#2),
-  .op (.movReg64 x2 x23),
-  .op (.movz64 x8 ABI_SYS_IOCTL 0#2),
-  .op .svc0,
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .lt "shutdown_err_3",
-
+  serverIoctlH16LoadExtAsm x26 ++ ([
   .op (.addImm64 x25 x25 80#12),
-  .bTo "load_loop",
-
+  .bTo "load_loop"
+] ++ (
   -- Phase 1b: mmap inherited SHM_SLOT (fd = 3, PROT_READ|PROT_WRITE, MAP_SHARED)
-  .label "mmap_shm",
-  .op (.movz64 x0 0#16 0#2),
-  .op (.ldr64Imm x1 x19 14#12),           -- shmTotalSize
-  .op (.movz64 x2 3#16 0#2),              -- PROT_READ | PROT_WRITE
-  .op (.movz64 x3 1#16 0#2),              -- MAP_SHARED
-  .op (.movz64 x4 3#16 0#2),              -- fd = 3
-  .op (.movz64 x5 0#16 0#2),
-  .op (.movz64 x8 ABI_SYS_MMAP 0#2),
-  .op .svc0,
-  .op (.cmpImm64 x0 0#12),
-  .bCondTo .lt "shutdown_err_3",
-  .op (.movReg64 x28 x0),                 -- x28 = shmBase
+  serverMmapShmAsm 14#12 ++ ([
 
   -- ==========================================================================
   -- Phase 2: Persistent Framed Request Loop
@@ -731,44 +679,13 @@ def llmServerStartAsmItems : List AsmItem := [
   .label "send_resp_and_loop",
   .blTo "fn_write_exact",
   .cbnzTo x0 "shutdown_err_3",
-  .bTo "req_loop",
-
+  .bTo "req_loop"
+] ++ (
   -- ==========================================================================
   -- Phase 5: Clean Shutdown — munmap SHM_SLOT ONLY (NEVER weightsBase!), close ANE fds, exit
   -- ==========================================================================
-  .label "shutdown_eof",
-  .op (.movz64 x24 0#16 0#2),
-  .bTo "cleanup_and_exit",
-  .label "shutdown_trunc",
-  .op (.movz64 x24 1#16 0#2),
-  .bTo "cleanup_and_exit",
-  .label "shutdown_err_3",
-  .op (.movz64 x24 3#16 0#2),
-
-  .label "cleanup_and_exit",
-  .cbzTo x28 "close_fds_start",
-  .op (.movReg64 x0 x28),                 -- addr = shmBase
-  .op (.ldr64Imm x1 x19 14#12),           -- len = shmTotalSize
-  .op (.movz64 x8 ABI_SYS_MUNMAP 0#2),
-  .op .svc0,
-
-  .label "close_fds_start",
-  .op (.movz64 x9 0#16 0#2),
-  .label "close_loop",
-  .op (.cmpReg64 x9 x21),
-  .bCondTo .hs "do_exit",
-  .op (.addRegLsl64 x10 x20 x9 3#6),
-  .op (.ldr64Imm x0 x10 0#12),
-  .op (.movz64 x8 ABI_SYS_CLOSE 0#2),
-  .op .svc0,
-  .op (.addImm64 x9 x9 1#12),
-  .bTo "close_loop",
-
-  .label "do_exit",
-  .op (.movReg64 x0 x24),
-  .op (.movz64 x8 ABI_SYS_EXIT_GROUP 0#2),
-  .op .svc0
-] ++ llmLeafSubroutinesAsm
+  serverShutdownAsm x24 14#12 ++
+  llmLeafSubroutinesAsm))))))))))
 
 -- ============================================================================
 -- 2. `.rodata` Table Layout & Pure Serialization Helpers
