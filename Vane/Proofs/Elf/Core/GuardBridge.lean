@@ -194,7 +194,7 @@ def readHalfwordLE (bs : List (BitVec 8)) (i : Nat) : UInt16 :=
 
 /-- Predicate asserting that every 16-bit halfword in `bs` passes `_start`'s Phase 2b check mode
     (`0`: no check, `1`: non-NaN, `2`: `neNorm`). -/
-def bytesPassCheckMode (mode : Nat) (bs : List (BitVec 8)) : Prop :=
+@[expose] def bytesPassCheckMode (mode : Nat) (bs : List (BitVec 8)) : Prop :=
   if mode = 0 then True
   else if mode = 1 then
     ∀ i, 2 * i + 1 < bs.length → isF16NaN (readHalfwordLE bs i) = false

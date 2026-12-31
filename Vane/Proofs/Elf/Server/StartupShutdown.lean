@@ -6,6 +6,7 @@ import Vane.Proofs.Elf.Server.IoLoops
 import Vane.Proofs.Elf.Server.CloseLoop
 import Vane.Proofs.Elf.Server.Syscalls
 import Vane.Proofs.Elf.Core.SyscallComb
+import Vane.Proofs.Elf.Core.OnnxFramingComb
 import Vane.Proofs.Elf.ServerStepComb
 import all Vane.Proofs.Elf.Server.Loader
 
@@ -498,34 +499,8 @@ theorem encodePacketHeader_len (h : VanePacketHeader) : (encodePacketHeader h).l
 
 theorem read32_of_encodeU32LE {m : Arm64.Memory} {base : BitVec 64} {v : UInt32}
     (hr : m.readBytes base 4 = encodeU32LE v) :
-    m.read32 base = v.toBitVec := by
-  have h8 : ∀ k (hk : k < 4), m.read8 (base + BitVec.ofNat 64 k) = (encodeU32LE v)[k]'(by rw [encodeU32LE_len]; exact hk) := by
-    intro k hk
-    have hget := congrArg (fun l => l[k]?) hr
-    rw [List.getElem?_eq_getElem (by rw [readBytes_len]; exact hk),
-        List.getElem?_eq_getElem (by rw [encodeU32LE_len]; exact hk), Option.some.injEq] at hget
-    rw [← readBytes_getElem m base 4 k hk]; exact hget
-  unfold Mem.read32
-  rw [h8 0 (by omega), h8 1 (by omega), h8 2 (by omega), h8 3 (by omega)]
-  unfold encodeU32LE; dsimp only [List.getElem_cons_zero, List.getElem_cons_succ]
-  apply BitVec.eq_of_getLsbD_eq; intro i hi
-  simp only [BitVec.getLsbD_append, BitVec.getLsbD_ofNat, Nat.testBit_and, Nat.testBit_shiftRight]
-  have hmask : ∀ j < 8, (0xff : Nat).testBit j = true := fun j hj => by
-    rcases (show j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 ∨ j = 4 ∨ j = 5 ∨ j = 6 ∨ j = 7 by omega) with
-      rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
-  by_cases h1 : i < 8
-  · simp [h1, hmask i h1, BitVec.getLsbD]
-  · by_cases h2 : i < 16
-    · have ha : i - 8 < 8 := by omega
-      simp [h1, ha, hmask (i - 8) ha, show 8 + (i - 8) = i by omega, BitVec.getLsbD]
-    · by_cases h3 : i < 24
-      · have ha : ¬(i - 8 < 8) := by omega
-        have hb : i - 8 - 8 < 8 := by omega
-        simp [h1, ha, hb, hmask (i - 8 - 8) hb, show 16 + (i - 8 - 8) = i by omega, BitVec.getLsbD]
-      · have ha : ¬(i - 8 < 8) := by omega
-        have hb : ¬(i - 8 - 8 < 8) := by omega
-        have hc : i - 8 - 8 - 8 < 8 := by omega
-        simp [h1, ha, hb, hc, hmask (i - 8 - 8 - 8) hc, show 24 + (i - 8 - 8 - 8) = i by omega, BitVec.getLsbD]
+    m.read32 base = v.toBitVec :=
+  Vane.Proofs.Elf.Core.OnnxFramingComb.read32_of_encodeU32LE hr
 
 /-- **Clause (5)**: Truncated framing shutdown (`IsTruncatedFrame` → `exitCode = 1`, zero execs). -/
 theorem srv_shutdown_trunc {target : TaskStream.Target} {rawOnnx : ByteArray} {opts : CompileOnnxOpts}

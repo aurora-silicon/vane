@@ -5,6 +5,7 @@ public import Vane.Proofs.Elf.Core.StepRules
 import all Vane.Proofs.Elf.Spatial.Layout
 import all Vane.Elf.ServerEmit
 import Vane.Proofs.Elf.Core.SyscallComb
+import Vane.Proofs.Elf.Core.OnnxRequestComb
 import Vane.Proofs.Elf.Server.Inv
 
 public section
@@ -254,24 +255,11 @@ theorem sp_readShmSlice_eq_of_shmUnchanged {chain vt buf srv} {P : SpatialServer
     (hfit : off + len ≤ P.L.shmLayout.slotStride) :
     readShmSlice s1 P.L.shmLayout shmSlotIdx off len = readShmSlice s0 P.L.shmLayout shmSlotIdx off len := by
   rcases h0.shmState with ⟨shm0, hshm0, _, htot0, _, _, _, _, _⟩
-  unfold shmUnchanged at hu
-  rw [hshm0] at hu; dsimp only [] at hu
-  rw [htot0, sp_readShmRegion_mapped h0 (by omega), sp_readShmRegion_mapped h1 (by omega),
-      Option.some.injEq] at hu
-  rw [sp_readShmSlice_mapped h0 hslot hfit, sp_readShmSlice_mapped h1 hslot hfit]
-  congr 1
-  have hwf := P.L.shmLayout_wf
-  have htotLe := hwf.2.2.2.2.2.2.1
-  have hmul : shmSlotIdx * P.L.shmLayout.slotStride + off + len ≤ P.L.shmLayout.totalSize := by
-    have h1' : (shmSlotIdx + 1) * P.L.shmLayout.slotStride ≤ P.L.shmLayout.numSlots * P.L.shmLayout.slotStride :=
-      Nat.mul_le_mul_right _ (by omega)
-    rw [Nat.add_mul, Nat.one_mul] at h1'; omega
-  apply readBytes_eq_of_read8; intro k hk
-  have hget := congrArg (fun l => l[shmSlotIdx * P.L.shmLayout.slotStride + off + k]?) hu
-  rw [List.getElem?_eq_getElem (by rw [readBytes_len]; omega),
-      List.getElem?_eq_getElem (by rw [readBytes_len]; omega), Option.some.injEq,
-      readBytes_getElem _ _ _ _ (by omega), readBytes_getElem _ _ _ _ (by omega)] at hget
-  simpa [bv64_add_add_ofNat] using hget
+  exact Vane.Proofs.Elf.Core.OnnxRequestComb.readShmSlice_eq_of_shmUnchanged_core
+    P.L.shmLayout_wf.2.2.2.2.2.2.1 hslot hfit ⟨shm0, hshm0, htot0⟩
+    (by simpa [Nat.add_zero] using sp_readShmRegion_mapped h0 (off := 0) (len := P.L.shmLayout.totalSize) (by omega))
+    (by simpa [Nat.add_zero] using sp_readShmRegion_mapped h1 (off := 0) (len := P.L.shmLayout.totalSize) (by omega))
+    (sp_readShmSlice_mapped h0 hslot hfit) (sp_readShmSlice_mapped h1 hslot hfit) hu
 
 theorem sp_otherShmSlotsUnchanged_of_shmUnchanged {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {s0 s1 : VaneState} {shmBase : BitVec 64}
