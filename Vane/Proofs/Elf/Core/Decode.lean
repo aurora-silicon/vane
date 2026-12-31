@@ -930,7 +930,7 @@ theorem decode_encodeInstr (i : AsmInstr) :
 -- ============================================================================
 
 /-- The 4 little-endian `BitVec 8` bytes of a 32-bit word `w`. -/
-def u32BytesLE (w : BitVec 32) : List (BitVec 8) :=
+@[expose] def u32BytesLE (w : BitVec 32) : List (BitVec 8) :=
   [ w.truncate 8, (w >>> 8).truncate 8, (w >>> 16).truncate 8, (w >>> 24).truncate 8 ]
 
 theorem u32BytesLE_reconstruct (w : BitVec 32) :
