@@ -4,8 +4,7 @@ import all Vane.Backend.ValidateDag
 import Vane.Proofs.CoreIR
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.BackendDag
-public import Vane.Proofs.BackendStripDag.Common
-public import Vane.Backend.ValidateStripDag
+import Vane.Proofs.BackendStripDag.Common
 import Vane.Proofs.BackendWStripDag.Helpers
 import Vane.Proofs.MachineFootprint.Common
 public import Vane.Proofs.BackendStripDag.StripConv

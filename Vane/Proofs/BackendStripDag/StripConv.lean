@@ -2,7 +2,7 @@ module
 
 import Vane.Proofs.ProofHelpers
 public import Vane.Backend.ValidateStripDag
-public import Vane.Proofs.BackendStripDag.Common
+import Vane.Proofs.BackendStripDag.Common
 import Vane.Proofs.BackendWStripDag.NeNorm
 import Vane.Proofs.BackendDag.Conv
 import Vane.Proofs.BackendDag.PackedInput
