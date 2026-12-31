@@ -867,4 +867,87 @@ public theorem vaneSep_copy8_pingpong_out {target : TaskStream.Target}
     holds_devOwn (R := IpmLogic.emp) (holds_entails hClosed (by ipm enter as [_, [_, [_, hDev]]]; ipm frame))
   exact hcont s' hpost' hDevEq hBssSame hOutSlice hOtherSame
 
+-- ============================================================================
+-- 5. Pure-Vane Contiguous Struct-Packing Combinator (`vaneSep_packFields`)
+-- ============================================================================
+
+/-- One contiguous little-endian field write inside a packed struct or packet buffer. -/
+public inductive VaneFieldWrite where
+  | u16 (v : BitVec 16) | u32 (v : BitVec 32) | u64 (v : BitVec 64) | bytes (bs : List (BitVec 8))
+
+@[expose] public def VaneFieldWrite.bytesOf : VaneFieldWrite → List (BitVec 8)
+  | .u16 v => AsmCore.leBytes16 v | .u32 v => AsmCore.leBytes32 v
+  | .u64 v => AsmCore.leBytes64 v | .bytes bs => bs
+
+@[expose] public def VaneFieldWrite.byteLen : VaneFieldWrite → Nat
+  | .u16 _ => 2 | .u32 _ => 4 | .u64 _ => 8 | .bytes bs => bs.length
+
+@[expose] public def VaneFieldWrite.apply (m : Arm64.Memory) (addr : BitVec 64) : VaneFieldWrite → Arm64.Memory
+  | .u16 v => m.write16 addr v | .u32 v => m.write32 addr v
+  | .u64 v => m.write64 addr v | .bytes bs => m.writeBytes addr bs
+
+@[expose] public def applyFieldWritesAt (m : Arm64.Memory) (base : BitVec 64) (off : Nat) :
+    List VaneFieldWrite → Arm64.Memory
+  | [] => m
+  | f :: fs => applyFieldWritesAt (f.apply m (base + BitVec.ofNat 64 off)) base (off + f.byteLen) fs
+
+@[expose] public def fieldWritesBytes (fs : List VaneFieldWrite) : List (BitVec 8) :=
+  fs.flatMap VaneFieldWrite.bytesOf
+
+private theorem holds_applyFieldWritesAt_rawUninit (fs : List VaneFieldWrite) :
+    ∀ {s : VaneState} {base : BitVec 64} {off : Nat} {R : VaneSepProp},
+      (fieldWritesBytes fs).length ≤ 2 ^ 64 →
+      (IpmLogic.sepConj (rawUninit (base + BitVec.ofNat 64 off) (fieldWritesBytes fs).length) R).holds s →
+      (IpmLogic.sepConj (rawObs (base + BitVec.ofNat 64 off) (fieldWritesBytes fs)) R).holds
+        { s with cpu := s.cpu.setMem (applyFieldWritesAt s.cpu.mem base off fs) } := by
+  induction fs with
+  | nil =>
+    intro s base off R _ h
+    simp only [fieldWritesBytes, List.flatMap_nil, List.length_nil, applyFieldWritesAt] at h ⊢
+    exact holds_entails (holds_same_mem_dev h rfl rfl) (by rw [rawUninit_zero, rawObs_nil]; exact IpmLogic.entails_refl _)
+  | cons f rest ih =>
+    intro s base off R hlen h
+    have hbl : f.bytesOf.length = f.byteLen := by cases f <;> rfl
+    have happ : f.apply s.cpu.mem (base + BitVec.ofNat 64 off) = s.cpu.mem.writeBytes (base + BitVec.ofNat 64 off) f.bytesOf := by
+      cases f with
+      | u16 v => exact write16_eq_writeBytes_leBytes16 _ _ v
+      | u32 v => exact write32_eq_writeBytes_leBytes32 _ _ v
+      | u64 v => exact write64_eq_writeBytes_leBytes64 _ _ v
+      | bytes _ => rfl
+    have hcons : fieldWritesBytes (f :: rest) = f.bytesOf ++ fieldWritesBytes rest := by simp [fieldWritesBytes]
+    rw [hcons] at hlen h ⊢; rw [List.length_append, hbl] at hlen h
+    have hsplit : (IpmLogic.sepConj (rawUninit (base + BitVec.ofNat 64 off) f.byteLen)
+        (IpmLogic.sepConj (rawUninit (base + BitVec.ofNat 64 (off + f.byteLen)) (fieldWritesBytes rest).length) R)).holds s :=
+      holds_entails h (by rw [rawUninit_add hlen, BitVec.add_assoc, ← BitVec.ofNat_add]; ipm enter as [[h1, h2], hR]; ipm frame)
+    have hwr := holds_writeBytes_rawUninit_frame (newBytes := f.bytesOf) hsplit hbl
+    rw [← happ] at hwr
+    have hnext : (IpmLogic.sepConj (rawUninit (base + BitVec.ofNat 64 (off + f.byteLen)) (fieldWritesBytes rest).length)
+        (IpmLogic.sepConj (rawObs (base + BitVec.ofNat 64 off) f.bytesOf) R)).holds
+          { s with cpu := s.cpu.setMem (f.apply s.cpu.mem (base + BitVec.ofNat 64 off)) } :=
+      holds_entails hwr (by ipm enter as [hObs, [hRest, hR]]; ipm frame)
+    have hfin := ih (base := base) (off := off + f.byteLen) (by omega) hnext
+    refine holds_entails (holds_same_mem_dev hfin rfl rfl) ?_
+    have hmerge := rawObs_append (addr := base + BitVec.ofNat 64 off) (bs1 := f.bytesOf) (bs2 := fieldWritesBytes rest) (by rw [hbl]; exact hlen)
+    rw [hbl, BitVec.add_assoc, ← BitVec.ofNat_add] at hmerge; rw [hmerge]
+    ipm enter as [hRest, [hObs, hR]]; ipm frame
+
+/-- Pure-Vane separation-logic struct/packet packer backed by `VaneSep`'s
+    `holds_writeBytes_rawUninit_frame` + `obsOutside` + `ipm`. -/
+public theorem vaneSep_packFields (m : Arm64.Memory) (base : BitVec 64) (fs : List VaneFieldWrite)
+    (hlen : (fieldWritesBytes fs).length ≤ 2 ^ 64)
+    (hcw : m.canWrite base (fieldWritesBytes fs).length = true) :
+    let m' := applyFieldWritesAt m base 0 fs
+    m'.readBytes base (fieldWritesBytes fs).length = fieldWritesBytes fs ∧
+    ∀ a : BitVec 64, (∀ j < (fieldWritesBytes fs).length, a ≠ base + BitVec.ofNat 64 j) →
+      m'.read8 a = m.read8 a := by
+  let s0 : VaneState := { cpu := (default : Arm64.State).setMem m, dev := Vane.Spec.Drivers.AneH17.VaneDeviceState.empty }
+  have h0 : base + BitVec.ofNat 64 0 = base := BitVec.add_zero base
+  have hinit := holds_rawUninit_with_obsOutside (s := s0) (dst := base) (n := (fieldWritesBytes fs).length) hlen hcw
+  rw [← h0] at hinit
+  have hfin := holds_applyFieldWritesAt_rawUninit fs (s := s0) (base := base) (off := 0) hlen hinit
+  rw [h0] at hfin
+  refine ⟨readBytes_eq_of_pointwise fun i hi => holds_rawObs_read8_at hfin i hi, fun a ha => ?_⟩
+  exact holds_obsOutside (dst := base) (n := (fieldWritesBytes fs).length) (m0 := s0.cpu.mem) (R := IpmLogic.emp)
+    (holds_entails hfin (by ipm enter as [_, [hOut, _]]; ipm frame)) a ha
+
 end Vane.Proofs.Elf.Core.VaneSep
