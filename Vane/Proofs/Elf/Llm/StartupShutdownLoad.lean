@@ -1,9 +1,8 @@
 module
 
 import Vane.Proofs.Elf.Server.Rodata
+import Vane.Proofs.Elf.Server.LoadLoop
 import all Vane.Proofs.Elf.Llm.StepRules
-import Vane.Proofs.Elf.Core.LeafMem
-import all Vane.Sections
 public import Vane.Proofs.Elf.Llm.LeafLoopsMem
 public import Vane.Proofs.Elf.Llm.Loader
 public import Vane.Proofs.Elf.Llm.PlanRodata
@@ -73,33 +72,18 @@ theorem llmProgTable_read64 {spec buf srv} {L : CompiledLlmLayout spec buf srv}
     (m.read64 (base + 56#64) = BitVec.ofNat 64 p.procSize ∧ m.canRead (base + 56#64) 8 = true) ∧
     (m.read64 (base + 64#64) = BitVec.ofNat 64 p.tpropRelOff ∧ m.canRead (base + 64#64) 8 = true) ∧
     (m.read64 (base + 72#64) = BitVec.ofNat 64 p.tpropSize ∧ m.canRead (base + 72#64) 8 = true) := by
-  have hAt := L.progTable_at i hi
-  have hField : ∀ (k v : Nat), BytesAt (llmProgEntryBytes (L.bundle.progs[i]'hi)) k (u64BytesLE v) →
-      m.read64 (llmRodataAddr (L.progTableOff + 80 * i) + BitVec.ofNat 64 k) = BitVec.ofNat 64 v ∧
-      m.canRead (llmRodataAddr (L.progTableOff + 80 * i) + BitVec.ofNat 64 k) 8 = true := by
-    intro k v hsub
+  have hAt := L.progTable_at i hi; let p := L.bundle.progs[i]'hi
+  let vs := [p.hwxRelOff, p.hwxSize, p.genRelOff, p.genSize, p.opRelOff, p.opSize, p.procRelOff, p.procSize, p.tpropRelOff, p.tpropSize]
+  have hVals : llmProgEntryBytes p = vs.flatMap u64BytesLE := by
+    simp only [vs, llmProgEntryBytes, List.flatMap_cons, List.flatMap_nil, List.append_nil, List.append_assoc]
+  rw [hVals] at hAt
+  have hF : ∀ idx (hidx : idx < 10),
+      m.read64 (llmRodataAddr (L.progTableOff + 80 * i) + BitVec.ofNat 64 (8 * idx)) = BitVec.ofNat 64 (vs[idx]'(by simpa [vs] using hidx)) ∧
+      m.canRead (llmRodataAddr (L.progTableOff + 80 * i) + BitVec.ofNat 64 (8 * idx)) 8 = true := fun idx hidx => by
     rw [llmRodataAddr_add]
-    exact llmRodata_read64 hmem (hAt.trans hsub)
-  have hU : ∀ (a b c : List (BitVec 8)), BytesAt (a ++ b ++ c) a.length b := fun a b c =>
-    (BytesAt.self_right a b).append_left
-  let p := L.bundle.progs[i]'hi
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · exact hField 0 p.hwxRelOff (by unfold llmProgEntryBytes; simp only [List.append_assoc]; exact (show BytesAt (u64BytesLE p.hwxRelOff) 0 (u64BytesLE p.hwxRelOff) from ⟨by simp, fun _ _ => by simp⟩).append_left)
-  · exact hField 8 p.hwxSize (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff) (u64BytesLE p.hwxSize) _)
-  · exact hField 16 p.genRelOff (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize) (u64BytesLE p.genRelOff) _)
-  · exact hField 24 p.genSize (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff) (u64BytesLE p.genSize) _)
-  · exact hField 32 p.opRelOff (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff ++ u64BytesLE p.genSize) (u64BytesLE p.opRelOff) _)
-  · exact hField 40 p.opSize (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff ++ u64BytesLE p.genSize ++ u64BytesLE p.opRelOff) (u64BytesLE p.opSize) _)
-  · exact hField 48 p.procRelOff (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff ++ u64BytesLE p.genSize ++ u64BytesLE p.opRelOff ++ u64BytesLE p.opSize) (u64BytesLE p.procRelOff) _)
-  · exact hField 56 p.procSize (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff ++ u64BytesLE p.genSize ++ u64BytesLE p.opRelOff ++ u64BytesLE p.opSize ++ u64BytesLE p.procRelOff) (u64BytesLE p.procSize) _)
-  · exact hField 64 p.tpropRelOff (by unfold llmProgEntryBytes; simpa [u64BytesLE, List.append_assoc] using hU (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff ++ u64BytesLE p.genSize ++ u64BytesLE p.opRelOff ++ u64BytesLE p.opSize ++ u64BytesLE p.procRelOff ++ u64BytesLE p.procSize) (u64BytesLE p.tpropRelOff) _)
-  · exact hField 72 p.tpropSize (by
-      unfold llmProgEntryBytes
-      have := BytesAt.self_right
-        (u64BytesLE p.hwxRelOff ++ u64BytesLE p.hwxSize ++ u64BytesLE p.genRelOff ++ u64BytesLE p.genSize ++
-         u64BytesLE p.opRelOff ++ u64BytesLE p.opSize ++ u64BytesLE p.procRelOff ++ u64BytesLE p.procSize ++
-         u64BytesLE p.tpropRelOff) (u64BytesLE p.tpropSize)
-      simpa [u64BytesLE, List.append_assoc] using this)
+    exact llmRodata_read64 hmem (hAt.trans (flatMap_fixed_BytesAt vs u64BytesLE 8 (fun _ _ => rfl) idx (by simpa [vs] using hidx)))
+  exact ⟨hF 0 (by omega), hF 1 (by omega), hF 2 (by omega), hF 3 (by omega), hF 4 (by omega),
+         hF 5 (by omega), hF 6 (by omega), hF 7 (by omega), hF 8 (by omega), hF 9 (by omega)⟩
 
 theorem llmReadH16LoadExtArgs_populated {spec buf srv} (L : CompiledLlmLayout spec buf srv)
     {m : Arm64.Memory} {off : Nat} (hbound : off + 248 ≤ L.seg1MemSz)
@@ -152,8 +136,8 @@ theorem llmReadLoadSections_from_weights {spec buf srv} {L : CompiledLlmLayout s
       have htn : (wBase + BitVec.ofNat 64 secOff).toNat = wBase.toNat + secOff := by
         rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
       rw [htn]; simp; omega
-    have hmax32 : ba.size < 2 ^ 32 := by
-      have hmax := hv.2.1; unfold maxSectionSize at hmax; omega
+    have hmax32 : ba.size < 2 ^ 32 :=
+      Nat.lt_of_le_of_lt hv.2.1 Vane.Proofs.Elf.ServerLoadLoop.maxSectionSize_lt_2_32
     exact Vane.Proofs.Elf.Core.LeafMem.findSectionByKind_of_readBytes hsz hv hmax32 hrng hcr
       (by rw [hrd, bytesToByteArray_baBytes]) hf
   unfold readLoadSections; rw [hList]

@@ -33,7 +33,7 @@ def alignUp (n a : Nat) : Nat :=
   if a == 0 then n else ((n + a - 1) / a) * a
 
 /-- Convert a `ByteArray` to `List (BitVec 8)` (matching `Array.toList` byte order). -/
-def baBytes (ba : ByteArray) : List (BitVec 8) :=
+@[expose] def baBytes (ba : ByteArray) : List (BitVec 8) :=
   ba.data.toList.map fun b => BitVec.ofNat 8 b.toNat
 
 /-- 2-byte little-endian `BitVec 8` encoding of `v : Nat`. -/
@@ -41,19 +41,19 @@ def u16BytesLE (v : Nat) : List (BitVec 8) :=
   [BitVec.ofNat 8 (v &&& 0xff), BitVec.ofNat 8 ((v >>> 8) &&& 0xff)]
 
 /-- 4-byte little-endian `BitVec 8` encoding of `v : Nat`. -/
-def u32NatBytesLE (v : Nat) : List (BitVec 8) :=
+@[expose] def u32NatBytesLE (v : Nat) : List (BitVec 8) :=
   [BitVec.ofNat 8 (v &&& 0xff), BitVec.ofNat 8 ((v >>> 8) &&& 0xff),
    BitVec.ofNat 8 ((v >>> 16) &&& 0xff), BitVec.ofNat 8 ((v >>> 24) &&& 0xff)]
 
 /-- 8-byte little-endian `BitVec 8` encoding of `v : Nat`. -/
-def u64BytesLE (v : Nat) : List (BitVec 8) :=
+@[expose] def u64BytesLE (v : Nat) : List (BitVec 8) :=
   [BitVec.ofNat 8 (v &&& 0xff), BitVec.ofNat 8 ((v >>> 8) &&& 0xff),
    BitVec.ofNat 8 ((v >>> 16) &&& 0xff), BitVec.ofNat 8 ((v >>> 24) &&& 0xff),
    BitVec.ofNat 8 ((v >>> 32) &&& 0xff), BitVec.ofNat 8 ((v >>> 40) &&& 0xff),
    BitVec.ofNat 8 ((v >>> 48) &&& 0xff), BitVec.ofNat 8 ((v >>> 56) &&& 0xff)]
 
 /-- `sub` appears contiguously inside `bs` starting at byte offset `off`. -/
-def BytesAt (bs : List (BitVec 8)) (off : Nat) (sub : List (BitVec 8)) : Prop :=
+@[expose] def BytesAt (bs : List (BitVec 8)) (off : Nat) (sub : List (BitVec 8)) : Prop :=
   ∃ hlen : off + sub.length ≤ bs.length,
     ∀ i (hi : i < sub.length), bs[off + i]'(by omega) = sub[i]'hi
 
@@ -339,10 +339,10 @@ def phdrBytes (flags pOffset pVaddr pFilesz pMemsz : Nat) : List (BitVec 8) :=
   u32NatBytesLE 1 ++ u32NatBytesLE flags ++ u64BytesLE pOffset ++ u64BytesLE pVaddr ++
   u64BytesLE pVaddr ++ u64BytesLE pFilesz ++ u64BytesLE pMemsz ++ u64BytesLE PAGE_ALIGN
 
-def h16SectionBytes (kind size dataVaddr : Nat) : List (BitVec 8) :=
+@[expose] def h16SectionBytes (kind size dataVaddr : Nat) : List (BitVec 8) :=
   u32NatBytesLE kind ++ u32NatBytesLE size ++ u64BytesLE dataVaddr
 
-def slotTableEntryBytes (lay : ElfSlotLayout) : List (BitVec 8) :=
+@[expose] def slotTableEntryBytes (lay : ElfSlotLayout) : List (BitVec 8) :=
   u64BytesLE (SEG0_VADDR + lay.hwxOff) ++ u64BytesLE lay.hwxSize ++
   u64BytesLE (SEG0_VADDR + lay.secTableOff) ++ u64BytesLE 0
 
@@ -426,7 +426,7 @@ private theorem baBytes_emitStepTableAux (buf : ByteArray) (lays : List StepRoda
     simp only [emitStepTableAux, List.flatMap_cons, ih, baBytes_pushU64LE,
       stepTableEntryBytes, toElfStepLayout, List.append_assoc]; rfl
 
-private theorem flatMap_fixed_BytesAt {α : Type} (xs : List α) (f : α → List (BitVec 8)) (stride : Nat)
+theorem flatMap_fixed_BytesAt {α : Type} (xs : List α) (f : α → List (BitVec 8)) (stride : Nat)
     (hlen : ∀ x ∈ xs, (f x).length = stride) (i : Nat) (hi : i < xs.length) :
     BytesAt (xs.flatMap f) (stride * i) (f (xs[i]'hi)) := by
   induction xs generalizing i with

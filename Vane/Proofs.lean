@@ -246,6 +246,8 @@ public import Vane.Proofs.Elf.Core.Padding
 public import Vane.Proofs.Elf.Core.GuardBridge
 public import Vane.Proofs.Elf.Core.OnnxFramingComb
 public import Vane.Proofs.Elf.Core.OnnxRequestComb
+public import Vane.Proofs.Elf.Core.LoadLoopComb
+public import Vane.Proofs.Elf.Core.StartupComb
 public import Vane.Proofs.Elf.Server.Decode
 public import Vane.Proofs.Elf.Server.Layout
 public import Vane.Proofs.Elf.Server.Loader
