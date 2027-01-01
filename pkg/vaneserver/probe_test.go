@@ -12,6 +12,8 @@ import (
 
 type mockProbeDevice struct {
 	openErr    error
+	driverName string
+	driverErr  error
 	extErr     error
 	extArgs    getCapsExtArgs
 	legacyErr  error
@@ -19,18 +21,22 @@ type mockProbeDevice struct {
 }
 
 type mockProbeBackend struct {
-	devices map[string]mockProbeDevice
-	nextFD  int
-	openFDs map[int]string
-	closed  map[int]bool
+	devices      map[string]mockProbeDevice
+	nextFD       int
+	openFDs      map[int]string
+	closed       map[int]bool
+	capsExtCalls map[string]int
+	capsCalls    map[string]int
 }
 
 func newMockProbeBackend(devs map[string]mockProbeDevice) *mockProbeBackend {
 	return &mockProbeBackend{
-		devices: devs,
-		nextFD:  10,
-		openFDs: map[int]string{},
-		closed:  map[int]bool{},
+		devices:      devs,
+		nextFD:       10,
+		openFDs:      map[int]string{},
+		closed:       map[int]bool{},
+		capsExtCalls: map[string]int{},
+		capsCalls:    map[string]int{},
 	}
 }
 
@@ -63,8 +69,19 @@ func (m *mockProbeBackend) Close(fd int) error {
 	return nil
 }
 
+func (m *mockProbeBackend) DriverName(fd int) (string, error) {
+	path := m.openFDs[fd]
+	spec := m.devices[path]
+	if spec.driverErr != nil {
+		return "", spec.driverErr
+	}
+	return spec.driverName, nil
+}
+
 func (m *mockProbeBackend) GetCapsExt(fd int) (getCapsExtArgs, error) {
-	spec := m.devices[m.openFDs[fd]]
+	path := m.openFDs[fd]
+	m.capsExtCalls[path]++
+	spec := m.devices[path]
 	if spec.extErr != nil {
 		return getCapsExtArgs{}, spec.extErr
 	}
@@ -72,7 +89,9 @@ func (m *mockProbeBackend) GetCapsExt(fd int) (getCapsExtArgs, error) {
 }
 
 func (m *mockProbeBackend) GetCaps(fd int) (getCapsArgs, error) {
-	spec := m.devices[m.openFDs[fd]]
+	path := m.openFDs[fd]
+	m.capsCalls[path]++
+	spec := m.devices[path]
 	if spec.legacyErr != nil {
 		return getCapsArgs{}, spec.legacyErr
 	}
@@ -91,10 +110,12 @@ func TestProbeStructSizes(t *testing.T) {
 func TestProbeDevicesFilterAndExtendedCaps(t *testing.T) {
 	be := newMockProbeBackend(map[string]mockProbeDevice{
 		"/dev/accel/accel0": {
-			extErr:    syscall.ENOTTY,
-			legacyErr: syscall.ENOTTY,
+			driverName: "amdxdna",
+			extErr:     syscall.ENOTTY,
+			legacyErr:  syscall.ENOTTY,
 		},
 		"/dev/accel/accel1": {
+			driverName: "ane",
 			extArgs: getCapsExtArgs{
 				Size:           48,
 				ABIVersion:     ABIV3,
@@ -108,6 +129,7 @@ func TestProbeDevicesFilterAndExtendedCaps(t *testing.T) {
 			},
 		},
 		"/dev/accel/accel2": {
+			driverName: "ane",
 			extArgs: getCapsExtArgs{
 				Size:           40, // ABI v3 minor 3: H16 limits present, CapFlags bytes not written by kernel
 				ABIVersion:     ABIV3,
@@ -118,7 +140,8 @@ func TestProbeDevicesFilterAndExtendedCaps(t *testing.T) {
 			},
 		},
 		"/dev/accel/accel3": {
-			extErr: syscall.ENOTTY,
+			driverName: "ane",
+			extErr:     syscall.ENOTTY,
 			legacyArgs: getCapsArgs{
 				Size:       32,
 				ABIVersion: ABIV2,
@@ -126,6 +149,7 @@ func TestProbeDevicesFilterAndExtendedCaps(t *testing.T) {
 			},
 		},
 		"/dev/accel/accel4": {
+			driverName: "ane",
 			extArgs: getCapsExtArgs{
 				Size:       48,
 				ABIVersion: 99, // unknown ABI must be skipped
@@ -143,6 +167,10 @@ func TestProbeDevicesFilterAndExtendedCaps(t *testing.T) {
 	}
 	if len(be.openFDs) != 0 {
 		t.Fatalf("leaked open fds: %v", be.openFDs)
+	}
+	if be.capsExtCalls["/dev/accel/accel0"] != 0 || be.capsCalls["/dev/accel/accel0"] != 0 {
+		t.Fatalf("driver-private GET_CAPS must not be called on non-ane driver accel0 (ext=%d legacy=%d)",
+			be.capsExtCalls["/dev/accel/accel0"], be.capsCalls["/dev/accel/accel0"])
 	}
 
 	// Verify 48-byte extended caps on accel1.
@@ -201,6 +229,7 @@ func TestProbeDevicesFilterAndExtendedCaps(t *testing.T) {
 func TestProbeDeviceAndErrorHandling(t *testing.T) {
 	be := newMockProbeBackend(map[string]mockProbeDevice{
 		"/dev/accel/accel0": {
+			driverName: "ane",
 			extArgs: getCapsExtArgs{
 				Size:       48,
 				ABIVersion: ABIV3,
@@ -209,8 +238,7 @@ func TestProbeDeviceAndErrorHandling(t *testing.T) {
 			},
 		},
 		"/dev/accel/accel1": {
-			extErr:    syscall.ENOTTY,
-			legacyErr: syscall.ENOTTY,
+			driverErr: syscall.ENOTTY,
 		},
 		"/dev/accel/accel2": {
 			openErr: syscall.EACCES,
@@ -233,6 +261,10 @@ func TestProbeDeviceAndErrorHandling(t *testing.T) {
 	if _, err := probeDeviceWithBackend(be, "/dev/accel/accel1"); !errors.Is(err, ErrNoMatchingDevice) {
 		t.Fatalf("non-ANE device err = %v, want ErrNoMatchingDevice", err)
 	}
+	if be.capsExtCalls["/dev/accel/accel1"] != 0 || be.capsCalls["/dev/accel/accel1"] != 0 {
+		t.Fatalf("accel1 with DRM_IOCTL_VERSION ENOTTY must not call GET_CAPS (ext=%d legacy=%d)",
+			be.capsExtCalls["/dev/accel/accel1"], be.capsCalls["/dev/accel/accel1"])
+	}
 
 	if _, err := probeDeviceWithBackend(be, "/dev/accel/accel2"); !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("permission denied err = %v, want EACCES", err)
@@ -242,6 +274,113 @@ func TestProbeDeviceAndErrorHandling(t *testing.T) {
 		t.Fatalf("explicit missing filter path err = %v, want ErrNoMatchingDevice", err)
 	}
 
+	if _, err := probeDevicesWithBackend(be, ProbeFilter{DevicePath: "/dev/accel/accel2"}); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("explicit EACCES filter path err = %v, want EACCES", err)
+	}
+
+	if len(be.openFDs) != 0 {
+		t.Fatalf("leaked open fds: %v", be.openFDs)
+	}
+}
+
+func TestProbeHardeningDriverCheckFallbackAndSkipInaccessible(t *testing.T) {
+	be := newMockProbeBackend(map[string]mockProbeDevice{
+		// Inaccessible /dev/accel/accel0..accel2 must be skipped during glob enumeration.
+		"/dev/accel/accel0": {openErr: syscall.EACCES},
+		"/dev/accel/accel1": {openErr: syscall.EPERM},
+		"/dev/accel/accel2": {openErr: syscall.EBUSY},
+		// Non-ANE driver name must be skipped without calling GET_CAPS.
+		"/dev/accel/accel3": {
+			driverName: "habanalabs",
+			extArgs: getCapsExtArgs{
+				Size:       48,
+				ABIVersion: ABIV3,
+				ChipFamily: ChipH17,
+			},
+		},
+		// DRM_IOCTL_VERSION returning EINVAL must be skipped without calling GET_CAPS.
+		"/dev/accel/accel4": {
+			driverErr: syscall.EINVAL,
+		},
+		// Truncated extArgs.Size < 32 must be rejected (and must not fall back to legacy).
+		"/dev/accel/accel5": {
+			driverName: "ane",
+			extArgs: getCapsExtArgs{
+				Size:       16,
+				ABIVersion: ABIV3,
+				ChipFamily: ChipH17,
+			},
+		},
+		// Fatal GetCapsExt error (EIO) must NOT fall back to legacy GetCaps.
+		"/dev/accel/accel6": {
+			driverName: "ane",
+			extErr:     syscall.EIO,
+			legacyArgs: getCapsArgs{
+				Size:       32,
+				ABIVersion: ABIV2,
+				ChipFamily: ChipH14,
+			},
+		},
+		// E2BIG / EINVAL on GetCapsExt DO fall back to legacy GetCaps.
+		"/dev/accel/accel7": {
+			driverName: "ane",
+			extErr:     syscall.E2BIG,
+			legacyArgs: getCapsArgs{
+				Size:       32,
+				ABIVersion: ABIV1,
+				ChipFamily: ChipH13,
+			},
+		},
+		// Valid ANE device after inaccessible / non-ANE devices must still be discovered!
+		"/dev/accel/accel8": {
+			driverName: "ane",
+			extArgs: getCapsExtArgs{
+				Size:       48,
+				ABIVersion: ABIV3,
+				ChipFamily: ChipH17,
+				CapFlags:   CapH16ExternalSurfaces,
+			},
+		},
+	})
+
+	found, err := probeDevicesWithBackend(be, ProbeFilter{})
+	if err != nil {
+		t.Fatalf("probeDevicesWithBackend: %v", err)
+	}
+	if len(found) != 2 {
+		t.Fatalf("got %d devices, want 2 (accel7 + accel8): %+v", len(found), found)
+	}
+	if found[0].Path != "/dev/accel/accel7" || found[0].ABIVersion != ABIV1 || found[0].ChipFamily != ChipH13 {
+		t.Fatalf("unexpected accel7 fallback info: %+v", found[0])
+	}
+	if found[1].Path != "/dev/accel/accel8" || found[1].ABIVersion != ABIV3 || found[1].ChipFamily != ChipH17 {
+		t.Fatalf("unexpected accel8 info: %+v", found[1])
+	}
+
+	// Non-ANE driver and DRM_IOCTL_VERSION EINVAL must NEVER issue driver-private GET_CAPS.
+	for _, p := range []string{"/dev/accel/accel3", "/dev/accel/accel4"} {
+		if be.capsExtCalls[p] != 0 || be.capsCalls[p] != 0 {
+			t.Fatalf("%s issued GET_CAPS despite non-ANE DRM_IOCTL_VERSION (ext=%d legacy=%d)",
+				p, be.capsExtCalls[p], be.capsCalls[p])
+		}
+	}
+	// Truncated extArgs.Size < 32 and fatal EIO must NOT fall back to legacy GetCaps.
+	if be.capsCalls["/dev/accel/accel5"] != 0 {
+		t.Fatalf("accel5 (Size=16) fell back to legacy GetCaps (%d calls)", be.capsCalls["/dev/accel/accel5"])
+	}
+	if be.capsCalls["/dev/accel/accel6"] != 0 {
+		t.Fatalf("accel6 (EIO) fell back to legacy GetCaps (%d calls)", be.capsCalls["/dev/accel/accel6"])
+	}
+	// Explicit ProbeDevice on truncated Size=16 and non-ANE driver fail cleanly.
+	if _, err := probeDeviceWithBackend(be, "/dev/accel/accel3"); !errors.Is(err, ErrNoMatchingDevice) || !errors.Is(err, errNotANEDevice) {
+		t.Fatalf("ProbeDevice(non-ane) err = %v, want ErrNoMatchingDevice + errNotANEDevice", err)
+	}
+	if _, err := probeDeviceWithBackend(be, "/dev/accel/accel5"); !errors.Is(err, ErrNoMatchingDevice) {
+		t.Fatalf("ProbeDevice(Size=16) err = %v, want ErrNoMatchingDevice", err)
+	}
+	if _, err := probeDeviceWithBackend(be, "/dev/accel/accel6"); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("ProbeDevice(EIO) err = %v, want EIO", err)
+	}
 	if len(be.openFDs) != 0 {
 		t.Fatalf("leaked open fds: %v", be.openFDs)
 	}

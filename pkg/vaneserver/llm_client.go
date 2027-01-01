@@ -77,7 +77,7 @@ func StartLlm(ctx context.Context, dirOrMetaPath string, opts *LlmClientOptions)
 	}
 	metaPath := dirOrMetaPath
 	dir := filepath.Dir(dirOrMetaPath)
-	if filepath.Ext(dirOrMetaPath) != ".json" {
+	if info, err := os.Stat(dirOrMetaPath); err == nil && info.IsDir() {
 		dir = dirOrMetaPath
 		if o.MetaPath != "" {
 			metaPath = o.MetaPath
@@ -394,7 +394,7 @@ func (c *LlmClient) DecodeBatch(ctx context.Context, items []DecodeItem) ([]TopK
 		return nil, err
 	}
 	count := binary.LittleEndian.Uint32(countBuf[:])
-	if int(count) != len(items) {
+	if uint64(count) != uint64(len(items)) {
 		return nil, c.failLocked(fmt.Errorf("vaneserver: llm TAG_DECODE_TOKENS count %d != batch size %d (req %d)", count, len(items), reqID))
 	}
 	toks := make([]uint32, len(items))
@@ -416,7 +416,6 @@ func (c *LlmClient) DecodeBatch(ctx context.Context, items []DecodeItem) ([]TopK
 			}
 			// SHM untouched on success: report the response token only.
 			results[i] = TopKResult{SlotID: int(it.SlotID), Pos: it.Pos, NextPos: it.Pos + 1, Token: tok, NoLogits: true}
-			c.positions[it.SlotID] = it.Pos + 1
 			continue
 		}
 		parsed, err := DecodeSlotTopK(c.transport.shm(), c.meta.ShmSlotLayout, int(it.SlotID))
@@ -431,7 +430,6 @@ func (c *LlmClient) DecodeBatch(ctx context.Context, items []DecodeItem) ([]TopK
 			}
 			parsed.Token = TokenInvalid
 			parsed.NextPos = 0
-			c.positions[it.SlotID] = 0
 			if firstNaN == nil {
 				firstNaN = &SlotNaNError{SlotID: int(it.SlotID), FaultStage: parsed.FaultStage, FaultOffset: parsed.FaultOffset}
 			}
@@ -443,9 +441,11 @@ func (c *LlmClient) DecodeBatch(ctx context.Context, items []DecodeItem) ([]TopK
 				return nil, c.failLocked(fmt.Errorf("vaneserver: llm decode slot %d: SHM top token %d != TAG_DECODE_TOKENS token %d (req %d)", it.SlotID, parsed.Token, tok, reqID))
 			}
 			parsed.NextPos = it.Pos + 1
-			c.positions[it.SlotID] = it.Pos + 1
 		}
 		results[i] = parsed
+	}
+	for i, it := range items {
+		c.positions[it.SlotID] = results[i].NextPos
 	}
 	if firstNaN != nil {
 		return results, firstNaN
@@ -598,11 +598,11 @@ func newMockLlmServerHandler(meta LlmServerMeta) (LlmMockHandler, *mockLlmServer
 			slot := binary.LittleEndian.Uint32(req[16:20])
 			pos := binary.LittleEndian.Uint32(req[20:24])
 			count := binary.LittleEndian.Uint32(req[24:28])
-			if int(slot) >= meta.MaxSlots {
+			if slot >= uint32(meta.MaxSlots) {
 				return encodeErrResponse(hdr.ReqID, ErrBadSlot), nil
 			}
 			if count == 0 || count > uint32(meta.MaxPrefillTokens) || pos != st.positions[slot] ||
-				uint64(pos)+uint64(count) > uint64(meta.CtxLen) || len(req) < LlmPrefillFixedBytes+4*int(count) {
+				uint64(pos)+uint64(count) > uint64(meta.CtxLen) || uint64(len(req)) < uint64(LlmPrefillFixedBytes)+4*uint64(count) {
 				return encodeErrResponse(hdr.ReqID, ErrBadPos), nil
 			}
 			for i := uint32(0); i < count; i++ {
@@ -621,8 +621,8 @@ func newMockLlmServerHandler(meta LlmServerMeta) (LlmMockHandler, *mockLlmServer
 				return nil, io.ErrUnexpectedEOF
 			}
 			count := binary.LittleEndian.Uint32(req[16:20])
-			if int(count) == 0 || int(count) > meta.MaxSlots ||
-				len(req) < LlmDecodeBatchFixedBytes+LlmDecodeBatchItemBytes*int(count) {
+			if count == 0 || count > uint32(meta.MaxSlots) ||
+				uint64(len(req)) < uint64(LlmDecodeBatchFixedBytes)+uint64(LlmDecodeBatchItemBytes)*uint64(count) {
 				return encodeErrResponse(hdr.ReqID, ErrBadSlot), nil
 			}
 			type item struct{ slot, pos, tok, flags uint32 }
@@ -673,7 +673,7 @@ func newMockLlmServerHandler(meta LlmServerMeta) (LlmMockHandler, *mockLlmServer
 				return nil, io.ErrUnexpectedEOF
 			}
 			slot := binary.LittleEndian.Uint32(req[16:20])
-			if int(slot) >= meta.MaxSlots {
+			if slot >= uint32(meta.MaxSlots) {
 				return encodeErrResponse(hdr.ReqID, ErrBadSlot), nil
 			}
 			st.positions[slot] = 0

@@ -4,6 +4,7 @@ package vaneserver
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,12 +14,14 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 const (
-	mfdCloexec     = 0x0001
-	maxStderrBytes = 4096
+	mfdCloexec              = 0x0001
+	maxStderrBytes          = 4096
+	defaultCloseGracePeriod = 2 * time.Second
 )
 
 type limitedBuffer struct {
@@ -61,19 +64,24 @@ func (b *limitedBuffer) String() string {
 //   - Because mmap memory is outside Go's heap, Go's -race detector cannot catch
 //     unsynchronized accesses to SHM_SLOT slices.
 type Process struct {
-	mu          sync.Mutex
-	meta        Meta
-	layout      ioLayout
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	stdout      io.ReadCloser
-	stderr      *limitedBuffer
-	shmFile     *os.File
-	shm         []byte
-	reqID       uint64
-	brokenErr   error
-	closed      bool
-	weightsPath string
+	mu     sync.Mutex
+	meta   Meta
+	layout ioLayout
+	cmd    *exec.Cmd
+	// stdin and stdout are the parent's ends of explicit os.Pipes assigned to
+	// cmd.Stdin/cmd.Stdout (never cmd.StdinPipe/StdoutPipe), so blocked
+	// writes/reads can be interrupted on ctx cancellation via
+	// SetWriteDeadline/SetReadDeadline and cmd.Wait never races an active pipe.
+	stdin            *os.File
+	stdout           *os.File
+	stderr           *limitedBuffer
+	shmFile          *os.File
+	shm              []byte
+	reqID            uint64
+	brokenErr        error
+	closed           bool
+	weightsPath      string
+	closeGracePeriod time.Duration
 }
 
 var _ Client = (*Process)(nil)
@@ -177,7 +185,9 @@ func openInternal(elfPath string, meta Meta, weightsPath string) (*Process, erro
 		weightsFile = wf
 	}
 	cmd := exec.Command(elfPath)
-	stdin, err := cmd.StdinPipe()
+	// Explicit stdin pipe so blocked writes can be interrupted on ctx
+	// cancellation via SetWriteDeadline.
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		if weightsFile != nil {
 			_ = weightsFile.Close()
@@ -186,9 +196,14 @@ func openInternal(elfPath string, meta Meta, weightsPath string) (*Process, erro
 		_ = shmFile.Close()
 		return nil, fmt.Errorf("vaneserver: stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	cmd.Stdin = stdinR
+	// Explicit stdout pipe: cmd.StdoutPipe's contract forbids calling cmd.Wait
+	// while a Read from the pipe is in flight, and gives no way to interrupt a
+	// blocked read on ctx cancellation.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		if weightsFile != nil {
 			_ = weightsFile.Close()
 		}
@@ -196,6 +211,7 @@ func openInternal(elfPath string, meta Meta, weightsPath string) (*Process, erro
 		_ = shmFile.Close()
 		return nil, fmt.Errorf("vaneserver: stdout pipe: %w", err)
 	}
+	cmd.Stdout = stdoutW
 	stderrBuf := &limitedBuffer{max: maxStderrBytes}
 	cmd.Stderr = stderrBuf
 	if weightsFile != nil {
@@ -206,8 +222,10 @@ func openInternal(elfPath string, meta Meta, weightsPath string) (*Process, erro
 	}
 
 	if err := cmd.Start(); err != nil {
-		_ = stdout.Close()
-		_ = stdin.Close()
+		_ = stdoutW.Close()
+		_ = stdoutR.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		if weightsFile != nil {
 			_ = weightsFile.Close()
 		}
@@ -215,21 +233,24 @@ func openInternal(elfPath string, meta Meta, weightsPath string) (*Process, erro
 		_ = shmFile.Close()
 		return nil, fmt.Errorf("vaneserver: start %q: %w", elfPath, err)
 	}
+	// The child holds its own dups of stdinR, stdoutW, and (when set) fd 4 now.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
 	if weightsFile != nil {
-		// The child holds its own dup of fd 4 now.
 		_ = weightsFile.Close()
 	}
 
 	return &Process{
-		meta:        cloned,
-		layout:      buildIOLayout(cloned),
-		cmd:         cmd,
-		stdin:       stdin,
-		stdout:      stdout,
-		stderr:      stderrBuf,
-		shmFile:     shmFile,
-		shm:         shm,
-		weightsPath: weightsPath,
+		meta:             cloned,
+		layout:           buildIOLayout(cloned),
+		cmd:              cmd,
+		stdin:            stdinW,
+		stdout:           stdoutR,
+		stderr:           stderrBuf,
+		shmFile:          shmFile,
+		shm:              shm,
+		weightsPath:      weightsPath,
+		closeGracePeriod: defaultCloseGracePeriod,
 	}, nil
 }
 
@@ -323,16 +344,68 @@ func (p *Process) Stderr() string {
 	return p.stderr.String()
 }
 
+func (p *Process) writeContext(ctx context.Context, buf []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		return writeFull(p.stdin, buf)
+	}
+	done := make(chan error, 1)
+	go func() { done <- writeFull(p.stdin, buf) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		_ = p.stdin.SetWriteDeadline(time.Unix(1, 0))
+		<-done
+		return ctx.Err()
+	}
+}
+
+func (p *Process) readContext(ctx context.Context, buf []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		return readFull(p.stdout, buf)
+	}
+	done := make(chan error, 1)
+	go func() { done <- readFull(p.stdout, buf) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		_ = p.stdout.SetReadDeadline(time.Unix(1, 0))
+		<-done
+		return ctx.Err()
+	}
+}
+
 // RunSlot sends a 20-byte TAG_RUN_SLOT request for slot and waits for the
 // matching 20-byte response. Returns *ServerError on TAG_ERR (leaving the
 // server alive for subsequent requests) or a transport/protocol error otherwise.
 func (p *Process) RunSlot(slot int) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.runSlotLocked(slot)
+	return p.RunSlotContext(context.Background(), slot)
 }
 
-func (p *Process) runSlotLocked(slot int) error {
+// RunSlotContext is RunSlot honoring ctx cancellation and deadlines via pipe
+// I/O deadlines. A pre-cancelled ctx returns ctx.Err() without breaking the
+// process; a mid-I/O cancellation marks the process broken so Close kills and
+// reaps it cleanly.
+func (p *Process) RunSlotContext(ctx context.Context, slot int) error {
+	if ctx == nil {
+		return errors.New("vaneserver: nil context")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.runSlotLocked(ctx, slot)
+}
+
+func (p *Process) runSlotLocked(ctx context.Context, slot int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.closed {
 		return ErrClosed
 	}
@@ -346,14 +419,14 @@ func (p *Process) runSlotLocked(slot int) error {
 	p.reqID++
 	reqID := p.reqID
 	reqBuf := EncodeRunSlot(reqID, uint32(slot))
-	if err := writeFull(p.stdin, reqBuf[:]); err != nil {
+	if err := p.writeContext(ctx, reqBuf[:]); err != nil {
 		wrapped := fmt.Errorf("vaneserver: write TAG_RUN_SLOT (req %d, slot %d): %w", reqID, slot, err)
 		p.brokenErr = wrapped
 		return wrapped
 	}
 
 	var respBuf [RespPacketSize]byte
-	if err := readFull(p.stdout, respBuf[:]); err != nil {
+	if err := p.readContext(ctx, respBuf[:]); err != nil {
 		wrapped := fmt.Errorf("vaneserver: read response (req %d, slot %d): %w", reqID, slot, err)
 		p.brokenErr = wrapped
 		return wrapped
@@ -396,22 +469,36 @@ func (p *Process) runSlotLocked(slot int) error {
 // StepInto runs one synchronous step using slot 0, skipping copies whenever a
 // caller slice already aliases SlotInput(0, i) or SlotOutput(0, i).
 func (p *Process) StepInto(inputs, outputs [][]byte) error {
+	return p.StepIntoContext(context.Background(), inputs, outputs)
+}
+
+// StepIntoContext is StepInto honoring ctx cancellation and deadlines.
+func (p *Process) StepIntoContext(ctx context.Context, inputs, outputs [][]byte) error {
+	if ctx == nil {
+		return errors.New("vaneserver: nil context")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.closed {
 		return ErrClosed
 	}
 	if p.brokenErr != nil {
 		return p.brokenErr
 	}
-	return stepIntoLocked(p.shm, p.meta, p.layout, inputs, outputs, p.runSlotLocked)
+	return stepIntoLocked(p.shm, p.meta, p.layout, inputs, outputs, func(slot int) error {
+		return p.runSlotLocked(ctx, slot)
+	})
 }
 
 // Close shuts down the VaneServer cleanly in strict LIFO order: closes stdin
-// (triggering clean EOF exit 0), waits for child exit (checking exit 0 and
-// capturing any stderr), unmaps SHM_SLOT, and closes the SHM file descriptor.
-// All slices previously returned by SlotInput or SlotOutput are permanently
-// invalidated once Close is called. Close is idempotent.
+// (triggering clean EOF exit 0), waits for child exit up to a bounded grace
+// period (killing and reaping the child if it is broken or ignores EOF),
+// unmaps SHM_SLOT, and closes the SHM file descriptor. All slices previously
+// returned by SlotInput or SlotOutput are permanently invalidated once Close
+// is called. Close is idempotent.
 func (p *Process) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -428,12 +515,50 @@ func (p *Process) Close() error {
 		p.stdin = nil
 	}
 	if p.cmd != nil {
-		if p.brokenErr != nil && p.cmd.Process != nil {
-			_ = p.cmd.Process.Kill()
+		cmd := p.cmd
+		proc := cmd.Process
+		var waitErr error
+		if p.brokenErr != nil {
+			if p.stdout != nil {
+				_ = p.stdout.Close()
+				p.stdout = nil
+			}
+			if proc != nil {
+				_ = proc.Kill()
+			}
+			waitErr = cmd.Wait()
+		} else {
+			grace := p.closeGracePeriod
+			if grace <= 0 {
+				grace = defaultCloseGracePeriod
+			}
+			waitCh := make(chan error, 1)
+			go func() {
+				waitCh <- cmd.Wait()
+			}()
+			timer := time.NewTimer(grace)
+			select {
+			case waitErr = <-waitCh:
+				timer.Stop()
+			case <-timer.C:
+				if p.stdout != nil {
+					_ = p.stdout.Close()
+					p.stdout = nil
+				}
+				if proc != nil {
+					_ = proc.Kill()
+				}
+				waitErr = <-waitCh
+				if waitErr == nil {
+					waitErr = errors.New("server did not exit before close grace period")
+				}
+			}
 		}
-		waitErr := p.cmd.Wait()
 		p.cmd = nil
-		p.stdout = nil
+		if p.stdout != nil {
+			_ = p.stdout.Close()
+			p.stdout = nil
+		}
 		if waitErr != nil {
 			stderrMsg := strings.TrimSpace(p.stderr.String())
 			if stderrMsg != "" {
@@ -442,6 +567,9 @@ func (p *Process) Close() error {
 				errs = append(errs, fmt.Errorf("vaneserver: server exit: %w", waitErr))
 			}
 		}
+	} else if p.stdout != nil {
+		_ = p.stdout.Close()
+		p.stdout = nil
 	}
 	if p.shm != nil {
 		if err := syscall.Munmap(p.shm); err != nil {

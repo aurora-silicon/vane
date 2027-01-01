@@ -160,10 +160,28 @@ func ParseLlmMeta(data []byte) (LlmServerMeta, error) {
 	return m, nil
 }
 
-// Validate checks version/format, geometry bounds, sentinel safety, and
-// that shm_slot_layout equals the canonical layout for (max_slots, top_k).
-// A max_prefill_tokens of 0 is accepted: it denotes a decode-only server
-// whose PrefillChunk calls fail closed client-side.
+func validateRelativeMetaPath(name, p string) error {
+	if p == "" {
+		return fmt.Errorf("vaneserver: invalid llm meta %s (must be non-empty)", name)
+	}
+	if strings.ContainsRune(p, 0) {
+		return fmt.Errorf("vaneserver: invalid llm meta %s %q (must not contain NUL)", name, p)
+	}
+	slashed := filepath.ToSlash(p)
+	if filepath.IsAbs(p) || strings.HasPrefix(slashed, "/") {
+		return fmt.Errorf("vaneserver: invalid llm meta %s %q (must be relative to the model directory)", name, p)
+	}
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("vaneserver: invalid llm meta %s %q (must not contain \"..\")", name, p)
+		}
+	}
+	return nil
+}
+
+// Validate checks version/format, relative paths, geometry bounds, sentinel
+// safety, and that shm_slot_layout equals the canonical layout for
+// (max_slots, top_k), matching LlmModelSpec.Valid in Vane/Spec/LlmServer.lean.
 func (m LlmServerMeta) Validate() error {
 	if m.Version != 1 {
 		return fmt.Errorf("vaneserver: invalid llm meta version %d (must be 1)", m.Version)
@@ -174,17 +192,16 @@ func (m LlmServerMeta) Validate() error {
 	if m.Arch == "" {
 		return fmt.Errorf("vaneserver: invalid llm meta arch (must be non-empty)")
 	}
-	for name, p := range map[string]string{"elf_path": m.ElfPath, "bundle_path": m.BundlePath} {
-		if p == "" {
-			return fmt.Errorf("vaneserver: invalid llm meta %s (must be non-empty)", name)
-		}
-		if filepath.IsAbs(p) {
-			return fmt.Errorf("vaneserver: invalid llm meta %s %q (must be relative to the model directory)", name, p)
-		}
-		for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
-			if seg == ".." {
-				return fmt.Errorf("vaneserver: invalid llm meta %s %q (must not contain \"..\")", name, p)
-			}
+	for _, pf := range []struct {
+		name string
+		path string
+	}{
+		{"elf_path", m.ElfPath},
+		{"bundle_path", m.BundlePath},
+		{"tokenizer_path", m.TokenizerPath},
+	} {
+		if err := validateRelativeMetaPath(pf.name, pf.path); err != nil {
+			return err
 		}
 	}
 	if m.ElfBytes <= 0 {
@@ -226,8 +243,8 @@ func (m LlmServerMeta) Validate() error {
 	if m.TopK < 1 || m.TopK > m.VocabSize {
 		return fmt.Errorf("vaneserver: invalid llm meta top_k %d (must satisfy 1 <= top_k <= vocab_size=%d)", m.TopK, m.VocabSize)
 	}
-	if m.MaxPrefillTokens < 0 || m.MaxPrefillTokens > m.CtxLen {
-		return fmt.Errorf("vaneserver: invalid llm meta max_prefill_tokens %d (must satisfy 0 <= max_prefill_tokens <= ctx_len=%d)", m.MaxPrefillTokens, m.CtxLen)
+	if m.MaxPrefillTokens < 1 || m.MaxPrefillTokens > m.CtxLen {
+		return fmt.Errorf("vaneserver: invalid llm meta max_prefill_tokens %d (must satisfy 1 <= max_prefill_tokens <= ctx_len=%d)", m.MaxPrefillTokens, m.CtxLen)
 	}
 	if m.PrefillLen > 0 && m.MaxPrefillTokens < m.PrefillLen {
 		return fmt.Errorf("vaneserver: invalid llm meta max_prefill_tokens %d (must be >= prefill_len %d when prefill_len > 0)", m.MaxPrefillTokens, m.PrefillLen)

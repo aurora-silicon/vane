@@ -185,7 +185,7 @@ func TestLlmHelperProcess(t *testing.T) {
 				}
 				toks[i] = binary.LittleEndian.Uint32(b[:])
 			}
-			if int(slot) >= maxSlots {
+			if slot >= uint32(maxSlots) {
 				pkt := EncodeResponse(TagErr, hdr.ReqID, ErrBadSlot)
 				writeAll(pkt[:])
 				continue
@@ -270,7 +270,7 @@ func TestLlmHelperProcess(t *testing.T) {
 				os.Exit(1)
 			}
 			slot := binary.LittleEndian.Uint32(b[:])
-			if int(slot) >= maxSlots {
+			if slot >= uint32(maxSlots) {
 				pkt := EncodeResponse(TagErr, hdr.ReqID, ErrBadSlot)
 				writeAll(pkt[:])
 				continue
@@ -371,6 +371,39 @@ exec '%s' -test.run='^TestLlmHelperProcess$'
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+	// Non-.json meta file path must load directly via os.Stat without assuming a directory.
+	txtMetaPath := filepath.Join(dir, "server_meta.txt")
+	if err := os.WriteFile(txtMetaPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cTxt, err := StartLlm(ctx, txtMetaPath, nil)
+	if err != nil {
+		t.Fatalf("StartLlm(server_meta.txt): %v", err)
+	}
+	if err := cTxt.Close(); err != nil {
+		t.Fatalf("cTxt.Close: %v", err)
+	}
+	// A directory whose name ends in ".json" must still be treated as a model directory.
+	jsonDir := filepath.Join(t.TempDir(), "model.json")
+	if err := os.Mkdir(jsonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jsonDir, "model.elf"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jsonDir, "model.bundle"), make([]byte, 16384), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jsonDir, "server_meta.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cJsonDir, err := StartLlm(ctx, jsonDir, nil)
+	if err != nil {
+		t.Fatalf("StartLlm(model.json dir): %v", err)
+	}
+	if err := cJsonDir.Close(); err != nil {
+		t.Fatalf("cJsonDir.Close: %v", err)
 	}
 	// Bundle size mismatch is rejected before spawn.
 	if err := os.WriteFile(filepath.Join(dir, "model.bundle"), make([]byte, 8192), 0o600); err != nil {
