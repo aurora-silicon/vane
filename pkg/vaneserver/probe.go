@@ -27,6 +27,12 @@ const (
 // ErrNoMatchingDevice is returned when no matching Linux accel/ane device is found.
 var ErrNoMatchingDevice = errors.New("vaneserver: no matching accel/ane device found")
 
+// errNotANEDevice indicates a probed /dev/accel node does not identify as the
+// Linux accel/ane driver via DRM_IOCTL_VERSION.
+var errNotANEDevice = errors.New("not an accel/ane device")
+
+const aneDriverName = "ane"
+
 // DeviceInfo describes capabilities returned by DRM_IOCTL_ANE_GET_CAPS for a
 // Linux /dev/accel/accel* ANE device node.
 type DeviceInfo struct {
@@ -112,12 +118,42 @@ type probeBackend interface {
 	ListDevices() ([]string, error)
 	Open(path string) (int, error)
 	Close(fd int) error
+	DriverName(fd int) (string, error)
 	GetCapsExt(fd int) (getCapsExtArgs, error)
 	GetCaps(fd int) (getCapsArgs, error)
 }
 
+func isCapsFallbackErr(err error) bool {
+	return errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG)
+}
+
+func isSkippableEnumOpenErr(err error) bool {
+	return errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EBUSY)
+}
+
 func queryDeviceCaps(be probeBackend, fd int, path string) (DeviceInfo, error) {
-	if extArgs, err := be.GetCapsExt(fd); err == nil {
+	driverName, err := be.DriverName(fd)
+	if err != nil {
+		if errors.Is(err, syscall.ENOTTY) || errors.Is(err, syscall.EINVAL) {
+			return DeviceInfo{}, fmt.Errorf("%w: DRM_IOCTL_VERSION failed (%w)", errNotANEDevice, err)
+		}
+		return DeviceInfo{}, err
+	}
+	if driverName != aneDriverName {
+		return DeviceInfo{}, fmt.Errorf("%w: driver %q", errNotANEDevice, driverName)
+	}
+
+	minSize := uint32(unsafe.Sizeof(getCapsArgs{}))
+	extArgs, err := be.GetCapsExt(fd)
+	if err == nil {
+		if extArgs.Size < minSize {
+			return DeviceInfo{}, fmt.Errorf("vaneserver: DRM_IOCTL_ANE_GET_CAPS returned size %d < minimum %d", extArgs.Size, minSize)
+		}
 		info := DeviceInfo{
 			Path:        path,
 			Size:        extArgs.Size,
@@ -138,9 +174,15 @@ func queryDeviceCaps(be probeBackend, fd int, path string) (DeviceInfo, error) {
 		}
 		return info, nil
 	}
+	if !isCapsFallbackErr(err) {
+		return DeviceInfo{}, err
+	}
 	args, err := be.GetCaps(fd)
 	if err != nil {
 		return DeviceInfo{}, err
+	}
+	if args.Size < minSize {
+		return DeviceInfo{}, fmt.Errorf("vaneserver: legacy DRM_IOCTL_ANE_GET_CAPS returned size %d < minimum %d", args.Size, minSize)
 	}
 	return DeviceInfo{
 		Path:        path,
@@ -167,7 +209,7 @@ func probeDeviceWithBackend(be probeBackend, path string) (DeviceInfo, error) {
 	info, err := queryDeviceCaps(be, fd, path)
 	_ = be.Close(fd)
 	if err != nil {
-		return DeviceInfo{}, fmt.Errorf("%w: %s (%v)", ErrNoMatchingDevice, path, err)
+		return DeviceInfo{}, fmt.Errorf("%w: %s (%w)", ErrNoMatchingDevice, path, err)
 	}
 	if !IsKnownANE(info) {
 		return DeviceInfo{}, fmt.Errorf("%w: %s (abi=%d chip=%d)", ErrNoMatchingDevice, path, info.ABIVersion, info.ChipFamily)
@@ -194,10 +236,10 @@ func probeDevicesWithBackend(be probeBackend, filter ProbeFilter) ([]DeviceInfo,
 	for _, path := range candidates {
 		fd, err := be.Open(path)
 		if err != nil {
+			if filter.DevicePath == "" && isSkippableEnumOpenErr(err) {
+				continue
+			}
 			if errors.Is(err, syscall.ENOENT) || errors.Is(err, os.ErrNotExist) {
-				if filter.DevicePath == "" {
-					continue
-				}
 				return nil, fmt.Errorf("%w: %s", ErrNoMatchingDevice, path)
 			}
 			return nil, fmt.Errorf("vaneserver: open %s: %w", path, err)

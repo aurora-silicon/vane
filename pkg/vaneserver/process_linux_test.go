@@ -4,6 +4,7 @@ package vaneserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // TestHelperProcess emulates a persistent VaneServer binary over fd 0 (stdin),
@@ -36,6 +38,10 @@ func TestHelperProcess(t *testing.T) {
 			_, _ = fmt.Fprint(os.Stderr, chunk)
 		}
 		os.Exit(3)
+	case "ignore_eof":
+		// Ignore stdin completely and sleep forever to verify Close kills after grace period.
+		time.Sleep(time.Hour)
+		os.Exit(0)
 	}
 
 	mustEnvInt := func(k string) int {
@@ -59,6 +65,7 @@ func TestHelperProcess(t *testing.T) {
 	badErrFlags := os.Getenv("VANE_HELPER_MODE") == "bad_err_flags"
 	badErrFlagsWedged := os.Getenv("VANE_HELPER_MODE") == "bad_err_flags_wedged"
 	truncatedResp := os.Getenv("VANE_HELPER_MODE") == "truncated_resp"
+	hangResp := os.Getenv("VANE_HELPER_MODE") == "hang_resp"
 
 	// Map inherited SHM_SLOT on fd 3, matching Vane/Elf/ServerEmit.lean.
 	shm, err := syscall.Mmap(3, 0, totalSize, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
@@ -141,6 +148,10 @@ func TestHelperProcess(t *testing.T) {
 			_ = writeFull(os.Stdout, pkt[:8])
 			_ = syscall.Munmap(shm)
 			os.Exit(0)
+		}
+		if hangResp {
+			// Never reply; wait for stdin EOF and exit 0 cleanly when closed.
+			continue
 		}
 
 		slotBase := slot * slotStride
@@ -495,5 +506,85 @@ func TestProcessLinuxProtocolErrorsAreSticky(t *testing.T) {
 	}
 	if cErr := wedgedProc.Close(); cErr == nil {
 		t.Fatalf("expected Close error for killed wedged child")
+	}
+}
+
+func TestProcessLinuxContextCancellation(t *testing.T) {
+	meta := sampleMultiIOMeta()
+	hangWrapper := writeHelperWrapper(t, meta, "hang_resp")
+	proc, err := Open(hangWrapper, meta)
+	if err != nil {
+		t.Fatalf("Open hang_resp helper: %v", err)
+	}
+
+	// Nil context is rejected cleanly.
+	if err := proc.RunSlotContext(nil, 0); err == nil {
+		t.Fatal("expected error for nil context")
+	}
+
+	// Pre-cancelled context must fail without breaking the process.
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if err := proc.RunSlotContext(preCanceled, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled RunSlotContext = %v, want context.Canceled", err)
+	}
+	if err := proc.StepIntoContext(preCanceled,
+		[][]byte{make([]byte, 128), make([]byte, 64)},
+		[][]byte{make([]byte, 64), make([]byte, 64)},
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled StepIntoContext = %v, want context.Canceled", err)
+	}
+
+	// Mid-request cancellation interrupts a hung child via pipe read deadline
+	// and releases p.mu so Close completes promptly without deadlock.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	runErr := proc.RunSlotContext(ctx, 0)
+	if !errors.Is(runErr, context.DeadlineExceeded) {
+		t.Fatalf("RunSlotContext against hung child = %v, want context.DeadlineExceeded", runErr)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- proc.Close() }()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close after RunSlotContext cancellation hung > 2s")
+	}
+	if proc.shm != nil || proc.shmFile != nil {
+		t.Fatalf("SHM leaked after Close: shm=%v shmFile=%v", proc.shm != nil, proc.shmFile != nil)
+	}
+}
+
+func TestProcessLinuxCloseGracePeriodKillsHungChild(t *testing.T) {
+	meta := sampleMultiIOMeta()
+	// Child ignores stdin EOF even when brokenErr == nil (no prior failed request).
+	hungWrapper := writeHelperWrapper(t, meta, "ignore_eof")
+	proc, err := Open(hungWrapper, meta)
+	if err != nil {
+		t.Fatalf("Open ignore_eof helper: %v", err)
+	}
+	proc.closeGracePeriod = 150 * time.Millisecond
+
+	start := time.Now()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- proc.Close() }()
+	select {
+	case closeErr := <-closeDone:
+		if closeErr == nil {
+			t.Fatal("expected non-nil Close error after killing EOF-ignoring child")
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("Close took %v, expected < 2s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close deadlocked > 2s on child that ignores stdin EOF")
+	}
+	if proc.shm != nil || proc.shmFile != nil {
+		t.Fatalf("SHM leaked after Close on hung child: shm=%v shmFile=%v", proc.shm != nil, proc.shmFile != nil)
+	}
+	// Second Close is idempotent.
+	if err := proc.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
 	}
 }

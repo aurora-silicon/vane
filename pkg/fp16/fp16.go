@@ -102,12 +102,8 @@ func fromFloat64Rounded(f float64, tiesAway bool) uint16 {
 		if frac == 0 {
 			return sign | PosInf
 		}
-		// Quiet NaN
-		payload := uint16(frac >> 42)
-		if payload == 0 {
-			payload = 0x0200
-		}
-		return sign | 0x7e00 | (payload & 0x03ff)
+		// Canonical quiet NaN (matching Vane/Float16.lean floatToF16Rounded).
+		return QuietNaN
 	}
 	if exp == 0 {
 		// Float64 zero or subnormal (|f| < 2^-1022 << 2^-25) -> signed zero
@@ -310,8 +306,11 @@ func RNA16Step(x float64) float64 {
 }
 
 // PrevF16 returns the next smaller IEEE-754 binary16 bit pattern strictly below b,
-// saturating at -Inf (0xfc00).
+// saturating at -Inf (0xfc00). NaN inputs return canonical QuietNaN (0x7e00).
 func PrevF16(b uint16) uint16 {
+	if IsNaN(b) {
+		return QuietNaN
+	}
 	if (b & 0x7fff) == 0 {
 		return 0x8001 // -2^-24
 	}
@@ -325,8 +324,11 @@ func PrevF16(b uint16) uint16 {
 }
 
 // NextF16 returns the next larger IEEE-754 binary16 bit pattern strictly above b,
-// saturating at +Inf (0x7c00).
+// saturating at +Inf (0x7c00). NaN inputs return canonical QuietNaN (0x7e00).
 func NextF16(b uint16) uint16 {
+	if IsNaN(b) {
+		return QuietNaN
+	}
 	if (b & 0x7fff) == 0 {
 		return 0x0001 // +2^-24
 	}

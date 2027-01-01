@@ -33,11 +33,20 @@ func TestExhaustiveRoundTripAndCanonicalizeZero(t *testing.T) {
 			if !math.IsNaN(float64(f32)) || !math.IsNaN(f64) {
 				t.Fatalf("NaN 0x%04x decoded to non-NaN (%v, %v)", h, f32, f64)
 			}
-			if !fp16.IsNaN(fp16.FromFloat32(f32)) {
-				t.Fatalf("FromFloat32(ToFloat32(NaN 0x%04x)) not NaN", h)
+			if got := fp16.FromFloat32(f32); got != fp16.QuietNaN {
+				t.Fatalf("FromFloat32(ToFloat32(NaN 0x%04x)) = 0x%04x, want QuietNaN 0x%04x", h, got, fp16.QuietNaN)
 			}
-			if !fp16.IsNaN(fp16.FromFloat64(f64)) {
-				t.Fatalf("FromFloat64(ToFloat64(NaN 0x%04x)) not NaN", h)
+			if got := fp16.FromFloat64(f64); got != fp16.QuietNaN {
+				t.Fatalf("FromFloat64(ToFloat64(NaN 0x%04x)) = 0x%04x, want QuietNaN 0x%04x", h, got, fp16.QuietNaN)
+			}
+			if got := fp16.FromFloat64TiesAway(f64); got != fp16.QuietNaN {
+				t.Fatalf("FromFloat64TiesAway(ToFloat64(NaN 0x%04x)) = 0x%04x, want QuietNaN 0x%04x", h, got, fp16.QuietNaN)
+			}
+			if got := fp16.PrevF16(h); got != fp16.QuietNaN {
+				t.Fatalf("PrevF16(NaN 0x%04x) = 0x%04x, want QuietNaN 0x%04x", h, got, fp16.QuietNaN)
+			}
+			if got := fp16.NextF16(h); got != fp16.QuietNaN {
+				t.Fatalf("NextF16(NaN 0x%04x) = 0x%04x, want QuietNaN 0x%04x", h, got, fp16.QuietNaN)
 			}
 		case fp16.IsInf(h, 0):
 			if fp16.IsFinite(h) || fp16.IsNaN(h) {
@@ -179,6 +188,25 @@ func TestSubnormalsOverflowRoundingAndEdgeCases(t *testing.T) {
 	}
 	if got := fp16.FromFloat32(-65536.0); got != fp16.NegInf {
 		t.Fatalf("FromFloat32(-65536) = 0x%04x, want NegInf", got)
+	}
+
+	// All float64 NaN bit patterns (positive/negative, quiet/signaling, arbitrary payloads)
+	// must canonicalize to 0x7e00 (matching Vane/Float16.lean floatToF16Rounded).
+	for _, rawBits := range []uint64{
+		0x7ff8000000000000, // +qNaN
+		0xfff8000000000000, // -qNaN
+		0x7ff0000000000001, // +sNaN (min payload)
+		0xfff0000000000001, // -sNaN (min payload)
+		0x7ff8123456789abc, // +qNaN with payload
+		0xffffffffffffffff, // -qNaN all ones
+	} {
+		f := math.Float64frombits(rawBits)
+		if got := fp16.FromFloat64(f); got != fp16.QuietNaN {
+			t.Fatalf("FromFloat64(0x%016x) = 0x%04x, want QuietNaN 0x%04x", rawBits, got, fp16.QuietNaN)
+		}
+		if got := fp16.FromFloat64TiesAway(f); got != fp16.QuietNaN {
+			t.Fatalf("FromFloat64TiesAway(0x%016x) = 0x%04x, want QuietNaN 0x%04x", rawBits, got, fp16.QuietNaN)
+		}
 	}
 }
 

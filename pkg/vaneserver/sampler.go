@@ -4,9 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"sort"
 )
+
+func newSampleRNG(seed uint64) *rand.Rand {
+	return rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+}
 
 // SampleConfig configures the deterministic Top-K sampler. Temperature
 // <= 0 selects greedy decoding. TopP == 0 disables nucleus filtering;
@@ -63,7 +67,7 @@ func Sample(entries []TopKEntry, cfg SampleConfig, rng *rand.Rand) (uint32, erro
 		return Greedy(entries)
 	}
 	if rng == nil {
-		rng = rand.New(rand.NewSource(int64(cfg.Seed)))
+		rng = newSampleRNG(cfg.Seed)
 	}
 	type cand struct {
 		token uint32
@@ -79,12 +83,15 @@ func Sample(entries []TopKEntry, cfg SampleConfig, rng *rand.Rand) (uint32, erro
 	if len(cands) == 0 {
 		return 0, ErrNoValidEntries
 	}
-	maxLogit := math.Inf(-1)
-	for i := range cands {
-		if cands[i].prob > maxLogit {
-			maxLogit = cands[i].prob
+	// Canonicalize candidate order before softmax so summation and sampling
+	// are completely independent of input ordering.
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].prob != cands[j].prob {
+			return cands[i].prob > cands[j].prob
 		}
-	}
+		return cands[i].token < cands[j].token
+	})
+	maxLogit := cands[0].prob
 	switch {
 	case math.IsInf(maxLogit, 1):
 		// One or more +Inf raw logits: they tie at maximum weight
@@ -156,15 +163,18 @@ func Sample(entries []TopKEntry, cfg SampleConfig, rng *rand.Rand) (uint32, erro
 			cands[i].prob /= renorm
 		}
 	}
+	// Always sort candidates deterministically by (prob DESC, token ASC)
+	// before nucleus filtering and sampling so TopP == 0, TopP == 1.0, and
+	// TopP < 1.0 share the exact same canonical candidate ordering.
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].prob != cands[j].prob {
+			return cands[i].prob > cands[j].prob
+		}
+		return cands[i].token < cands[j].token
+	})
 	// TopP nucleus filtering: keep the smallest highest-probability
 	// prefix whose cumulative probability reaches TopP (at least one).
 	if cfg.TopP > 0 && cfg.TopP < 1 {
-		sort.SliceStable(cands, func(i, j int) bool {
-			if cands[i].prob != cands[j].prob {
-				return cands[i].prob > cands[j].prob
-			}
-			return cands[i].token < cands[j].token
-		})
 		cum := 0.0
 		keep := 1
 		for i, c := range cands {
@@ -205,5 +215,5 @@ func Sample(entries []TopKEntry, cfg SampleConfig, rng *rand.Rand) (uint32, erro
 
 // SampleWithSeed is Sample with a fresh *rand.Rand seeded from cfg.Seed.
 func SampleWithSeed(entries []TopKEntry, cfg SampleConfig) (uint32, error) {
-	return Sample(entries, cfg, rand.New(rand.NewSource(int64(cfg.Seed))))
+	return Sample(entries, cfg, newSampleRNG(cfg.Seed))
 }

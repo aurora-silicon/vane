@@ -7,7 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,8 +105,8 @@ func TestParseLlmMetaValid(t *testing.T) {
 	if !m.IsEos(2) || m.IsEos(1) {
 		t.Fatalf("IsEos wrong for %+v", m.EosTokenIDs)
 	}
-	// Decode-only geometry (max_prefill_tokens == 0, prefill_len == 0) is valid.
-	mustParseLlmMeta(t, sampleLlmMetaJSON(t, 2, 4, 128, 64, 0, 0))
+	// Prefill-disabled geometry (prefill_len == 0) with valid max_prefill_tokens >= 1 is valid.
+	mustParseLlmMeta(t, sampleLlmMetaJSON(t, 2, 4, 128, 64, 1, 0))
 }
 
 func TestParseLlmMetaInvalid(t *testing.T) {
@@ -121,6 +121,7 @@ func TestParseLlmMetaInvalid(t *testing.T) {
 		{"max_slots < 2", func(m map[string]any) { m["max_slots"] = 1 }},
 		{"top_k zero", func(m map[string]any) { m["top_k"] = 0 }},
 		{"top_k > vocab", func(m map[string]any) { m["top_k"] = 32001 }},
+		{"max_prefill_tokens zero", func(m map[string]any) { m["prefill_len"] = 0; m["max_prefill_tokens"] = 0 }},
 		{"max_prefill_tokens > ctx", func(m map[string]any) { m["max_prefill_tokens"] = 129 }},
 		{"max_prefill_tokens < prefill_len", func(m map[string]any) { m["max_prefill_tokens"] = 16 }},
 		{"prefill_len >= ctx", func(m map[string]any) { m["prefill_len"] = 128 }},
@@ -135,6 +136,11 @@ func TestParseLlmMetaInvalid(t *testing.T) {
 		{"eos out of range", func(m map[string]any) { m["eos_token_ids"] = []any{32000} }},
 		{"elf_path absolute", func(m map[string]any) { m["elf_path"] = "/tmp/model.elf" }},
 		{"elf_path traversal", func(m map[string]any) { m["elf_path"] = "../model.elf" }},
+		{"bundle_path traversal", func(m map[string]any) { m["bundle_path"] = "../model.bundle" }},
+		{"tokenizer_path empty", func(m map[string]any) { m["tokenizer_path"] = "" }},
+		{"tokenizer_path absolute", func(m map[string]any) { m["tokenizer_path"] = "/abs/tok.json" }},
+		{"tokenizer_path traversal", func(m map[string]any) { m["tokenizer_path"] = "../../etc/passwd" }},
+		{"tokenizer_path nul", func(m map[string]any) { m["tokenizer_path"] = "tok\x00.json" }},
 		{"layout out_bytes tampered", func(m map[string]any) {
 			lay := m["shm_slot_layout"].(map[string]any)
 			lay["out_bytes"] = 999
@@ -191,7 +197,7 @@ func TestCanonicalLlmShmLayout(t *testing.T) {
 	if _, err := CanonicalLlmShmLayout(2, 0); err == nil {
 		t.Fatal("expected error for topK < 1")
 	}
-	if _, err := CanonicalLlmShmLayout(2, 1<<60); err == nil {
+	if _, err := CanonicalLlmShmLayout(2, math.MaxInt/2); err == nil {
 		t.Fatal("expected overflow error for huge topK")
 	}
 }
@@ -453,7 +459,7 @@ func TestSample(t *testing.T) {
 	if b, _ := SampleWithSeed(entries, cfg); b != a {
 		t.Fatalf("seed determinism: %d != %d", a, b)
 	}
-	if b, _ := Sample(entries, cfg, rand.New(rand.NewSource(42))); b != a {
+	if b, _ := Sample(entries, cfg, rand.New(rand.NewPCG(42, 42^0x9e3779b97f4a7c15))); b != a {
 		t.Fatalf("explicit rng determinism: %d != %d", a, b)
 	}
 	// All-NaN rejection and invalid configs.
@@ -468,6 +474,78 @@ func TestSample(t *testing.T) {
 	}
 	if _, err := SampleWithSeed(entries, SampleConfig{Temperature: 1, MinP: -0.1}); err == nil {
 		t.Fatal("expected error for MinP < 0")
+	}
+}
+
+func TestSampleFull64BitSeedAndOrderIndependence(t *testing.T) {
+	// Uniform 1000-entry distribution so distinct seeds produce distinct draws
+	// (under legacy math/rand, Seed=0 and Seed=2147483647 collided modulo 2^31-1).
+	uniform := make([]TopKEntry, 1000)
+	for i := range uniform {
+		uniform[i] = TopKEntry{TokenID: uint32(i + 1), LogitFP16: 0x3c00}
+	}
+	tok0, err := SampleWithSeed(uniform, SampleConfig{Temperature: 1, Seed: 0})
+	if err != nil {
+		t.Fatalf("Seed=0: %v", err)
+	}
+	tokMod, err := SampleWithSeed(uniform, SampleConfig{Temperature: 1, Seed: (1 << 31) - 1})
+	if err != nil {
+		t.Fatalf("Seed=2^31-1: %v", err)
+	}
+	if tok0 == tokMod {
+		t.Fatalf("Seed=0 and Seed=2147483647 collided on token %d", tok0)
+	}
+	// High-bit seeds (differing only above bit 31) must also produce distinct streams.
+	tokLow, err := SampleWithSeed(uniform, SampleConfig{Temperature: 1, Seed: 1})
+	if err != nil {
+		t.Fatalf("Seed=1: %v", err)
+	}
+	tokHigh, err := SampleWithSeed(uniform, SampleConfig{Temperature: 1, Seed: 1 | (1 << 40)})
+	if err != nil {
+		t.Fatalf("Seed=1|(1<<40): %v", err)
+	}
+	if tokLow == tokHigh {
+		t.Fatalf("Seed=1 and Seed=1|(1<<40) collided on token %d", tokLow)
+	}
+
+	// Order independence: unsorted / permuted inputs must produce identical tokens
+	// for TopP == 0, TopP == 1.0, and TopP < 1.0, and TopP == 1.0 must match TopP == 0.
+	base := []TopKEntry{
+		{TokenID: 10, LogitFP16: 0x3c00}, // 1.0
+		{TokenID: 20, LogitFP16: 0x3800}, // 0.5
+		{TokenID: 30, LogitFP16: 0x3800}, // 0.5 (tie with 20)
+		{TokenID: 40, LogitFP16: 0x3400}, // 0.25
+		{TokenID: 50, LogitFP16: 0x0000}, // 0.0
+	}
+	perm := []TopKEntry{base[4], base[2], base[0], base[3], base[1]}
+	for _, topP := range []float64{0, 1.0, 0.8} {
+		for seed := uint64(0); seed < 64; seed++ {
+			cfg := SampleConfig{Temperature: 1, TopP: topP, Seed: seed}
+			tBase, err := SampleWithSeed(base, cfg)
+			if err != nil {
+				t.Fatalf("base TopP=%v seed=%d: %v", topP, seed, err)
+			}
+			tPerm, err := SampleWithSeed(perm, cfg)
+			if err != nil {
+				t.Fatalf("perm TopP=%v seed=%d: %v", topP, seed, err)
+			}
+			if tBase != tPerm {
+				t.Fatalf("order dependence for TopP=%v seed=%d: base=%d perm=%d", topP, seed, tBase, tPerm)
+			}
+		}
+	}
+	for seed := uint64(0); seed < 64; seed++ {
+		t0, err := SampleWithSeed(perm, SampleConfig{Temperature: 1, TopP: 0, Seed: seed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t1, err := SampleWithSeed(perm, SampleConfig{Temperature: 1, TopP: 1.0, Seed: seed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if t0 != t1 {
+			t.Fatalf("TopP=0 (%d) != TopP=1.0 (%d) for seed=%d", t0, t1, seed)
+		}
 	}
 }
 
@@ -587,12 +665,19 @@ func TestMockLlmClientPrefillNaNPoison(t *testing.T) {
 
 func TestMockLlmClientDecodeOnlyAndNoLogits(t *testing.T) {
 	ctx := context.Background()
-	m := mustParseLlmMeta(t, sampleLlmMetaJSON(t, 2, 4, 128, 64, 0, 0))
+	// max_prefill_tokens == 0 is rejected at metadata validation time (matching LlmServer.lean).
+	if _, err := ParseLlmMeta(sampleLlmMetaJSON(t, 2, 4, 128, 64, 0, 0)); err == nil {
+		t.Fatal("expected ParseLlmMeta error for max_prefill_tokens == 0")
+	}
+	m := mustParseLlmMeta(t, sampleLlmMetaJSON(t, 2, 4, 128, 64, 16, 0))
 	c := mustMockLlmClient(t, m)
 	defer func() { _ = c.Close() }()
+	// Defensive client-side guard still returns ErrPrefillUnsupported if MaxPrefillTokens is 0.
+	c.meta.MaxPrefillTokens = 0
 	if _, err := c.PrefillChunk(ctx, 0, 0, []uint32{1}); !errors.Is(err, ErrPrefillUnsupported) {
 		t.Fatalf("decode-only PrefillChunk err = %v", err)
 	}
+	c.meta.MaxPrefillTokens = 16
 	results, err := c.DecodeBatch(ctx, []DecodeItem{{SlotID: 0, Pos: 0, TokenID: 3, Flags: DecodeFlagNoLogits}})
 	if err != nil {
 		t.Fatalf("no-logits decode: %v", err)
@@ -976,5 +1061,113 @@ func TestParseLlmMetaNumProgsCap(t *testing.T) {
 	m.NumProgs = LlmMaxProgramSlots + 1
 	if err := m.Validate(); err == nil {
 		t.Fatalf("expected NumProgs=%d (> %d) to be rejected", LlmMaxProgramSlots+1, LlmMaxProgramSlots)
+	}
+}
+
+func TestDecodeBatchMidBatchErrorDoesNotMutatePositions(t *testing.T) {
+	ctx := context.Background()
+	m := mustParseLlmMeta(t, sampleLlmMetaJSON(t, 2, 4, 128, 64, 16, 0))
+	handler := func(req []byte, shm []byte) ([]byte, error) {
+		hdr := DecodeHeader([HeaderSize]byte(req[:HeaderSize]))
+		// Slot 0 has valid matching SHM & wire token, while slot 1 has mismatched SHM top token.
+		entries0 := mockTopKEntries(m, 5)
+		win0 := EncodeSlotTopKBytes(m.TopK, entries0, false, 0, 0)
+		copy(shm[0*m.ShmSlotLayout.SlotStride+m.ShmSlotLayout.OutOffset:], win0)
+
+		entries1 := mockTopKEntries(m, 6)
+		win1 := EncodeSlotTopKBytes(m.TopK, entries1, false, 0, 0)
+		copy(shm[1*m.ShmSlotLayout.SlotStride+m.ShmSlotLayout.OutOffset:], win1)
+
+		wrongTok1 := (entries1[0].TokenID + 1) % uint32(m.VocabSize)
+		return EncodeDecodeTokens(hdr.ReqID, []uint32{entries0[0].TokenID, wrongTok1}), nil
+	}
+	c, err := NewMockLlmClientWithHandler(m, handler)
+	if err != nil {
+		t.Fatalf("NewMockLlmClientWithHandler: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if _, err := c.DecodeBatch(ctx, []DecodeItem{
+		{SlotID: 0, Pos: 0, TokenID: 5},
+		{SlotID: 1, Pos: 0, TokenID: 6},
+	}); err == nil {
+		t.Fatal("expected mid-batch DecodeBatch error on slot 1 token mismatch")
+	}
+	// Neither slot 0 nor slot 1 position may have been mutated.
+	if got := c.Positions(); got[0] != 0 || got[1] != 0 {
+		t.Fatalf("mid-batch error partially mutated positions: got %v, want [0 0]", got)
+	}
+}
+
+func TestMockLlmServerHandlerHighBitUint32Bounds(t *testing.T) {
+	m := mustParseLlmMeta(t, sampleLlmMetaJSON(t, 2, 4, 128, 64, 16, 0))
+	handler, _ := newMockLlmServerHandler(m)
+	shm := make([]byte, m.ShmSlotLayout.TotalSize)
+
+	checkBadSlot := func(name string, req []byte) {
+		t.Helper()
+		resp, err := handler(req, shm)
+		if err != nil {
+			t.Fatalf("%s: unexpected handler error: %v", name, err)
+		}
+		if len(resp) != RespPacketSize {
+			t.Fatalf("%s: resp len = %d, want %d", name, len(resp), RespPacketSize)
+		}
+		dec := DecodeResponse([RespPacketSize]byte(resp))
+		if dec.Tag != TagErr || dec.Payload != ErrBadSlot {
+			t.Fatalf("%s: got tag=0x%x code=%d, want TagErr(ErrBadSlot)", name, dec.Tag, dec.Payload)
+		}
+	}
+
+	// Prefill with high-bit slot (negative if converted to 32-bit int).
+	checkBadSlot("prefill high-bit slot", EncodePrefillChunk(1, 0x80000000, 0, []uint32{1}))
+	checkBadSlot("prefill max uint32 slot", EncodePrefillChunk(2, 0xffffffff, 0, []uint32{1}))
+
+	// FreeSlot with high-bit slot.
+	freePkt := EncodeFreeSlot(3, 0x80000000)
+	checkBadSlot("free high-bit slot", freePkt[:])
+
+	// DecodeBatch with high-bit count.
+	decodeReq := make([]byte, LlmDecodeBatchFixedBytes)
+	binary.LittleEndian.PutUint32(decodeReq[0:4], TagDecodeBatch)
+	binary.LittleEndian.PutUint64(decodeReq[8:16], 4)
+	binary.LittleEndian.PutUint32(decodeReq[16:20], 0x80000000)
+	checkBadSlot("decode high-bit count", decodeReq)
+}
+
+func TestStartLlmStatDirectoryAndNonJsonMetaPath(t *testing.T) {
+	// A directory whose name ends with ".json" must be treated as a directory
+	// (loading <dir>/server_meta.json), NOT read directly as a file.
+	jsonDir := filepath.Join(t.TempDir(), "model.json")
+	if err := os.Mkdir(jsonDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	metaBytes := sampleLlmMetaJSON(t, 2, 4, 128, 64, 16, 0)
+	if err := os.WriteFile(filepath.Join(jsonDir, "server_meta.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := StartLlm(context.Background(), jsonDir, nil)
+	if err == nil {
+		t.Fatal("expected error for missing model.elf")
+	}
+	// If StartLlm loaded server_meta.json from inside model.json/, the error must be
+	// about stating model.elf (not "is a directory" reading model.json).
+	if !strings.Contains(err.Error(), "stat elf") {
+		t.Fatalf("expected StartLlm on .json dir to load server_meta.json and reach elf stat, got: %v", err)
+	}
+
+	// A regular metadata file whose extension is not ".json" must be loaded directly
+	// as a file, NOT treated as a directory.
+	txtDir := t.TempDir()
+	txtMeta := filepath.Join(txtDir, "server_meta.txt")
+	if err := os.WriteFile(txtMeta, metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = StartLlm(context.Background(), txtMeta, nil)
+	if err == nil {
+		t.Fatal("expected error for missing model.elf")
+	}
+	if !strings.Contains(err.Error(), "stat elf") {
+		t.Fatalf("expected StartLlm on non-.json meta file to parse it and reach elf stat, got: %v", err)
 	}
 }
