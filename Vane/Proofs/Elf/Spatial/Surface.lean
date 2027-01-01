@@ -5,7 +5,7 @@ public import Vane.Proofs.E2E.Surface
 import all Vane.Proofs.Elf.Core.Padding
 import all Vane.Proofs.E2E.Surface
 import Vane.Proofs.Elf.Core.StepRules
-import Vane.Proofs.Elf.Llm.LeafLoopsMem
+import Vane.Proofs.Elf.Llm.LeafLoops.Mem
 
 public section
 

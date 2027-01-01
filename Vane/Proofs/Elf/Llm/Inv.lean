@@ -1,14 +1,14 @@
 module
 
 public import Vane.Proofs.Elf.Llm.Loader
-public import Vane.Proofs.Elf.Llm.TopKProps
+public import Vane.Proofs.Elf.Llm.TopK.Props
 import all Vane.Proofs.Elf.Llm.Loader
 import Vane.Proofs.Elf.Server.Inv
 import Vane.Proofs.Elf.Core.Loader
 import Vane.Proofs.Elf.Core.Padding
 import Vane.Proofs.Elf.Core.StepRules
-public import Vane.Proofs.Elf.Llm.HostPackHelpers
-public import Vane.Proofs.Elf.Llm.PlanRodata
+public import Vane.Proofs.Elf.Llm.Host.PackHelpers
+public import Vane.Proofs.Elf.Llm.Plan.Rodata
 public section
 
 /-!

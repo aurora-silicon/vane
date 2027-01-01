@@ -1,7 +1,7 @@
 module
 
 public import Vane.Elf.LlmServerEmit
-import Vane.Proofs.Elf.Llm.TopKProps
+import Vane.Proofs.Elf.Llm.TopK.Props
 import Vane.Proofs.E2E
 import Vane.Proofs.E2E.Surface
 import Vane.Proofs.VerifyChain

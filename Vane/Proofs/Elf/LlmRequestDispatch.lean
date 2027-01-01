@@ -1,16 +1,16 @@
 module
 
-import Vane.Proofs.Elf.Llm.RequestDispatchCommon
+import Vane.Proofs.Elf.Llm.Request.DispatchCommon
 
 public import Vane.Proofs.Elf.Llm.Inv
 import all Vane.Proofs.Elf.Llm.Inv
-import Vane.Proofs.Elf.Llm.RequestHelpers
+import Vane.Proofs.Elf.Llm.Request.Helpers
 import Vane.Proofs.Elf.Llm.Prefill
-import Vane.Proofs.Elf.Llm.DecodeBatch
+import Vane.Proofs.Elf.Llm.Decode.Batch
 import Vane.Proofs.Elf.Server.Inv
-import Vane.Proofs.Elf.Llm.DecodeBatchValidate
-import Vane.Proofs.Elf.Llm.DecodeCoreHelpers
-import Vane.Proofs.Elf.Llm.LeafLoopsIo
+import Vane.Proofs.Elf.Llm.Decode.BatchValidate
+import Vane.Proofs.Elf.Llm.Decode.CoreHelpers
+import Vane.Proofs.Elf.Llm.LeafLoops.Io
 
 public section
 

@@ -1,11 +1,11 @@
 module
-public import Vane.Proofs.Elf.Llm.PlanRodata
+public import Vane.Proofs.Elf.Llm.Plan.Rodata
 
 
 import Vane.Proofs.Elf.LlmSpecProps
 
-import all Vane.Proofs.Elf.Llm.PlanExtract
-import all Vane.Proofs.Elf.Llm.PlanMatch
+import all Vane.Proofs.Elf.Llm.Plan.Extract
+import all Vane.Proofs.Elf.Llm.Plan.Match
 
 public section
 

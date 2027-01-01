@@ -17,9 +17,6 @@ import all Vane.Proofs.VerifyTileView
 import all Vane.Proofs.CoreToHwx
 import all Vane.Frontend.Lower
 import all Vane.UnifiedChain
-import all Vane.VerifyChain
-import all Vane.VerifyTileView
-import all Vane.Backend.ValidateCoreToAne
 import Vane.Proofs.ProofHelpers
 import Vane.Proofs.E2E.SimExtendedBase.Implies
 import Vane.Proofs.E2E.SimExtendedBase.Init
