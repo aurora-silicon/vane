@@ -5,7 +5,6 @@ import all Vane.View
 import Vane.Proofs.Fp16Helpers
 public import Vane.Spec.CoreFp16Sem
 public import Vane.VerifyChain
-import Vane.Proofs.BackendDag.Concat
 import Vane.Proofs.BackendDag.Conv
 import Vane.Proofs.BackendDag.Matmul
 
@@ -41,35 +40,23 @@ theorem shape4DToDims_eq_of_parseDims4D
     (hT : tensorTypeToShape4D ty ctx = .ok sh)
     (hP : parseDims4D? ty.shape = some d) :
     shape4DToDims sh = d := by
-  unfold parseDims4D? at hP
-  generalize hL : ty.shape.toList = xs at hP
-  rcases xs with _ | ⟨a0, _ | ⟨a1, _ | ⟨a2, _ | ⟨a3, _ | _⟩⟩⟩⟩
-  · simp at hP
-  · simp at hP
-  · simp at hP
-  · simp at hP
-  · cases a0 with
-    | zero => simp at hP
-    | succ k =>
-      cases k with
-      | zero =>
-        cases hc : (decide (a1 > 0) && decide (a2 > 0) && decide (a3 > 0)) with
-        | true =>
-          simp only [hc, ↓reduceIte, Option.some.injEq] at hP
-          subst hP
-          have hArr : ty.shape = #[1, a1, a2, a3] := by
-            have := congrArg List.toArray hL
-            simpa using this
-          have hOf : Shape4D.ofArray #[1, a1, a2, a3] = .ok { n := 1, c := a1, h := a2, w := a3 } := rfl
-          unfold tensorTypeToShape4D at hT
-          rw [hArr, hOf] at hT
-          cases hT
-          rfl
-        | false =>
-          simp only [hc, Bool.false_eq_true, ↓reduceIte] at hP
-          cases hP
-      | succ _ => simp at hP
-  · simp at hP
+  dsimp only [parseDims4D?] at hP
+  split at hP
+  · rename_i a1 a2 a3 hL
+    cases hc : (decide (a1 > 0) && decide (a2 > 0) && decide (a3 > 0)) with
+    | true =>
+      simp only [hc, ↓reduceIte, Option.some.injEq] at hP
+      subst hP
+      have hArr : ty.shape = #[1, a1, a2, a3] := by
+        cases hS : ty.shape with
+        | mk l => rw [hS] at hL; exact congrArg Array.mk hL
+      have hOf : Shape4D.ofArray #[1, a1, a2, a3] = .ok { n := 1, c := a1, h := a2, w := a3 } := rfl
+      dsimp only [tensorTypeToShape4D] at hT
+      rw [hArr, hOf] at hT
+      cases hT; rfl
+    | false =>
+      simp only [hc, Bool.false_eq_true, ↓reduceIte] at hP; cases hP
+  · cases hP
 
 theorem isF16NaN_false_of_neNorm {u : UInt16} (hu : neNorm u = u) :
     isF16NaN u = false := by
@@ -77,9 +64,8 @@ theorem isF16NaN_false_of_neNorm {u : UInt16} (hu : neNorm u = u) :
   · rfl
   · rfl
   · rfl
-  · unfold isF16NaN
-    rw [beq_eq_false_iff_ne.mpr hfin]
-    rfl
+  · dsimp only [isF16NaN]
+    rw [beq_eq_false_iff_ne.mpr hfin]; rfl
 
 theorem dagOutputsUncondNorm_implies_dagNormFreeAux
     (normed outIds : List ValueId) (nodes : List DagAneNode)
@@ -93,38 +79,25 @@ theorem dagOutputsUncondNorm_implies_dagNormFreeAux
       cases applyNorm with
       | true => exact ih _ h
       | false =>
-        unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
+        dsimp only [dagOutputsUncondNorm] at h; dsimp only [dagNormFreeAux]
         by_cases hEq : inD == outD
         · simp only [hEq, ↓reduceIte] at h ⊢; exact ih _ h
         · simp only [hEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at h ⊢
           exact ⟨h.1, ih _ h.2⟩
     | transpose inId outId inD outD perm =>
-      unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
+      dsimp only [dagOutputsUncondNorm] at h; dsimp only [dagNormFreeAux]
       by_cases hEq : perm == #[0, 1, 2, 3]
       · simp only [hEq, ↓reduceIte] at h ⊢; exact ih _ h
       · simp only [hEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at h ⊢
         exact ⟨h.1, ih _ h.2⟩
-    | cSlice inId outId inD outD cStart =>
-      unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
+    | cSlice _ _ _ _ _ | cConcat _ _ _ _ | slice4D _ _ _ _ _ _ _ _ _ | hwConcat _ _ _ _ _ =>
+      dsimp only [dagOutputsUncondNorm] at h; dsimp only [dagNormFreeAux]
       simp only [Bool.and_eq_true] at h ⊢; exact ⟨h.1, ih _ h.2⟩
-    | cConcat inIds outId inD outD =>
-      unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
-      simp only [Bool.and_eq_true] at h ⊢; exact ⟨h.1, ih _ h.2⟩
-    | slice4D inId outId inD outD c0 h0 w0 cS hS =>
-      unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
-      simp only [Bool.and_eq_true] at h ⊢; exact ⟨h.1, ih _ h.2⟩
-    | hwConcat inIds outId inD outD ax =>
-      unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
-      simp only [Bool.and_eq_true] at h ⊢; exact ⟨h.1, ih _ h.2⟩
-    | matmulJoin inIds outId heads totalM n sliceMs =>
-      unfold dagOutputsUncondNorm at h; unfold dagNormFreeAux
+    | matmulJoin _ _ _ _ _ _ =>
+      dsimp only [dagOutputsUncondNorm] at h; dsimp only [dagNormFreeAux]
       simp only [Bool.and_eq_true] at h
       exact ih _ h.2
-    | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-    | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
-    | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _ | matmulTr _ _ _ _ _
-    | neMatmul _ _ _ _ _ _ _ _ _ _ | constAnchor _ _ _ =>
-      exact ih _ h
+    | _ => exact ih _ h
 
 /-- Pointwise scalar predicate lifted to a shaped fp16 tensor. -/
 @[expose]
@@ -147,7 +120,7 @@ private theorem evalConcatPixel_allP {P : UInt16 → Prop} (h0 : P 0x0000) {hOut
       ∀ ch (r : Fin hOut) (col : Fin wOut), P (evalConcatPixel hOut wOut ts ch r col)
   | [], _, _, _, _ => h0
   | ⟨d, t⟩ :: rest, hall, ch, r, col => by
-    unfold evalConcatPixel
+    dsimp only [evalConcatPixel]
     split
     · exact hall ⟨d, t⟩ (List.mem_cons_self ..) _ _ _
     · exact evalConcatPixel_allP h0 (fun e hm => hall e (List.mem_cons_of_mem _ hm)) _ r col
@@ -160,7 +133,7 @@ private theorem evalHwConcatPixel_allP {P : UInt16 → Prop} (h0 : P 0x0000)
         P (evalHwConcatPixel axis outDims ts ch r col coord)
   | [], _, _, _, _, _ => h0
   | ⟨d, t⟩ :: rest, hall, ch, r, col, coord => by
-    unfold evalHwConcatPixel
+    dsimp only [evalHwConcatPixel]
     split
     · split
       · exact hall ⟨d, t⟩ (List.mem_cons_self ..) _ _ _
@@ -175,7 +148,7 @@ private theorem evalMatmulJoinPixel_allP {P : UInt16 → Prop} (h0 : P 0x0000) {
       ∀ bi remM (ni : Fin n), P (evalMatmulJoinPixel heads n ts bi remM ni)
   | [], _, _, _, _ => h0
   | ⟨mi, t⟩ :: rest, hall, bi, remM, ni => by
-    unfold evalMatmulJoinPixel
+    dsimp only [evalMatmulJoinPixel]
     split
     · exact hall ⟨mi, t⟩ (List.mem_cons_self ..) _ _ _
     · exact evalMatmulJoinPixel_allP h0 (fun e hm => hall e (List.mem_cons_of_mem _ hm)) bi _ ni
@@ -189,7 +162,7 @@ private theorem lookupDagConcatInputs_allP {P : UInt16 → Prop} {vEnv : DagEnv}
   | [], _ :: _, _, _, h => by cases h
   | _ :: _, [], _, _, h => by cases h
   | v :: vs, d :: ds, ts, hall, h => by
-    unfold lookupDagConcatInputs at h
+    dsimp only [lookupDagConcatInputs] at h
     cases hv : lookupDagVal vEnv v with
     | none => rw [hv] at h; cases h
     | some dv =>
@@ -217,7 +190,7 @@ private theorem lookupDagHwConcatInputs_allP {P : UInt16 → Prop} {vEnv : DagEn
   | [], _ :: _, _, _, h => by cases h
   | _ :: _, [], _, _, h => by cases h
   | v :: vs, d :: ds, ts, hall, h => by
-    unfold lookupDagHwConcatInputs at h
+    dsimp only [lookupDagHwConcatInputs] at h
     cases hv : lookupDagVal vEnv v with
     | none => rw [hv] at h; cases h
     | some dv =>
@@ -230,8 +203,7 @@ private theorem lookupDagHwConcatInputs_allP {P : UInt16 → Prop} {vEnv : DagEn
         · rw [dite_eq_left_of_eq_true (eq_true hc)] at h; cases h
           intro e hm
           rcases List.mem_cons.mp hm with rfl | hm'
-          · cases hc.1
-            exact hall v (List.mem_cons_self ..) d t hv
+          · cases hc.1; exact hall v (List.mem_cons_self ..) d t hv
           · exact lookupDagHwConcatInputs_allP (fun u hu => hall u (List.mem_cons_of_mem _ hu)) hr e hm'
         · rw [dite_eq_right_of_eq_false (eq_false hc)] at h; cases h
 
@@ -246,7 +218,7 @@ private theorem lookupDagMatmulJoinInputs_allP {P : UInt16 → Prop} {vEnv : Dag
   | [], _ :: _, _, _, h => by cases h
   | _ :: _, [], _, _, h => by cases h
   | v :: vs, mi :: ms, ts, hall, h => by
-    unfold lookupDagMatmulJoinInputs at h
+    dsimp only [lookupDagMatmulJoinInputs] at h
     cases hv : lookupDagVal vEnv v with
     | none => rw [hv] at h; cases h
     | some dv =>
@@ -273,6 +245,30 @@ private def ViewInputsAllP (P : UInt16 → Prop) (vEnv : DagEnv) : DagAneNode �
   | .matmulJoin inIds _ _ _ _ _ => ∀ v ∈ inIds, ∀ d t, lookupDagVal vEnv v = some ⟨d, t⟩ → TensorAllP P d t
   | _ => True
 
+private theorem dagNodeValid_unary_opValid {sEnv inId outId dims op}
+    (h : (DagAneNode.unary inId outId dims op).Valid sEnv) : op.Valid :=
+  h.2.2.2.2.2
+
+private theorem dagNodeValid_neConv_actValid
+    {sEnv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad}
+    (h : (DagAneNode.neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad).Valid sEnv) :
+    act.Valid :=
+  h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+
+private theorem dagNodeValid_neConvQuant_actValid
+    {sEnv inId outId inDims outDims kh kw pt pl qWeights bias? act}
+    (h : (DagAneNode.neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act).Valid sEnv) :
+    act.Valid :=
+  h.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+
+private theorem dite_some_elim {p : Prop} [Decidable p] {α : Type} {Q : Prop}
+    {f : p → Option α} {r : α}
+    (h : (if hp : p then f hp else none) = some r)
+    (k : ∀ hp : p, f hp = some r → Q) : Q := by
+  by_cases hp : p
+  · rw [dite_eq_left_of_eq_true (eq_true hp)] at h; exact k hp h
+  · rw [dite_eq_right_of_eq_false (eq_false hp)] at h; cases h
+
 private theorem evalDagNode_out_allP
     {P : UInt16 → Prop} (h0 : P 0x0000) (hOfNorm : ∀ u, neNorm u = u → P u)
     {sEnv : List (ValueId × TensorDims)} {vEnv vEnv' : DagEnv} {nd : DagAneNode}
@@ -284,209 +280,142 @@ private theorem evalDagNode_out_allP
       TensorAllP P nd.outDims outT := by
   cases nd with
   | unary inId outId dims op =>
-    simp only [evalDagNode] at hEv
+    dsimp only [evalDagNode] at hEv
     cases hv : lookupDagVal vEnv inId with
     | none => rw [hv] at hEv; cases hEv
     | some dv =>
       rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · rename_i hd; subst hd; cases hEv
-        exact ⟨_, rfl, fun ch r col => hOfNorm _ (neNorm_evalDagUnaryOp hNdV.2.2.2.2.2 _)⟩
-      · cases hEv
+      exact dite_some_elim hEv fun hd h1 => by
+        subst hd; cases h1
+        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalDagUnaryOp (dagNodeValid_unary_opValid hNdV) _)⟩
   | binary xId zId outId xDims zDims outDims op rev =>
-    simp only [evalDagNode] at hEv
-    cases hx : lookupDagVal vEnv xId with
-    | none => rw [hx] at hEv; cases hEv
-    | some dvx =>
-      cases hz : lookupDagVal vEnv zId with
-      | none => rw [hx, hz] at hEv; cases hEv
-      | some dvz =>
-        rcases dvx with ⟨dx, tx⟩; rcases dvz with ⟨dz, tz⟩
-        rw [hx, hz] at hEv; dsimp only at hEv
-        split at hEv
-        · split at hEv
-          · cases hEv
-            refine ⟨_, rfl, fun ch r col => ?_⟩
-            cases rev <;> exact hOfNorm _ (neNorm_peF16Binary _ _ _)
-          · cases hEv
-        · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hx : lookupDagVal vEnv xId with | none => rw [hx] at hEv; cases hEv | some dvx =>
+    cases hz : lookupDagVal vEnv zId with | none => rw [hx, hz] at hEv; cases hEv | some dvz =>
+    rcases dvx with ⟨dx, tx⟩; rcases dvz with ⟨dz, tz⟩
+    rw [hx, hz] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => dite_some_elim h1 fun _ h2 => by
+      cases h2; refine ⟨_, rfl, fun _ _ _ => ?_⟩
+      cases rev <;> exact hOfNorm _ (neNorm_peF16Binary _ _ _)
   | neConv inId outId inDims outDims kh kw sy sx pt pl isDw weights bias? act hx vy edgePad =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      cases heff : effectiveConvBias? (outDims.c * (hx * vy)) bias? act with
-      | none => rw [hv, heff] at hEv; cases hEv
-      | some effB =>
-        rcases dv with ⟨d, t⟩; rw [hv, heff] at hEv; dsimp only at hEv
-        split at hEv
-        · cases hEv
-          have hActV : act.Valid := hNdV.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-          exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_convActDesc hActV (neNorm_q15ToFp16 _))⟩
-        · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    cases heff : effectiveConvBias? (outDims.c * (hx * vy)) bias? act with | none => rw [hv, heff] at hEv; cases hEv | some effB =>
+    rcases dv with ⟨d, t⟩; rw [hv, heff] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1
+      exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_convActDesc (dagNodeValid_neConv_actValid hNdV) (neNorm_q15ToFp16 _))⟩
   | neConvQuant inId outId inDims outDims kh kw pt pl qWeights bias? act =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · rename_i hd; subst hd
-        cases hq : evalNeConvQuantTensor d outDims kh kw pt pl qWeights bias? act t with
-        | none => rw [hq] at hEv; cases hEv
-        | some outT =>
-          rw [hq] at hEv; cases hEv
-          have hActV : act.Valid := hNdV.2.2.2.2.2.2.2.2.2.2.2.2.2.1
-          exact ⟨outT, rfl, fun ch r col => hOfNorm _ (neNorm_evalNeConvQuantTensor hActV hq ch r col)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun hd h1 => by
+      subst hd
+      cases hq : evalNeConvQuantTensor d outDims kh kw pt pl qWeights bias? act t with
+      | none => rw [hq] at h1; cases h1
+      | some outT =>
+        rw [hq] at h1; cases h1
+        exact ⟨outT, rfl, fun ch r col => hOfNorm _ (neNorm_evalNeConvQuantTensor (dagNodeValid_neConvQuant_actValid hNdV) hq ch r col)⟩
   | pePool inId outId inDims outDims kh kw sy sx pt pl kind =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalPePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalPePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _)⟩
   | nePool inId outId inDims outDims kh kw sy sx pt pl kind =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalNePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalNePoolPixel _ _ _ _ _ _ _ _ _ _ _ _ _)⟩
   | cSlice inId outId inDims outDims cStart =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · rename_i hc; rcases hc with ⟨rfl, _, _, _⟩; cases hEv
-        exact ⟨_, rfl, fun ch r col => hViewIns d t hv _ _ _⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun hc h1 => by
+      rcases hc with ⟨rfl, _, _, _⟩; cases h1
+      exact ⟨_, rfl, fun _ _ _ => hViewIns d t hv _ _ _⟩
   | cConcat inIds outId inDims outDims =>
-    simp only [evalDagNode] at hEv
+    dsimp only [evalDagNode] at hEv
     cases hl : lookupDagConcatInputs vEnv outDims.h outDims.w inIds inDims with
     | none => rw [hl] at hEv; cases hEv
     | some ts =>
       rw [hl] at hEv; cases hEv
-      exact ⟨_, rfl, fun ch r col =>
-        evalConcatPixel_allP h0 (lookupDagConcatInputs_allP hViewIns hl) ch.val r col⟩
+      exact ⟨_, rfl, fun ch r col => evalConcatPixel_allP h0 (lookupDagConcatInputs_allP hViewIns hl) ch.val r col⟩
   | peReduce inId outId inDims outDims rc rh kind =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalPeReduceCell _ _ _ _ _)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalPeReduceCell _ _ _ _ _)⟩
   | neChannelReduce inId outId inDims outDims kind =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalNeChannelReducePixel _ _ _ _ _)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalNeChannelReducePixel _ _ _ _ _)⟩
   | reshape inId outId inDims outDims applyNorm =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · rename_i hc; rcases hc with ⟨rfl, _, _, _, _⟩; cases hEv
-        cases applyNorm with
-        | true =>
-          exact ⟨_, rfl, fun _ _ _ => by dsimp only; simp only [↓reduceIte]; exact hOfNorm _ (neNorm_neNorm _)⟩
-        | false =>
-          exact ⟨_, rfl, fun _ _ _ => by dsimp only; simp only [Bool.false_eq_true, ↓reduceIte]; exact hViewIns d t hv _ _ _⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun hc h1 => by
+      rcases hc with ⟨rfl, _, _, _, _⟩; cases h1
+      cases applyNorm with
+      | true => exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_neNorm _)⟩
+      | false => exact ⟨_, rfl, fun _ _ _ => hViewIns d t hv _ _ _⟩
   | transpose inId outId inDims outDims perm =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · rename_i hd; subst hd; cases hEv
-        refine ⟨_, rfl, fun _ _ _ => ?_⟩
-        dsimp only; split
-        · exact hViewIns d t hv _ _ _
-        · exact h0
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun hd h1 => by
+      subst hd; cases h1
+      refine ⟨_, rfl, fun _ _ _ => ?_⟩
+      dsimp only; split
+      · exact hViewIns d t hv _ _ _
+      · exact h0
   | matmulTr inId outId heads rows cols =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_neNorm _)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_neNorm _)⟩
   | neMatmul aId bId outId heads m k n m0 totalM scaleBits =>
-    simp only [evalDagNode] at hEv
-    cases ha : lookupDagVal vEnv aId with
-    | none => rw [ha] at hEv; cases hEv
-    | some dva =>
-      cases hb : lookupDagVal vEnv bId with
-      | none => rw [ha, hb] at hEv; cases hEv
-      | some dvb =>
-        rcases dva with ⟨da, ta⟩; rcases dvb with ⟨db, tb⟩
-        rw [ha, hb] at hEv; dsimp only at hEv
-        split at hEv
-        · cases hEv
-          exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalNeMatmulCell _ _ _ _)⟩
-        · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases ha : lookupDagVal vEnv aId with | none => rw [ha] at hEv; cases hEv | some dva =>
+    cases hb : lookupDagVal vEnv bId with | none => rw [ha, hb] at hEv; cases hEv | some dvb =>
+    rcases dva with ⟨da, ta⟩; rcases dvb with ⟨db, tb⟩
+    rw [ha, hb] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_evalNeMatmulCell _ _ _ _)⟩
   | matmulJoin inIds outId heads totalM n sliceMs =>
-    simp only [evalDagNode] at hEv
+    dsimp only [evalDagNode] at hEv
     cases hl : lookupDagMatmulJoinInputs vEnv heads n inIds sliceMs with
     | none => rw [hl] at hEv; cases hEv
     | some ts =>
       rw [hl] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun ch _ ni =>
-          evalMatmulJoinPixel_allP h0 (lookupDagMatmulJoinInputs_allP hViewIns hl) _ _ ni⟩
-      · cases hEv
+      exact dite_some_elim hEv fun _ h1 => by
+        cases h1
+        exact ⟨_, rfl, fun _ _ ni => evalMatmulJoinPixel_allP h0 (lookupDagMatmulJoinInputs_allP hViewIns hl) _ _ ni⟩
   | constAnchor inId outId inDims =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · cases hEv
-        exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_neNorm _)⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun _ h1 => by
+      cases h1; exact ⟨_, rfl, fun _ _ _ => hOfNorm _ (neNorm_neNorm _)⟩
   | slice4D inId outId inDims outDims c0 h0 w0 cStep hStep =>
-    simp only [evalDagNode] at hEv
-    cases hv : lookupDagVal vEnv inId with
-    | none => rw [hv] at hEv; cases hEv
-    | some dv =>
-      rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
-      split at hEv
-      · rename_i hc; rcases hc with ⟨rfl, _, _, _⟩; cases hEv
-        exact ⟨_, rfl, fun ch r col => hViewIns d t hv _ _ _⟩
-      · cases hEv
+    dsimp only [evalDagNode] at hEv
+    cases hv : lookupDagVal vEnv inId with | none => rw [hv] at hEv; cases hEv | some dv =>
+    rcases dv with ⟨d, t⟩; rw [hv] at hEv; dsimp only at hEv
+    exact dite_some_elim hEv fun hc h1 => by
+      rcases hc with ⟨rfl, _, _, _⟩; cases h1
+      exact ⟨_, rfl, fun _ _ _ => hViewIns d t hv _ _ _⟩
   | hwConcat inIds outId inDims outDims axis =>
-    simp only [evalDagNode] at hEv
+    dsimp only [evalDagNode] at hEv
     cases hl : lookupDagHwConcatInputs vEnv axis outDims inIds inDims with
     | none => rw [hl] at hEv; cases hEv
     | some ts =>
       rw [hl] at hEv; cases hEv
-      exact ⟨_, rfl, fun ch r col =>
-        evalHwConcatPixel_allP h0 (lookupDagHwConcatInputs_allP hViewIns hl) ch r col _⟩
+      exact ⟨_, rfl, fun ch r col => evalHwConcatPixel_allP h0 (lookupDagHwConcatInputs_allP hViewIns hl) ch r col _⟩
 
 theorem evalDagNodes_preserves_allP
     {P : UInt16 → Prop} (h0 : P 0x0000) (hOfNorm : ∀ u, neNorm u = u → P u)
@@ -499,7 +428,7 @@ theorem evalDagNodes_preserves_allP
   | nil => cases hEv; exact hAll
   | cons nd rest ih =>
     rcases hNodesV with ⟨hNdV, hRestV⟩
-    unfold evalDagNodes at hEv
+    dsimp only [evalDagNodes] at hEv
     cases hStep : evalDagNode vEnv nd with
     | none => rw [hStep] at hEv; cases hEv
     | some vMid =>
@@ -514,19 +443,14 @@ theorem evalDagNodes_preserves_allP
           intro _ _ hl; exact hAll _ _ _ hl
         | cConcat _ _ _ _ | hwConcat _ _ _ _ _ | matmulJoin _ _ _ _ _ _ =>
           intro _ _ _ _ hl; exact hAll _ _ _ hl
-        | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-        | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
-        | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _ | matmulTr _ _ _ _ _
-        | neMatmul _ _ _ _ _ _ _ _ _ _ | constAnchor _ _ _ => trivial
+        | _ => trivial
       obtain ⟨outT, hMidEq, hOutP⟩ := evalDagNode_out_allP h0 hOfNorm hNdV hStep hViewIns
-      dsimp only at hEv
-      subst hMidEq
+      dsimp only at hEv; subst hMidEq
       refine ih hRestV (fun v d t hl => ?_) hEv
-      unfold lookupDagVal at hl
+      dsimp only [lookupDagVal] at hl
       by_cases hEq : nd.outId == v
       · simp only [hEq, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hl
-        rcases hl with ⟨rfl, ht⟩
-        exact eq_of_heq ht ▸ hOutP
+        rcases hl with ⟨rfl, ht⟩; exact eq_of_heq ht ▸ hOutP
       · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hl
         exact hAll v d t hl
 
@@ -534,7 +458,7 @@ theorem initMultiDagEnv_allP {P : UInt16 → Prop} {desc : MultiDagAneDesc} {xs 
     (hXs : ∀ i : Fin desc.inputs.size, TensorAllP P desc.inputs[i].dims (dagInputTensor desc.inputs xs i)) :
     EnvAllP P (initMultiDagEnv desc xs) := by
   intro v d t hl
-  unfold initMultiDagEnv at hl
+  dsimp only [initMultiDagEnv] at hl
   have hGo : ∀ {n : Nat} (f : Fin n → DagAneInput) (g : (i : Fin n) → Tensor UInt16 (f i).dims),
       (∀ i, TensorAllP P (f i).dims (g i)) →
       lookupDagVal (List.ofFn fun i : Fin n => ((f i).id, ⟨(f i).dims, g i⟩)) v = some ⟨d, t⟩ →
@@ -544,12 +468,10 @@ theorem initMultiDagEnv_allP {P : UInt16 → Prop} {desc : MultiDagAneDesc} {xs 
     | zero => intro _ _ _ h; cases h
     | succ m ih =>
       intro f g hg h
-      rw [List.ofFn_succ] at h
-      unfold lookupDagVal at h
+      rw [List.ofFn_succ] at h; dsimp only [lookupDagVal] at h
       by_cases hEq : (f 0).id == v
       · simp only [hEq, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at h
-        rcases h with ⟨rfl, ht⟩
-        exact eq_of_heq ht ▸ hg 0
+        rcases h with ⟨rfl, ht⟩; exact eq_of_heq ht ▸ hg 0
       · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at h
         exact ih (fun i => f i.succ) (fun i => g i.succ) (fun i => hg i.succ) h
   exact hGo (fun i => desc.inputs[i]) (dagInputTensor desc.inputs xs) hXs hl
@@ -571,15 +493,14 @@ theorem dagOutputsUncondNorm_sound
     exact hSet outId (List.all_eq_true.mp hUncond outId hMem) d t hl
   | cons nd rest ih =>
     rcases hNodesV with ⟨hNdV, hRestV⟩
-    unfold evalDagNodes at hEv
+    dsimp only [evalDagNodes] at hEv
     cases hStep : evalDagNode vEnv nd with
     | none => rw [hStep] at hEv; cases hEv
     | some vMid =>
       rw [hStep] at hEv
       have hDomCons : ∀ v, (nd.outId :: normed).contains v = true →
           (lookupShape ((nd.outId, nd.outDims) :: sEnv) v).isSome = true := by
-        intro v hIn
-        unfold lookupShape
+        intro v hIn; dsimp only [lookupShape]
         by_cases hEq : nd.outId = v
         · subst hEq; simp only [beq_self_eq_true, ↓reduceIte, Option.isSome_some]
         · have hNe1 : (nd.outId == v) = false := beq_eq_false_iff_ne.mpr hEq
@@ -589,22 +510,18 @@ theorem dagOutputsUncondNorm_sound
           exact hDom v hIn
       have hDomKeep : ∀ v, normed.contains v = true →
           (lookupShape ((nd.outId, nd.outDims) :: sEnv) v).isSome = true := by
-        intro v hIn
-        unfold lookupShape
+        intro v hIn; dsimp only [lookupShape]
         by_cases hEq : nd.outId == v
         · simp only [hEq, ↓reduceIte, Option.isSome_some]
-        · simp only [hEq, Bool.false_eq_true, ↓reduceIte]
-          exact hDom v hIn
+        · simp only [hEq, Bool.false_eq_true, ↓reduceIte]; exact hDom v hIn
       have hConsSet : ∀ {outT : Tensor UInt16 nd.outDims},
           TensorAllP (fun u => neNorm u = u) nd.outDims outT →
           EnvSetAllP (fun u => neNorm u = u) (nd.outId :: normed) ((nd.outId, ⟨nd.outDims, outT⟩) :: vEnv) := by
-        intro outT hOutP v hIn d t hl
-        unfold lookupDagVal at hl
+        intro outT hOutP v hIn d t hl; dsimp only [lookupDagVal] at hl
         by_cases hEq : nd.outId = v
         · subst hEq
           simp only [beq_self_eq_true, ↓reduceIte, Option.some.injEq, Sigma.mk.injEq] at hl
-          rcases hl with ⟨rfl, ht⟩
-          exact eq_of_heq ht ▸ hOutP
+          rcases hl with ⟨rfl, ht⟩; exact eq_of_heq ht ▸ hOutP
         · have hNe1 : (nd.outId == v) = false := beq_eq_false_iff_ne.mpr hEq
           have hNe2 : (v == nd.outId) = false := beq_eq_false_iff_ne.mpr (Ne.symm hEq)
           simp only [hNe1, Bool.false_eq_true, ↓reduceIte] at hl
@@ -612,14 +529,10 @@ theorem dagOutputsUncondNorm_sound
           exact hSet v hIn d t hl
       have hKeepSet : ∀ {val : DagVal},
           EnvSetAllP (fun u => neNorm u = u) normed ((nd.outId, val) :: vEnv) := by
-        intro val v hIn d t hl
-        unfold lookupDagVal at hl
+        intro val v hIn d t hl; dsimp only [lookupDagVal] at hl
         have hNe : nd.outId ≠ v := fun hEq => by
-          subst hEq
-          have hs := hDom nd.outId hIn
-          rw [hNdV.fresh] at hs; cases hs
-        have hEqF : (nd.outId == v) = false := beq_eq_false_iff_ne.mpr hNe
-        simp only [hEqF, Bool.false_eq_true, ↓reduceIte] at hl
+          subst hEq; have hs := hDom nd.outId hIn; rw [hNdV.fresh] at hs; cases hs
+        simp only [beq_eq_false_iff_ne.mpr hNe, Bool.false_eq_true, ↓reduceIte] at hl
         exact hSet v hIn d t hl
       cases nd with
       | reshape inId outId inD outD applyNorm =>
@@ -628,71 +541,45 @@ theorem dagOutputsUncondNorm_sound
           obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep trivial
           exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond
         | false =>
-          unfold dagOutputsUncondNorm at hUncond
+          dsimp only [dagOutputsUncondNorm] at hUncond
           by_cases hDEq : inD == outD
           · simp only [hDEq, ↓reduceIte] at hUncond
             by_cases hInN : normed.contains inId
             · simp only [hInN, ↓reduceIte] at hUncond
-              obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-                (fun d t hl => hSet inId hInN d t hl)
+              obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep (hSet inId hInN)
               exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond
             · simp only [hInN, Bool.false_eq_true, ↓reduceIte] at hUncond
               obtain ⟨val, rfl⟩ := evalDagNode_eq_cons hStep
               exact ih hRestV hDomKeep hKeepSet hEv hUncond
           · simp only [hDEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hUncond
-            obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-              (fun d t hl => hSet inId hUncond.1 d t hl)
+            obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep (hSet inId hUncond.1)
             exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
       | transpose inId outId inD outD perm =>
-        unfold dagOutputsUncondNorm at hUncond
+        dsimp only [dagOutputsUncondNorm] at hUncond
         by_cases hPEq : perm == #[0, 1, 2, 3]
         · simp only [hPEq, ↓reduceIte] at hUncond
           by_cases hInN : normed.contains inId
           · simp only [hInN, ↓reduceIte] at hUncond
-            obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-              (fun d t hl => hSet inId hInN d t hl)
+            obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep (hSet inId hInN)
             exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond
           · simp only [hInN, Bool.false_eq_true, ↓reduceIte] at hUncond
             obtain ⟨val, rfl⟩ := evalDagNode_eq_cons hStep
             exact ih hRestV hDomKeep hKeepSet hEv hUncond
         · simp only [hPEq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hUncond
-          obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-            (fun d t hl => hSet inId hUncond.1 d t hl)
+          obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep (hSet inId hUncond.1)
           exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
-      | cSlice inId outId inD outD cStart =>
-        unfold dagOutputsUncondNorm at hUncond
+      | cSlice inId _ _ _ _ | slice4D inId _ _ _ _ _ _ _ _ =>
+        dsimp only [dagOutputsUncondNorm] at hUncond
+        simp only [Bool.and_eq_true] at hUncond
+        obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep (hSet inId hUncond.1)
+        exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
+      | cConcat inIds _ _ _ | hwConcat inIds _ _ _ _ | matmulJoin inIds _ _ _ _ _ =>
+        dsimp only [dagOutputsUncondNorm] at hUncond
         simp only [Bool.and_eq_true] at hUncond
         obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-          (fun d t hl => hSet inId hUncond.1 d t hl)
+          (fun v hv => hSet v (List.all_eq_true.mp hUncond.1 v hv))
         exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
-      | cConcat inIds outId inD outD =>
-        unfold dagOutputsUncondNorm at hUncond
-        simp only [Bool.and_eq_true] at hUncond
-        obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-          (fun v hv d t hl => hSet v (List.all_eq_true.mp hUncond.1 v hv) d t hl)
-        exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
-      | slice4D inId outId inD outD c0 h0 w0 cS hS =>
-        unfold dagOutputsUncondNorm at hUncond
-        simp only [Bool.and_eq_true] at hUncond
-        obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-          (fun d t hl => hSet inId hUncond.1 d t hl)
-        exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
-      | hwConcat inIds outId inD outD ax =>
-        unfold dagOutputsUncondNorm at hUncond
-        simp only [Bool.and_eq_true] at hUncond
-        obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-          (fun v hv d t hl => hSet v (List.all_eq_true.mp hUncond.1 v hv) d t hl)
-        exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
-      | matmulJoin inIds outId heads totalM n sliceMs =>
-        unfold dagOutputsUncondNorm at hUncond
-        simp only [Bool.and_eq_true] at hUncond
-        obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep
-          (fun v hv d t hl => hSet v (List.all_eq_true.mp hUncond.1 v hv) d t hl)
-        exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond.2
-      | unary _ _ _ _ | binary _ _ _ _ _ _ _ _ | neConv _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-      | neConvQuant _ _ _ _ _ _ _ _ _ _ _ | pePool _ _ _ _ _ _ _ _ _ _ _ | nePool _ _ _ _ _ _ _ _ _ _ _
-      | peReduce _ _ _ _ _ _ _ | neChannelReduce _ _ _ _ _ | matmulTr _ _ _ _ _
-      | neMatmul _ _ _ _ _ _ _ _ _ _ | constAnchor _ _ _ =>
+      | _ =>
         obtain ⟨outT, rfl, hOutP⟩ := evalDagNode_out_allP (P := fun u => neNorm u = u) rfl (fun _ h => h) hNdV hStep trivial
         exact ih hRestV hDomCons (hConsSet hOutP) hEv hUncond
 

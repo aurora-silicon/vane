@@ -28,6 +28,162 @@ open Vane.Spec.Machine
 open Vane.Proofs
 open Vane.Proofs.ProofHelpers (option_ite_some_none option_ite_none_some except_ite_error_ok)
 
+private theorem synOk_elemUnary {allowLogical : Bool} {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState} {nextSynthId nextSynthId' outId : ValueId}
+    {nm : String} {uop : ElemUnaryOp} {insL : List ValueId} {outTy : TensorType} {cNodes1 : List DagAneNode}
+    (h : extractCoreDagNode allowLogical env cEnv aEnv mat nextSynthId
+      ⟨nm, .elemUnary uop, ⟨insL⟩, ⟨[(outId, outTy)]⟩⟩ = some (cNodes1, env', cEnv', aEnv', mat', nextSynthId')) :
+    coreToHwx_SynOkPost allowLogical env env' cNodes1 := by
+  dsimp -zetaHave only [extractCoreDagNode] at h
+  refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
+  refine coreToHwx_match_single_in env insL h1 fun _ _ _ h2 => ?_; clear h1
+  have h3 := (option_ite_none_some h2).2; clear h2
+  cases hdu : coreUnaryToDagOp? uop with
+  | some _ => rw [hdu] at h3; exact coreToHwx_synOk_one hd h3 (coreUnaryToDagOp?_valid hdu)
+  | none =>
+    rw [hdu] at h3
+    cases uop with
+    | log => cases hLog2 : extractNeActOp? (.lut .log2) with | none => rw [hLog2] at h3; cases h3 | some _ => rw [hLog2] at h3; exact coreToHwx_synOk_two hd h3 (extractNeActOp?_valid hLog2) rfl
+    | softplus =>
+      cases hExp : extractNeActOp? (.lut .exp) with | none => rw [hExp] at h3; cases h3 | some _ =>
+      cases hLog2 : extractNeActOp? (.lut .log2) with | none => rw [hExp, hLog2] at h3; cases h3 | some _ =>
+      rw [hExp, hLog2] at h3; exact coreToHwx_synOk_four hd h3 (extractNeActOp?_valid hExp) rfl (extractNeActOp?_valid hLog2) rfl
+    | _ => cases h3
+
+private theorem synOk_elemBinary {allowLogical : Bool} {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState} {nextSynthId nextSynthId' outId : ValueId}
+    {nm : String} {bop : ElemBinaryOp} {insL : List ValueId} {outTy : TensorType} {cNodes1 : List DagAneNode}
+    (h : extractCoreDagNode allowLogical env cEnv aEnv mat nextSynthId
+      ⟨nm, .elemBinary bop, ⟨insL⟩, ⟨[(outId, outTy)]⟩⟩ = some (cNodes1, env', cEnv', aEnv', mat', nextSynthId')) :
+    coreToHwx_SynOkPost allowLogical env env' cNodes1 := by
+  dsimp -zetaHave only [extractCoreDagNode] at h
+  refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
+  refine coreToHwx_match_two_ins insL h1 fun xId zId h2 => ?_; clear h1
+  cases hlx : lookupLogicalShape env xId with
+  | none =>
+    cases hlz : lookupLogicalShape env zId with | none => rw [hlx, hlz] at h2; cases h2 | some pz =>
+    rcases pz with ⟨zLog, zDims⟩; rw [hlx, hlz] at h2; clear hlx hlz; dsimp only at h2
+    cases hlc : lookupCoreConst cEnv xId with | none => rw [hlc] at h2; cases h2 | some pc =>
+    rcases pc with ⟨cSh, cWords⟩; rw [hlc] at h2; dsimp only at h2; clear hlc
+    cases hcb : extractCoreConstBinary? bop outId outTy.shape.toList outDims (resolveAlias aEnv zId) zLog zDims xId cSh cWords true mat nextSynthId with
+    | none => rw [hcb] at h2; cases h2 | some _ => rw [hcb] at h2; exact coreToHwx_synOk_done hd h2 (coreToHwx_extractCoreConstBinary_synOk hcb)
+  | some px =>
+    rcases px with ⟨xLog, xDims⟩
+    cases hlz : lookupLogicalShape env zId with
+    | none =>
+      rw [hlx, hlz] at h2; clear hlx hlz; dsimp only at h2
+      cases hlc : lookupCoreConst cEnv zId with | none => rw [hlc] at h2; cases h2 | some pc =>
+      rcases pc with ⟨cSh, cWords⟩; rw [hlc] at h2; dsimp only at h2; clear hlc
+      cases hcb : extractCoreConstBinary? bop outId outTy.shape.toList outDims (resolveAlias aEnv xId) xLog xDims zId cSh cWords false mat nextSynthId with
+      | none => rw [hcb] at h2; cases h2 | some _ => rw [hcb] at h2; exact coreToHwx_synOk_done hd h2 (coreToHwx_extractCoreConstBinary_synOk hcb)
+    | some pz =>
+      rcases pz with ⟨_, _⟩; rw [hlx, hlz] at h2; clear hlx hlz
+      have h3 := (option_ite_none_some h2).2; clear h2
+      cases hb : coreBinaryToPeBinOp? bop with
+      | some _ => rw [hb] at h3; exact coreToHwx_synOk_one hd h3 trivial
+      | none => rw [hb] at h3; cases hInv : extractNeActOp? (.lut .inverse) with | none => rw [hInv] at h3; cases h3 | some _ => rw [hInv] at h3; exact coreToHwx_synOk_two hd h3 (extractNeActOp?_valid hInv) trivial
+
+private theorem synOk_conv {allowLogical : Bool} {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState} {nextSynthId nextSynthId' outId : ValueId}
+    {nm : String} {kh kw sh sw : Nat} {pads : Array Nat} {groups : Nat} {hasBias : Bool} {act : Conv.ConvActivation}
+    {insL : List ValueId} {outTy : TensorType} {cNodes1 : List DagAneNode}
+    (h : extractCoreDagNode allowLogical env cEnv aEnv mat nextSynthId
+      ⟨nm, .conv kh kw sh sw pads groups hasBias act, ⟨insL⟩, ⟨[(outId, outTy)]⟩⟩ =
+      some (cNodes1, env', cEnv', aEnv', mat', nextSynthId')) :
+    coreToHwx_SynOkPost allowLogical env env' cNodes1 := by
+  dsimp -zetaHave only [extractCoreDagNode] at h
+  refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
+  refine coreToHwx_match_conv_ins insL hasBias h1 fun xId wId bId? hb => ?_; clear h1
+  cases hlx : lookupLogicalShape env xId with | none => rw [hlx] at hb; cases hb | some px =>
+  rcases px with ⟨_, inDims⟩; rw [hlx] at hb; clear hlx
+  cases hlw : lookupCoreConst cEnv wId with
+  | none =>
+    rw [hlw] at hb; clear hlw
+    cases hlq : lookupCoreQuant mat.qEnv wId with | none => rw [hlq] at hb; cases hb | some pq =>
+    rcases pq with ⟨isDeq, _, _⟩; cases isDeq with | false => rw [hlq] at hb; cases hb | true =>
+    cases ha : extractConvAct? act with | none => rw [hlq, ha] at hb; cases hb | some _ =>
+    rw [hlq, ha] at hb; clear hlq; have hv := extractConvAct?_valid ha
+    have hb1 := (option_ite_none_some hb).2; clear hb
+    cases hcg : checkCoreConvGeom? inDims outDims kh kw 1 1 pads 1 with | none => rw [hcg] at hb1; cases hb1 | some cg =>
+    rcases cg with ⟨_, _, isDw⟩; rw [hcg] at hb1; clear hcg
+    cases isDw with | true => cases hb1 | false =>
+    cases bId? with
+    | none => exact coreToHwx_synOk_one hd hb1 hv
+    | some bId => dsimp only at hb1; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb1; cases hb1 | some _ => rw [hlb] at hb1; exact coreToHwx_synOk_one hd (option_ite_some_none hb1).2 hv
+  | some pw =>
+    rcases pw with ⟨_, _⟩; rw [hlw] at hb; clear hlw
+    cases ha : extractConvAct? act with | none => rw [ha] at hb; cases hb | some _ =>
+    rw [ha] at hb; have hv := extractConvAct?_valid ha
+    have hb1 := (option_ite_none_some hb).2; clear hb
+    cases hcg : checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with | none => rw [hcg] at hb1; cases hb1 | some cg =>
+    rcases cg with ⟨_, _, _⟩; rw [hcg] at hb1; clear hcg
+    have hb2 := (option_ite_none_some hb1).2; clear hb1
+    cases bId? with
+    | none => exact coreToHwx_synOk_one hd (option_ite_some_none hb2).2 hv
+    | some bId => dsimp only at hb2; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb2; cases hb2 | some _ => rw [hlb] at hb2; exact coreToHwx_synOk_one hd (option_ite_some_none (option_ite_none_some hb2).2).2 hv
+
+private theorem synOk_phaseConv {allowLogical : Bool} {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState} {nextSynthId nextSynthId' outId : ValueId}
+    {nm : String} {kh kw sh sw : Nat} {pads : Array Nat} {groups hx vy : Nat} {edgePad hasBias : Bool} {act : Conv.ConvActivation}
+    {insL : List ValueId} {outTy : TensorType} {cNodes1 : List DagAneNode}
+    (h : extractCoreDagNode allowLogical env cEnv aEnv mat nextSynthId
+      ⟨nm, .phaseConv kh kw sh sw pads groups hx vy edgePad hasBias act, ⟨insL⟩, ⟨[(outId, outTy)]⟩⟩ =
+      some (cNodes1, env', cEnv', aEnv', mat', nextSynthId')) :
+    coreToHwx_SynOkPost allowLogical env env' cNodes1 := by
+  dsimp -zetaHave only [extractCoreDagNode] at h
+  refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
+  refine coreToHwx_match_conv_ins insL hasBias h1 fun xId wId bId? hb => ?_; clear h1
+  cases hlx : lookupLogicalShape env xId with | none => rw [hlx] at hb; cases hb | some px =>
+  rcases px with ⟨_, inDims⟩; rw [hlx] at hb; clear hlx
+  cases hlw : lookupCoreConst cEnv wId with | none => rw [hlw] at hb; cases hb | some pw =>
+  rcases pw with ⟨_, _⟩; rw [hlw] at hb; clear hlw
+  cases ha : extractConvAct? act with | none => rw [ha] at hb; cases hb | some _ =>
+  rw [ha] at hb; have hv := extractConvAct?_valid ha
+  have hb1 := (option_ite_none_some hb).2; clear hb
+  cases hcg : checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy with | none => rw [hcg] at hb1; cases hb1 | some cg =>
+  rcases cg with ⟨_, _, _⟩; rw [hcg] at hb1; clear hcg
+  have hb2 := (option_ite_none_some hb1).2; clear hb1
+  cases bId? with
+  | none => exact coreToHwx_synOk_one hd (option_ite_some_none hb2).2 hv
+  | some bId => dsimp only at hb2; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb2; cases hb2 | some _ => rw [hlb] at hb2; exact coreToHwx_synOk_one hd (option_ite_some_none (option_ite_none_some hb2).2).2 hv
+
+private theorem synOk_reduce {allowLogical : Bool} {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
+    {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState} {nextSynthId nextSynthId' outId : ValueId}
+    {nm : String} {op : Pool.ReduceOp} {axes : Array Nat} {keepDims : Bool} {eps : UInt16}
+    {insL : List ValueId} {outTy : TensorType} {cNodes1 : List DagAneNode}
+    (h : extractCoreDagNode allowLogical env cEnv aEnv mat nextSynthId
+      ⟨nm, .reduce op axes keepDims eps, ⟨insL⟩, ⟨[(outId, outTy)]⟩⟩ =
+      some (cNodes1, env', cEnv', aEnv', mat', nextSynthId')) :
+    coreToHwx_SynOkPost allowLogical env env' cNodes1 := by
+  dsimp -zetaHave only [extractCoreDagNode] at h
+  refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
+  have h2 := (option_ite_none_some h1).2; clear h1
+  refine coreToHwx_match_single_in env insL h2 fun _ inLog inDims h3 => ?_; clear h2
+  cases hax : parseCoreReduceAxesLogical? inLog.length axes with | none => rw [hax] at h3; cases h3 | some pAx =>
+  rcases pAx with ⟨_, _, _⟩; rw [hax] at h3; clear hax
+  have h5 := (option_ite_none_some (option_ite_none_some h3).2).2; clear h3
+  refine coreToHwx_opt_ite_branch h5 (fun h6 => coreToHwx_synOk_one hd (option_ite_some_none h6).2 trivial) fun h6 =>
+    coreToHwx_opt_ite_branch (option_ite_some_none h6).2 (fun h7 => ?_) fun h7 => ?_
+  · clear h5 h6
+    cases op with
+    | max | min | sum => exact coreToHwx_synOk_one hd (coreToHwx_opt_ite_prop_some_none h7).2 trivial
+    | mean =>
+      by_cases hle : inDims.c ≤ 16384 <;> simp only [hle, ↓reduceIte] at h7
+      · exact coreToHwx_synOk_one hd (coreToHwx_opt_ite_prop_some_none h7).2 trivial
+      · cases h7
+    | _ => cases h7
+  · have h8 := (coreToHwx_opt_ite_prop_some_none h7).2; clear h5 h6 h7
+    cases op with
+    | rsqrtMeanSquare | rsqrtSumSquare =>
+      have h9 := (option_ite_none_some h8).2; clear h8
+      cases hAct : extractNeActOp? (.lut (.rsqrt 0.0)) with | none => rw [hAct] at h9; cases h9 | some _ =>
+      rw [hAct] at h9; have hv := extractNeActOp?_valid hAct
+      exact coreToHwx_opt_ite_branch h9 (fun h10 => coreToHwx_synOk_three hd h10 trivial trivial hv) (fun h10 => coreToHwx_synOk_four hd h10 trivial trivial rfl hv)
+    | sumSquare => exact coreToHwx_synOk_two hd h8 trivial trivial
+    | l2 => cases hAct : extractNeActOp? (.lut .sqrt) with | none => rw [hAct] at h8; cases h8 | some _ => rw [hAct] at h8; exact coreToHwx_synOk_three hd h8 trivial trivial (extractNeActOp?_valid hAct)
+    | invSum => cases hAct : extractNeActOp? (.lut .inverse) with | none => rw [hAct] at h8; cases h8 | some _ => rw [hAct] at h8; exact coreToHwx_synOk_two hd h8 trivial (extractNeActOp?_valid hAct)
+    | _ => cases h8
+
 private theorem extractCoreDagNode_synOk_and_env
     {allowLogical : Bool} {env env' : CoreShapeEnv} {cEnv cEnv' : CoreConstEnv}
     {aEnv aEnv' : CoreAliasEnv} {mat mat' : CoreMatState}
@@ -38,134 +194,46 @@ private theorem extractCoreDagNode_synOk_and_env
   cases ins with | mk insL =>
   cases outs with | mk outsL =>
   cases outsL with
-  | nil => unfold extractCoreDagNode at h; cases h
+  | nil => dsimp -zetaHave only [extractCoreDagNode] at h; cases h
   | cons p tl =>
     cases tl with
-    | cons _ _ => unfold extractCoreDagNode at h; cases h
+    | cons _ _ => dsimp -zetaHave only [extractCoreDagNode] at h; cases h
     | nil =>
       cases p with | mk outId outTy =>
       cases op with
       | const p =>
         cases p with
         | quant q =>
-          unfold extractCoreDagNode at h
+          dsimp -zetaHave only [extractCoreDagNode] at h
           have h1 := (option_ite_none_some (option_ite_none_some h).2).2; clear h
-          cases hsh : outTy.shape.toList with | nil => rw [hsh] at h1; cases h1 | cons d0 l1 =>
-          cases l1 with | nil => rw [hsh] at h1; cases h1 | cons d1 l2 => cases l2 with | nil => rw [hsh] at h1; cases h1 | cons d2 l3 =>
-          cases l3 with | nil => rw [hsh] at h1; cases h1 | cons d3 l4 => cases l4 with | cons _ _ => rw [hsh] at h1; cases h1 | nil =>
-          rw [hsh] at h1; dsimp only at h1; clear hsh
+          rcases hsh : outTy.shape.toList with _ | ⟨d0, _ | ⟨d1, _ | ⟨d2, _ | ⟨d3, _ | _⟩⟩⟩⟩ <;>
+            (rw [hsh] at h1; try cases h1)
+          dsimp only at h1; clear hsh
           cases hw : extractQuantConvWeights? q d0 d1 (d2 * d3) with | none => rw [hw] at h1; cases h1 | some _ => rw [hw] at h1; exact coreToHwx_synOk_const h1
         | fp16 _ | f32 _ =>
-          unfold extractCoreDagNode at h
+          dsimp -zetaHave only [extractCoreDagNode] at h
           have h1 := (option_ite_none_some (option_ite_none_some h).2).2; clear h
           cases hw : constPayloadToF16Words? _ outTy.dtype (shapeProd outTy.shape.toList) with | none => rw [hw] at h1; cases h1 | some _ => rw [hw] at h1; exact coreToHwx_synOk_const h1
       | dequantize _ =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         have h1 := (option_ite_none_some (option_ite_none_some h).2).2; clear h
         refine coreToHwx_match_one_in insL h1 fun qId h2 => ?_; clear h1
         cases hq : lookupCoreQuant mat.qEnv qId with | none => rw [hq] at h2; cases h2 | some ent =>
         rcases ent with ⟨isDeq, _, _⟩
         rw [hq] at h2; clear hq; cases isDeq with | true => cases h2 | false => exact coreToHwx_synOk_const (option_ite_some_none h2).2
-      | elemUnary uop =>
-        unfold extractCoreDagNode at h
-        refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
-        refine coreToHwx_match_single_in env insL h1 fun _ _ _ h2 => ?_; clear h1
-        have h3 := (option_ite_none_some h2).2; clear h2
-        cases hdu : coreUnaryToDagOp? uop with
-        | some _ => rw [hdu] at h3; exact coreToHwx_synOk_one hd h3 (coreUnaryToDagOp?_valid hdu)
-        | none =>
-          rw [hdu] at h3
-          cases uop with
-          | log => cases hLog2 : extractNeActOp? (.lut .log2) with | none => rw [hLog2] at h3; cases h3 | some _ => rw [hLog2] at h3; exact coreToHwx_synOk_two hd h3 (extractNeActOp?_valid hLog2) rfl
-          | softplus =>
-            cases hExp : extractNeActOp? (.lut .exp) with | none => rw [hExp] at h3; cases h3 | some _ =>
-            cases hLog2 : extractNeActOp? (.lut .log2) with | none => rw [hExp, hLog2] at h3; cases h3 | some _ =>
-            rw [hExp, hLog2] at h3; exact coreToHwx_synOk_four hd h3 (extractNeActOp?_valid hExp) rfl (extractNeActOp?_valid hLog2) rfl
-          | _ => cases h3
-      | elemBinary bop =>
-        unfold extractCoreDagNode at h
-        refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
-        refine coreToHwx_match_two_ins insL h1 fun xId zId h2 => ?_; clear h1
-        cases hlx : lookupLogicalShape env xId with
-        | none =>
-          cases hlz : lookupLogicalShape env zId with | none => rw [hlx, hlz] at h2; cases h2 | some pz =>
-          rcases pz with ⟨zLog, zDims⟩; rw [hlx, hlz] at h2; clear hlx hlz; dsimp only at h2
-          cases hlc : lookupCoreConst cEnv xId with | none => rw [hlc] at h2; cases h2 | some pc =>
-          rcases pc with ⟨cSh, cWords⟩; rw [hlc] at h2; dsimp only at h2; clear hlc
-          cases hcb : extractCoreConstBinary? bop outId outTy.shape.toList outDims (resolveAlias aEnv zId) zLog zDims xId cSh cWords true mat nextSynthId with
-          | none => rw [hcb] at h2; cases h2 | some _ => rw [hcb] at h2; exact coreToHwx_synOk_done hd h2 (coreToHwx_extractCoreConstBinary_synOk hcb)
-        | some px =>
-          rcases px with ⟨xLog, xDims⟩
-          cases hlz : lookupLogicalShape env zId with
-          | none =>
-            rw [hlx, hlz] at h2; clear hlx hlz; dsimp only at h2
-            cases hlc : lookupCoreConst cEnv zId with | none => rw [hlc] at h2; cases h2 | some pc =>
-            rcases pc with ⟨cSh, cWords⟩; rw [hlc] at h2; dsimp only at h2; clear hlc
-            cases hcb : extractCoreConstBinary? bop outId outTy.shape.toList outDims (resolveAlias aEnv xId) xLog xDims zId cSh cWords false mat nextSynthId with
-            | none => rw [hcb] at h2; cases h2 | some _ => rw [hcb] at h2; exact coreToHwx_synOk_done hd h2 (coreToHwx_extractCoreConstBinary_synOk hcb)
-          | some pz =>
-            rcases pz with ⟨_, _⟩; rw [hlx, hlz] at h2; clear hlx hlz
-            have h3 := (option_ite_none_some h2).2; clear h2
-            cases hb : coreBinaryToPeBinOp? bop with
-            | some _ => rw [hb] at h3; exact coreToHwx_synOk_one hd h3 trivial
-            | none => rw [hb] at h3; cases hInv : extractNeActOp? (.lut .inverse) with | none => rw [hInv] at h3; cases h3 | some _ => rw [hInv] at h3; exact coreToHwx_synOk_two hd h3 (extractNeActOp?_valid hInv) trivial
+      | elemUnary _ => exact synOk_elemUnary h
+      | elemBinary _ => exact synOk_elemBinary h
       | lut act =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         refine coreToHwx_match_one_in insL h1 fun inId h2 => ?_; clear h1
         cases hlu : lookupLogicalShape env inId with | none => rw [hlu] at h2; cases h2 | some _ =>
         cases ha : extractNeActOp? act with | none => rw [hlu, ha] at h2; cases h2 | some _ =>
         rw [hlu, ha] at h2; exact coreToHwx_synOk_one hd (option_ite_none_some h2).2 (extractNeActOp?_valid ha)
-      | conv kh kw sh sw pads groups hasBias act =>
-        unfold extractCoreDagNode at h
-        refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
-        refine coreToHwx_match_conv_ins insL hasBias h1 fun xId wId bId? hb => ?_; clear h1
-        cases hlx : lookupLogicalShape env xId with | none => rw [hlx] at hb; cases hb | some px =>
-        rcases px with ⟨_, inDims⟩; rw [hlx] at hb; clear hlx
-        cases hlw : lookupCoreConst cEnv wId with
-        | none =>
-          rw [hlw] at hb; clear hlw
-          cases hlq : lookupCoreQuant mat.qEnv wId with | none => rw [hlq] at hb; cases hb | some pq =>
-          rcases pq with ⟨isDeq, _, _⟩; cases isDeq with | false => rw [hlq] at hb; cases hb | true =>
-          cases ha : extractConvAct? act with | none => rw [hlq, ha] at hb; cases hb | some _ =>
-          rw [hlq, ha] at hb; clear hlq; have hv := extractConvAct?_valid ha
-          have hb1 := (option_ite_none_some hb).2; clear hb
-          cases hcg : checkCoreConvGeom? inDims outDims kh kw 1 1 pads 1 with | none => rw [hcg] at hb1; cases hb1 | some cg =>
-          rcases cg with ⟨_, _, isDw⟩; rw [hcg] at hb1; clear hcg
-          cases isDw with | true => cases hb1 | false =>
-          cases bId? with
-          | none => exact coreToHwx_synOk_one hd hb1 hv
-          | some bId => dsimp only at hb1; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb1; cases hb1 | some _ => rw [hlb] at hb1; exact coreToHwx_synOk_one hd (option_ite_some_none hb1).2 hv
-        | some pw =>
-          rcases pw with ⟨_, _⟩; rw [hlw] at hb; clear hlw
-          cases ha : extractConvAct? act with | none => rw [ha] at hb; cases hb | some _ =>
-          rw [ha] at hb; have hv := extractConvAct?_valid ha
-          have hb1 := (option_ite_none_some hb).2; clear hb
-          cases hcg : checkCoreConvGeom? inDims outDims kh kw sh sw pads groups with | none => rw [hcg] at hb1; cases hb1 | some cg =>
-          rcases cg with ⟨_, _, _⟩; rw [hcg] at hb1; clear hcg
-          have hb2 := (option_ite_none_some hb1).2; clear hb1
-          cases bId? with
-          | none => exact coreToHwx_synOk_one hd (option_ite_some_none hb2).2 hv
-          | some bId => dsimp only at hb2; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb2; cases hb2 | some _ => rw [hlb] at hb2; exact coreToHwx_synOk_one hd (option_ite_some_none (option_ite_none_some hb2).2).2 hv
-      | phaseConv kh kw sh sw pads groups hx vy _ hasBias act =>
-        unfold extractCoreDagNode at h
-        refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
-        refine coreToHwx_match_conv_ins insL hasBias h1 fun xId wId bId? hb => ?_; clear h1
-        cases hlx : lookupLogicalShape env xId with | none => rw [hlx] at hb; cases hb | some px =>
-        rcases px with ⟨_, inDims⟩; rw [hlx] at hb; clear hlx
-        cases hlw : lookupCoreConst cEnv wId with | none => rw [hlw] at hb; cases hb | some pw =>
-        rcases pw with ⟨_, _⟩; rw [hlw] at hb; clear hlw
-        cases ha : extractConvAct? act with | none => rw [ha] at hb; cases hb | some _ =>
-        rw [ha] at hb; have hv := extractConvAct?_valid ha
-        have hb1 := (option_ite_none_some hb).2; clear hb
-        cases hcg : checkCorePhaseConvGeom? inDims outDims kh kw sh sw pads groups hx vy with | none => rw [hcg] at hb1; cases hb1 | some cg =>
-        rcases cg with ⟨_, _, _⟩; rw [hcg] at hb1; clear hcg
-        have hb2 := (option_ite_none_some hb1).2; clear hb1
-        cases bId? with
-        | none => exact coreToHwx_synOk_one hd (option_ite_some_none hb2).2 hv
-        | some bId => dsimp only at hb2; cases hlb : lookupCoreConst cEnv bId with | none => rw [hlb] at hb2; cases hb2 | some _ => rw [hlb] at hb2; exact coreToHwx_synOk_one hd (option_ite_some_none (option_ite_none_some hb2).2).2 hv
+      | conv _ _ _ _ _ _ _ _ => exact synOk_conv h
+      | phaseConv _ _ _ _ _ _ _ _ _ _ _ => exact synOk_phaseConv h
       | pool kind kh kw sh sw pad excl =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         have h2 := (option_ite_none_some h1).2; clear h1
         refine coreToHwx_match_single_in env insL h2 fun _ _ inDims h3 => ?_; clear h2
@@ -173,37 +241,9 @@ private theorem extractCoreDagNode_synOk_and_env
         cases hrb : Vane.Pool.resolvePoolBackend { target := .h16, op := kind, dims := inDims, kh := kh, kw := kw, sh := sh, sw := sw, pad := pad, excludePad := excl } with
         | error _ => rw [hrb] at h4; cases h4
         | ok res => rcases res with ⟨backend, _⟩; rw [hrb] at h4; clear hrb; have h5 := (option_ite_some_none h4).2; clear h4; cases backend <;> exact coreToHwx_synOk_one hd (option_ite_some_none h5).2 trivial
-      | reduce op axes _ _ =>
-        unfold extractCoreDagNode at h
-        refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
-        have h2 := (option_ite_none_some h1).2; clear h1
-        refine coreToHwx_match_single_in env insL h2 fun _ inLog inDims h3 => ?_; clear h2
-        cases hax : parseCoreReduceAxesLogical? inLog.length axes with | none => rw [hax] at h3; cases h3 | some pAx =>
-        rcases pAx with ⟨_, _, _⟩; rw [hax] at h3; clear hax
-        have h5 := (option_ite_none_some (option_ite_none_some h3).2).2; clear h3
-        refine coreToHwx_opt_ite_branch h5 (fun h6 => coreToHwx_synOk_one hd (option_ite_some_none h6).2 trivial) fun h6 =>
-          coreToHwx_opt_ite_branch (option_ite_some_none h6).2 (fun h7 => ?_) fun h7 => ?_
-        · clear h5 h6
-          cases op with
-          | max | min | sum => exact coreToHwx_synOk_one hd (coreToHwx_opt_ite_prop_some_none h7).2 trivial
-          | mean =>
-            by_cases hle : inDims.c ≤ 16384 <;> simp only [hle, ↓reduceIte] at h7
-            · exact coreToHwx_synOk_one hd (coreToHwx_opt_ite_prop_some_none h7).2 trivial
-            · cases h7
-          | _ => cases h7
-        · have h8 := (coreToHwx_opt_ite_prop_some_none h7).2; clear h5 h6 h7
-          cases op with
-          | rsqrtMeanSquare | rsqrtSumSquare =>
-            have h9 := (option_ite_none_some h8).2; clear h8
-            cases hAct : extractNeActOp? (.lut (.rsqrt 0.0)) with | none => rw [hAct] at h9; cases h9 | some _ =>
-            rw [hAct] at h9; have hv := extractNeActOp?_valid hAct
-            exact coreToHwx_opt_ite_branch h9 (fun h10 => coreToHwx_synOk_three hd h10 trivial trivial hv) (fun h10 => coreToHwx_synOk_four hd h10 trivial trivial rfl hv)
-          | sumSquare => exact coreToHwx_synOk_two hd h8 trivial trivial
-          | l2 => cases hAct : extractNeActOp? (.lut .sqrt) with | none => rw [hAct] at h8; cases h8 | some _ => rw [hAct] at h8; exact coreToHwx_synOk_three hd h8 trivial trivial (extractNeActOp?_valid hAct)
-          | invSum => cases hAct : extractNeActOp? (.lut .inverse) with | none => rw [hAct] at h8; cases h8 | some _ => rw [hAct] at h8; exact coreToHwx_synOk_two hd h8 trivial (extractNeActOp?_valid hAct)
-          | _ => cases h8
+      | reduce _ _ _ _ => exact synOk_reduce h
       | slice beg en st =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         refine coreToHwx_match_single_in env insL h1 fun _ inLog _ h2 => ?_; clear h1
         exact coreToHwx_slice_shape_elim inLog outTy.shape.toList beg.toList en.toList st.toList h2
@@ -211,7 +251,7 @@ private theorem extractCoreDagNode_synOk_and_env
           (fun _ _ _ _ _ _ _ _ _ _ _ _ h3 => coreToHwx_opt_ite_branch (option_ite_some_none h3).2 (coreToHwx_synOk_nil hd) fun h4 => coreToHwx_opt_ite_branch h4 (fun h5 => coreToHwx_synOk_one hd h5 trivial) fun h5 => coreToHwx_opt_ite_branch h5 (fun h6 => coreToHwx_synOk_one hd h6 trivial) fun h6 => coreToHwx_synOk_one hd (option_ite_some_none h6).2 trivial)
           (fun _ _ _ _ _ h3 => coreToHwx_opt_ite_branch (option_ite_some_none h3).2 (coreToHwx_synOk_nil hd) fun h4 => coreToHwx_opt_ite_branch h4 (fun h5 => coreToHwx_synOk_one hd h5 trivial) fun h5 => coreToHwx_synOk_one hd h5 trivial)
       | concat _ =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         have h2 := (coreToHwx_opt_ite_prop_none_some h1).2; clear h1
         cases hlp : resolveCoreConcatInputs allowLogical env cEnv aEnv mat nextSynthId insL with | none => rw [hlp] at h2; cases h2 | some _ =>
@@ -220,12 +260,12 @@ private theorem extractCoreDagNode_synOk_and_env
           (fun _ _ _ h4 => coreToHwx_opt_ite_branch (option_ite_none_some h4).2 (fun h5 => coreToHwx_synOk_one hd (option_ite_some_none h5).2 trivial) fun h5 => coreToHwx_synOk_one hd (option_ite_some_none (option_ite_some_none h5).2).2 trivial)
           (fun _ _ _ h4 => coreToHwx_opt_ite_branch h4 (fun h5 => coreToHwx_synOk_one hd h5 trivial) fun h5 => coreToHwx_synOk_one hd (option_ite_some_none h5).2 trivial) (fun _ h4 => coreToHwx_synOk_one hd (option_ite_some_none h4).2 trivial)
       | reshape _ =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         refine coreToHwx_match_single_in env insL h1 fun _ _ _ h2 => ?_; clear h1
         exact coreToHwx_opt_ite_branch (option_ite_some_none h2).2 (coreToHwx_synOk_nil hd) fun h3 => coreToHwx_synOk_one hd h3 trivial
       | transpose _ =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         refine coreToHwx_match_single_in env insL h1 fun _ inLog _ h2 => ?_; clear h1
         exact coreToHwx_transpose_shape_elim inLog outTy.shape.toList h2
@@ -233,7 +273,7 @@ private theorem extractCoreDagNode_synOk_and_env
           (fun _ _ _ _ _ _ h3 => coreToHwx_opt_ite_branch h3 (coreToHwx_synOk_nil hd) fun h4 => coreToHwx_opt_ite_branch (option_ite_some_none h4).2 (fun h5 => coreToHwx_synOk_one hd (option_ite_some_none h5).2 trivial) fun h5 => coreToHwx_synOk_three hd (option_ite_some_none h5).2 trivial trivial trivial)
           (fun _ _ _ _ _ _ h3 => coreToHwx_opt_ite_branch (option_ite_some_none h3).2 (coreToHwx_synOk_nil hd) fun h4 => coreToHwx_synOk_one hd h4 trivial)
       | matmul trA trB scaleBits =>
-        unfold extractCoreDagNode at h
+        dsimp -zetaHave only [extractCoreDagNode] at h
         refine coreToHwx_fp16_guard env cEnv mat outId outTy h fun outDims hd h1 => ?_; clear h
         refine coreToHwx_match_two_ins insL h1 fun aId bId h2 => ?_; clear h1
         cases hla : lookupLogicalShape env aId with | none => rw [hla] at h2; cases h2 | some pa =>
@@ -536,6 +576,15 @@ private theorem dagNodesNormOk_mono :
       exact hv.elim Or.inl (fun h' => Or.inr (hSub v h'))
     have hAllSub : ∀ (vs : List ValueId), vs.all (n1.contains ·) = true → vs.all (n2.contains ·) = true := fun vs hv =>
       List.all_eq_true.mpr (fun v hm => hSub v (List.all_eq_true.mp hv v hm))
+    have hCondMono : ∀ (outId : ValueId) (b1 b2 : Bool), (b1 = true → b2 = true) →
+        dagNodesNormOk (if b1 then outId :: n1 else n1) _ = true →
+        dagNodesNormOk (if b2 then outId :: n2 else n2) _ = true := fun outId b1 b2 hb hm => by
+      cases b1 with
+      | true => rw [hb rfl]; exact ih (hSubCons outId) hm
+      | false =>
+        cases b2 with
+        | true => simp only [↓reduceIte]; exact ih (fun v hv => by simp only [List.contains_cons, Bool.or_eq_true]; exact Or.inr (hSub v hv)) hm
+        | false => exact ih hSub hm
     cases nd with
     | reshape inId outId inD outD applyNorm =>
       dsimp only [dagNodesNormOk] at h ⊢
@@ -543,51 +592,17 @@ private theorem dagNodesNormOk_mono :
       | true => exact ih (hSubCons outId) h
       | false =>
         cases hId : (inD == outD) with
-        | true =>
-          simp only [hId, ↓reduceIte] at h ⊢
-          cases hc : n1.contains inId with
-          | true => simp only [hc, ↓reduceIte] at h; rw [hSub inId hc]; simp only [↓reduceIte]; exact ih (hSubCons outId) h
-          | false =>
-            simp only [hc, Bool.false_eq_true, ↓reduceIte] at h
-            cases hc2 : n2.contains inId with
-            | true => simp only [↓reduceIte]; exact ih (fun v hv => by simp only [List.contains_cons, Bool.or_eq_true]; exact Or.inr (hSub v hv)) h
-            | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih hSub h
-        | false =>
-          simp only [hId, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at h ⊢
-          exact ⟨hSub inId h.1, ih (hSubCons outId) h.2⟩
+        | true => simp only [hId, ↓reduceIte] at h ⊢; exact hCondMono outId _ _ (hSub inId) h
+        | false => simp only [hId, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at h ⊢; exact ⟨hSub inId h.1, ih (hSubCons outId) h.2⟩
     | transpose inId outId _ _ perm =>
       dsimp only [dagNodesNormOk] at h ⊢
       cases hId : (perm == #[0, 1, 2, 3]) with
-      | true =>
-        simp only [hId, ↓reduceIte] at h ⊢
-        cases hc : n1.contains inId with
-        | true => simp only [hc, ↓reduceIte] at h; rw [hSub inId hc]; simp only [↓reduceIte]; exact ih (hSubCons outId) h
-        | false =>
-          simp only [hc, Bool.false_eq_true, ↓reduceIte] at h
-          cases hc2 : n2.contains inId with
-          | true => simp only [↓reduceIte]; exact ih (fun v hv => by simp only [List.contains_cons, Bool.or_eq_true]; exact Or.inr (hSub v hv)) h
-          | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih hSub h
-      | false =>
-        simp only [hId, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at h ⊢
-        exact ⟨hSub inId h.1, ih (hSubCons outId) h.2⟩
+      | true => simp only [hId, ↓reduceIte] at h ⊢; exact hCondMono outId _ _ (hSub inId) h
+      | false => simp only [hId, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at h ⊢; exact ⟨hSub inId h.1, ih (hSubCons outId) h.2⟩
     | cSlice inId outId _ _ _ =>
-      dsimp only [dagNodesNormOk] at h ⊢
-      cases hc : n1.contains inId with
-      | true => simp only [hc, ↓reduceIte] at h; rw [hSub inId hc]; simp only [↓reduceIte]; exact ih (hSubCons outId) h
-      | false =>
-        simp only [hc, Bool.false_eq_true, ↓reduceIte] at h
-        cases hc2 : n2.contains inId with
-        | true => simp only [↓reduceIte]; exact ih (fun v hv => by simp only [List.contains_cons, Bool.or_eq_true]; exact Or.inr (hSub v hv)) h
-        | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih hSub h
+      dsimp only [dagNodesNormOk] at h ⊢; exact hCondMono outId _ _ (hSub inId) h
     | cConcat inIds outId _ _ =>
-      dsimp only [dagNodesNormOk] at h ⊢
-      cases hc : inIds.all (n1.contains ·) with
-      | true => simp only [hc, ↓reduceIte] at h; rw [hAllSub inIds hc]; simp only [↓reduceIte]; exact ih (hSubCons outId) h
-      | false =>
-        simp only [hc, Bool.false_eq_true, ↓reduceIte] at h
-        cases hc2 : inIds.all (n2.contains ·) with
-        | true => simp only [↓reduceIte]; exact ih (fun v hv => by simp only [List.contains_cons, Bool.or_eq_true]; exact Or.inr (hSub v hv)) h
-        | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih hSub h
+      dsimp only [dagNodesNormOk] at h ⊢; exact hCondMono outId _ _ (hAllSub inIds) h
     | slice4D inId outId _ _ _ _ _ _ _ =>
       dsimp only [dagNodesNormOk] at h ⊢; simp only [Bool.and_eq_true] at h ⊢
       exact ⟨hSub inId h.1, ih (hSubCons outId) h.2⟩

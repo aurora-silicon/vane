@@ -4,7 +4,6 @@ import Vane.Proofs.E2E.Sim
 import Vane.Proofs.E2E.SimExtendedBase
 import Vane.Proofs.ProofHelpers
 
-import Vane.Proofs.E2E.SimExtendedOps
 public import Vane.Proofs.E2E.SimExtendedOps.Core
 
 public section
