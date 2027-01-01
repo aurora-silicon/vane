@@ -88,7 +88,7 @@ theorem validateMultiStripDagHwx_sound
         hNodesV hEvOut aneOut.stripCount 0 0 tasks.toList st0 (Nat.sub_zero _).symm
         (by
           dsimp only [st0]; rw [hDescSurfEq, hDescInitEq]
-          exact strip_init_inputs_match hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
+          exact strip_init_inputs_match_multiscale hInSz (by simpa only [Array.toList_map] using of_decide_eq_true hInNdB) hIdNd hInPos hInMapMem)
         ⟨Array.replicate (out0.span.toNat / 2) none, by simp only [st0, hOutsEq, Array.map_singleton],
           fun _ _ _ _ _ _ hCond => by have h0 := hCond.elim id And.right; rw [Nat.zero_mul, Nat.min_zero] at h0; exact absurd h0 (Nat.not_lt_zero _)⟩ hLoop with
       ⟨stFinal, hRunAll, ⟨y, hyEq, hAllRows⟩⟩

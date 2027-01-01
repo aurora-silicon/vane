@@ -224,13 +224,12 @@ def emitNeConvTask
 
   match pt.src1Storage with
   | .l2 base _ =>
-    let effBase := base + 2 * pt.task.src1L2Win.colOffset
-    let effW := if pt.task.src1L2Win.fullW > 0 then pt.task.src1L2Win.fullW else sh.winReg
-    let l2Chs := 2 * alignUp effW 8
+    let (effBase, l2Chs, l2Row, _, _) :=
+      croppedL2SrcGeometry base pt.task.src1L2Win sh.cin sh.hinReg sh.winReg
     plain := plain ++ #[
       { byteAddr := regSrc1Base, value := ← natToU32Checked effBase "src1Base" },
       { byteAddr := regSrc1ChanStride, value := ← natToU32Checked l2Chs "src1ChanStride" },
-      { byteAddr := regSrc1RowStride, value := ← natToU32Checked (sh.cin * l2Chs) "src1RowStride" }
+      { byteAddr := regSrc1RowStride, value := ← natToU32Checked l2Row "src1RowStride" }
     ]
   | st =>
     let (slot, off, inRowSt, inPlaneSt) := match st with
@@ -383,11 +382,12 @@ def emitNeActTask
 
     match pt.src1Storage with
     | .l2 base _ =>
-      let l2Chs := 2 * alignUp dims.w 8
+      let (effBase, l2Chs, l2Row, _, _) :=
+        croppedL2SrcGeometry base pt.task.src1L2Win dims.c dims.h dims.w
       plain := plain ++ #[
-        { byteAddr := regSrc1Base, value := ← natToU32Checked base "src1Base" },
+        { byteAddr := regSrc1Base, value := ← natToU32Checked effBase "src1Base" },
         { byteAddr := regSrc1ChanStride, value := ← natToU32Checked l2Chs "src1ChanStride" },
-        { byteAddr := regSrc1RowStride, value := ← natToU32Checked (dims.c * l2Chs) "src1RowStride" }
+        { byteAddr := regSrc1RowStride, value := ← natToU32Checked l2Row "src1RowStride" }
       ]
     | st =>
       let effSrcStrip := max stripW 32
@@ -727,11 +727,12 @@ def emitPeTask
     let mut barRecs : Array BarRegWrite := #[]
     match pt.src1Storage with
     | .l2 base _ =>
-      let l2Chs := 2 * alignUp dims.w 8
+      let (effBase, l2Chs, l2Row, _, _) :=
+        croppedL2SrcGeometry base pt.task.src1L2Win dims.c dims.h dims.w
       plain := plain ++ #[
-        { byteAddr := regSrc1Base, value := ← natToU32Checked base "src1Base" },
+        { byteAddr := regSrc1Base, value := ← natToU32Checked effBase "src1Base" },
         { byteAddr := regSrc1ChanStride, value := ← natToU32Checked l2Chs "src1ChanStride" },
-        { byteAddr := regSrc1RowStride, value := ← natToU32Checked (dims.c * l2Chs) "src1RowStride" }
+        { byteAddr := regSrc1RowStride, value := ← natToU32Checked l2Row "src1RowStride" }
       ]
     | st =>
       let (dp, db) ← emitPeDramSrcRegs false false dims pp.src1StageBase stripW totalTasks taskId
@@ -818,11 +819,12 @@ def emitPeTask
     let mut barRecs : Array BarRegWrite := #[]
     match pt.src1Storage with
     | .l2 base _ =>
-      let l2Chs := 2 * alignUp hw1.w 8
+      let (effBase, l2Chs, l2Row, _, _) :=
+        croppedL2SrcGeometry base pt.task.src1L2Win hw1.c hw1.h hw1.w
       plain := plain ++ #[
-        { byteAddr := regSrc1Base, value := ← natToU32Checked base "src1Base" },
+        { byteAddr := regSrc1Base, value := ← natToU32Checked effBase "src1Base" },
         { byteAddr := regSrc1ChanStride, value := ← natToU32Checked l2Chs "src1ChanStride" },
-        { byteAddr := regSrc1RowStride, value := ← natToU32Checked (hw1.c * l2Chs) "src1RowStride" }
+        { byteAddr := regSrc1RowStride, value := ← natToU32Checked l2Row "src1RowStride" }
       ]
     | st =>
       let whole1 := hw1.c == 1 && hw1.h == 1 && hw1.w > 1 && outDims.h > 1 && th < outDims.h
@@ -833,11 +835,12 @@ def emitPeTask
 
     match s2St with
     | .l2 base _ =>
-      let l2Chs := 2 * alignUp hw2.w 8
+      let (effBase, l2Chs, l2Row, _, _) :=
+        croppedL2SrcGeometry base pt.task.src2L2Win hw2.c hw2.h hw2.w
       plain := plain ++ #[
-        { byteAddr := regSrc2Base, value := ← natToU32Checked base "src2Base" },
+        { byteAddr := regSrc2Base, value := ← natToU32Checked effBase "src2Base" },
         { byteAddr := regSrc2ChanStride, value := ← natToU32Checked l2Chs "src2ChanStride" },
-        { byteAddr := regSrc2RowStride, value := ← natToU32Checked (hw2.c * l2Chs) "src2RowStride" }
+        { byteAddr := regSrc2RowStride, value := ← natToU32Checked l2Row "src2RowStride" }
       ]
     | st =>
       let whole2 := hw2.c == 1 && hw2.h == 1 && hw2.w > 1 && outDims.h > 1 && th < outDims.h

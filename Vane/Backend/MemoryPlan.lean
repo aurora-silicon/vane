@@ -148,7 +148,22 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         throw s!"node '{pt.name}': forced L2 placement is ineligible (size >= 2 MiB, view/shared-output op, or broadcast/cropped consumer)"
       pinnedL2 := pinnedL2.push rep
     | .auto =>
-      if eligible then autoL2 := autoL2.push rep
+      if eligible then
+        -- Pin buffers read via cropped L2 windows (`rowOffset`/`colOffset`/`fullH`/`fullW`)
+        -- so selective spilling does not spill a cropped internal buffer to DRAM scratch.
+        let hasCroppedCons := Id.run do
+          let mut hit := false
+          for j in [rep + 1 : n] do
+            let c := prepTasks[j]!
+            if c.inputs[0]? == some pt.outVid &&
+               (c.src1Win.rowOffset > 0 || c.src1Win.fullH > 0 || c.src1Win.colOffset > 0 || c.src1Win.fullW > 0) then
+              hit := true
+            if c.inputs[1]? == some pt.outVid &&
+               (c.src2Win.rowOffset > 0 || c.src2Win.fullH > 0 || c.src2Win.colOffset > 0 || c.src2Win.fullW > 0) then
+              hit := true
+          return hit
+        if hasCroppedCons then pinnedL2 := pinnedL2.push rep
+        else autoL2 := autoL2.push rep
       else dramIds := dramIds.push rep
 
   -- Pre-validate conv LUT payloads once (deterministic)
@@ -194,17 +209,36 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
     for t in [:n] do
       let pt := prepTasks[t]!
       let mut liveRanges := liveAt placedL2 t
-      if (pt.src1Win.colOffset > 0 || pt.src1Win.fullW > 0) && pt.src1Win.fullH == 0 && pt.inputs.size > 0 then
-        if let some (.inr srcRep) := lookupAssoc vidToOwner pt.inputs[0]! then
-          match lookupPlaced placedL2 srcRep with
-          | some p =>
-            if pt.src1Win.colOffset > 0 then
-              let cropOff := 2 * pt.src1Win.colOffset
-              if p.base + cropOff + p.bytes > l2CapacityBytes then
-                throw (t, s!"node '{pt.name}': cropped L2 read [{toHex (p.base + cropOff)}, {toHex (p.base + cropOff + p.bytes)}) exceeds 2 MiB L2")
-              liveRanges := { base := p.base + cropOff, bytes := p.bytes } :: liveRanges
-          | none =>
-            throw (t, s!"node '{pt.name}': horizontally cropped internal src1 must stay L2-resident (cannot spill to DRAM scratch)")
+      let checkCroppedL2Input (slot : Nat) (win : SurfaceWindow) (liveIn : List Range) :
+          Except (Nat × String) (List Range) := do
+        if !(win.rowOffset > 0 || win.fullH > 0 || win.colOffset > 0 || win.fullW > 0) then
+          return liveIn
+        if slot >= pt.inputs.size then
+          return liveIn
+        let some (.inr srcRep) := lookupAssoc vidToOwner pt.inputs[slot]!
+          | return liveIn
+        match lookupPlaced placedL2 srcRep with
+        | none =>
+          throw (t, s!"node '{pt.name}': cropped internal src{slot + 1} must stay L2-resident (cannot spill to DRAM scratch)")
+        | some p =>
+          if win.colOffset > 0 && win.fullH == 0 then
+            let cropOff := 2 * win.colOffset
+            if p.base + cropOff + p.bytes > l2CapacityBytes then
+              throw (t, s!"node '{pt.name}': cropped L2 read [{toHex (p.base + cropOff)}, {toHex (p.base + cropOff + p.bytes)}) exceeds 2 MiB L2")
+            return { base := p.base + cropOff, bytes := p.bytes } :: liveIn
+          else
+            let srcSh := bufShapeOf[srcRep]!
+            let effW := if win.fullW > 0 then win.fullW else srcSh.w
+            let l2Chs := 2 * alignUp effW 8
+            let l2Row := srcSh.c * l2Chs
+            let cropOff := win.rowOffset * l2Row + 2 * win.colOffset
+            if cropOff % dmaLineBytes != 0 then
+              throw (t, s!"node '{pt.name}': cropped L2 src{slot + 1} byte offset {cropOff} is not 64B aligned")
+            if cropOff >= p.bytes then
+              throw (t, s!"node '{pt.name}': cropped L2 src{slot + 1} offset {cropOff} exceeds buffer size {p.bytes}")
+            return liveIn
+      liveRanges ← checkCroppedL2Input 0 pt.src1Win liveRanges
+      liveRanges ← checkCroppedL2Input 1 pt.src2Win liveRanges
       let resIsL2 := taskOutSurfIdx[t]!.isNone && (lookupPlaced placedL2 repOfTask[t]!).isSome
       let lp? := taskLutPayloads[t]!
       let planRes : Except String MachineTilePlan := match pt.op with
@@ -214,15 +248,17 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
             | some cm => pure cm
             | none => throw s!"node '{pt.name}': grouped conv mode '{mode.name}' is not supported"
           let inH := if pt.src1Win.fullH > 0 then
-            -- Input surface window height equals expected input height for this strip
-            if kh == 1 && kw == 1 then pt.outShape.h
+            -- Input window height equals expected input height for this strip
+            if kh == 1 && kw == 1 && sh == 1 && sw == 1 then pt.outShape.h / max 1 vy
+            else if kh == 2 && kw == 2 && sh == 2 && sw == 2 then 2 * pt.outShape.h
             else match pad with
               | .strip ptop pbot => pt.outShape.h + 2 - ptop - pbot
               | .explicit ptop _ pbot _ => pt.outShape.h + 2 - ptop - pbot
               | _ => inSh.h
             else inSh.h
           let inW := if pt.src1Win.fullW > 0 then
-            if kh == 1 && kw == 1 then pt.outShape.w
+            if kh == 1 && kw == 1 && sh == 1 && sw == 1 then pt.outShape.w / max 1 hx
+            else if kh == 2 && kw == 2 && sh == 2 && sw == 2 then 2 * pt.outShape.w
             else match pad with
               | .explicit _ pleft _ pright => pt.outShape.w + 2 - pleft - pright
               | _ => pt.outShape.w

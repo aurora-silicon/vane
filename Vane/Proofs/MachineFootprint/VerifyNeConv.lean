@@ -27,11 +27,11 @@ open Vane.Spec.ConcurrentMachine
 open Vane.Spec.MachineMicroOp
 open Vane.Proofs
 
-private def vConvFullHW (src1DmaTgt? : Option (UInt8 × BarTarget × Nat)) (kw sx hin win : Nat) : Nat × Nat :=
+private def vConvFullHW (src1DmaTgt? : Option (UInt8 × BarTarget × Nat)) (kh kw sy sx hin win : Nat) : Nat × Nat :=
   match src1DmaTgt? with
   | some (_, .surface s, _) =>
-    (if kw == 1 || (kw == 3 && sx == 1) then hin else s.height.toNat,
-     if kw == 1 || (kw == 3 && sx == 1) then win else s.width.toNat)
+    (if kw == 1 || (kw == 3 && sx == 1) || (kh == 2 && kw == 2 && sy == 2 && sx == 2) then hin else s.height.toNat,
+     if kw == 1 || (kw == 3 && sx == 1) || (kh == 2 && kw == 2 && sy == 2 && sx == 2) then win else s.width.toNat)
   | _ => (hin, win)
 
 private theorem ite_bt {α : Type} {c : Bool} {t e : α} (h : c = true) : (if c = true then t else e) = t := by cases h; rfl
@@ -108,7 +108,7 @@ theorem verifyConvTaskMulti_footprint
   clear hS1Tgt
   dsimp -zeta only at hV5
   obtain ⟨resDmaTgt?, hResTgt, hV6⟩ := ex_bind_mf hV5; clear hV5
-  let fullHW : Nat × Nat := vConvFullHW src1DmaTgt? cfg.kw cfg.sx dims.hin dims.win
+  let fullHW : Nat × Nat := vConvFullHW src1DmaTgt? cfg.kh cfg.kw cfg.sy cfg.sx dims.hin dims.win
   obtain ⟨hResTgtL2, hResTgtDma⟩ := vResolveDmaPort_match (isOutput := true) hResIsL2 hResTgt (fun hne => (hResDmaEx hne).2.2.2)
   clear hResTgt
   -- Step 5b: skip `neCfg` checks

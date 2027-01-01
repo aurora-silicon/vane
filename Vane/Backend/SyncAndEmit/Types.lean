@@ -172,6 +172,20 @@ private def surfNameAt (allSurfs : Array SurfaceSpec) (idx : Nat) : String :=
   | some s => s.shortName
   | none => s!"s{idx}"
 
+/-- Compute `(effBase, l2Chs, l2Row, fullL2Bytes, exactL2Bytes)` for an L2-resident source port
+    optionally cropped via `SurfaceWindow` (`rowOffset` and/or `colOffset`/`fullW`). -/
+def croppedL2SrcGeometry (base : Nat) (win : SurfaceWindow) (c h w : Nat) :
+    Nat × Nat × Nat × Nat × Nat :=
+  let effW := if win.fullW > 0 then win.fullW else w
+  let l2Chs := 2 * alignUp effW 8
+  let l2Row := c * l2Chs
+  let effBase := base + win.rowOffset * l2Row + 2 * win.colOffset
+  let fullL2Bytes := alignUp (h * l2Row) dmaLineBytes
+  let exactL2Bytes :=
+    if c == 0 || h == 0 then 0
+    else alignUp ((h - 1) * l2Row + (c - 1) * l2Chs + 2 * w) dmaLineBytes
+  (effBase, l2Chs, l2Row, fullL2Bytes, exactL2Bytes)
+
 def buildPreparedEmitTasks (mp : MachineProgram) :
     Except String (Array PreparedEmitTask × ByteArray) := do
   let allSurfs := mp.allSurfaces
@@ -268,15 +282,9 @@ def buildPreparedEmitTasks (mp : MachineProgram) :
       let sh := cp.shape
       match src1St with
       | .l2 base bytes =>
-        if mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then
-          let effBase := base + 2 * mt.src1L2Win.colOffset
-          let effW := if mt.src1L2Win.fullW > 0 then mt.src1L2Win.fullW else sh.winReg
-          let l2Chs := 2 * alignUp effW 8
-          let l2Row := sh.cin * l2Chs
-          let fullL2Bytes := alignUp (sh.hinReg * l2Row) dmaLineBytes
-          let exactL2Bytes :=
-            if sh.cin == 0 || sh.hinReg == 0 then 0
-            else alignUp ((sh.hinReg - 1) * l2Row + (sh.cin - 1) * l2Chs + 2 * sh.winReg) dmaLineBytes
+        if mt.src1L2Win.rowOffset > 0 || mt.src1L2Win.fullH > 0 || mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then
+          let (effBase, _, _, fullL2Bytes, exactL2Bytes) :=
+            croppedL2SrcGeometry base mt.src1L2Win sh.cin sh.hinReg sh.winReg
           l2Accs := l2Accs.push {
             lo := effBase
             hi := effBase + fullL2Bytes
@@ -321,7 +329,16 @@ def buildPreparedEmitTasks (mp : MachineProgram) :
       let row1 := 2 * min (alignUp dims.w 8) effStripW
       let sz1 := (if dims.h > 1 then pp.tiling.tileHeight else 1) * (dims.c * row1)
       match src1St with
-      | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
+      | .l2 base bytes =>
+        if mt.src1L2Win.rowOffset > 0 || mt.src1L2Win.fullH > 0 || mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then
+          let (effBase, _, _, fullL2Bytes, exactL2Bytes) :=
+            croppedL2SrcGeometry base mt.src1L2Win dims.c dims.h dims.w
+          l2Accs := l2Accs.push {
+            lo := effBase, hi := effBase + fullL2Bytes, isWrite := false, role := .src1L2,
+            readEnd := effBase + exactL2Bytes
+          }
+        else
+          l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
       | .dramScratch off _ =>
         l2Accs := l2Accs.push { lo := pp.src1StageBase, hi := pp.src1StageBase + sz1, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + dramSpanDims dims.c dims.h dims.w, isWrite := false, port := .src1Dma }
@@ -357,7 +374,16 @@ def buildPreparedEmitTasks (mp : MachineProgram) :
       let row1 := 2 * (if whole1 then alignUp hw1.w 8 else min (alignUp hw1.w 8) effStripW)
       let sz1 := (if hw1.h > 1 then th else 1) * (hw1.c * row1)
       match src1St with
-      | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
+      | .l2 base bytes =>
+        if mt.src1L2Win.rowOffset > 0 || mt.src1L2Win.fullH > 0 || mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then
+          let (effBase, _, _, fullL2Bytes, exactL2Bytes) :=
+            croppedL2SrcGeometry base mt.src1L2Win hw1.c hw1.h hw1.w
+          l2Accs := l2Accs.push {
+            lo := effBase, hi := effBase + fullL2Bytes, isWrite := false, role := .src1L2,
+            readEnd := effBase + exactL2Bytes
+          }
+        else
+          l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
       | .dramScratch off _ =>
         l2Accs := l2Accs.push { lo := pp.src1StageBase, hi := pp.src1StageBase + sz1, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + dramSpanDims hw1.c hw1.h hw1.w, isWrite := false, port := .src1Dma }
@@ -370,7 +396,16 @@ def buildPreparedEmitTasks (mp : MachineProgram) :
       let row2 := 2 * (if whole2 then alignUp hw2.w 8 else min (alignUp hw2.w 8) effStripW)
       let sz2 := (if hw2.h > 1 then th else 1) * (hw2.c * row2)
       match s2St with
-      | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src2L2 }
+      | .l2 base bytes =>
+        if mt.src2L2Win.rowOffset > 0 || mt.src2L2Win.fullH > 0 || mt.src2L2Win.colOffset > 0 || mt.src2L2Win.fullW > 0 then
+          let (effBase, _, _, fullL2Bytes, exactL2Bytes) :=
+            croppedL2SrcGeometry base mt.src2L2Win hw2.c hw2.h hw2.w
+          l2Accs := l2Accs.push {
+            lo := effBase, hi := effBase + fullL2Bytes, isWrite := false, role := .src2L2,
+            readEnd := effBase + exactL2Bytes
+          }
+        else
+          l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src2L2 }
       | .dramScratch off _ =>
         l2Accs := l2Accs.push { lo := pp.src2StageBase, hi := pp.src2StageBase + sz2, isWrite := true, role := .src2Stage }
         dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + dramSpanDims hw2.c hw2.h hw2.w, isWrite := false, port := .src2Dma }
@@ -414,7 +449,16 @@ def buildPreparedEmitTasks (mp : MachineProgram) :
       let row := 2 * min (alignUp dims.w 8) effSrcStrip
       let sz := lp.tiling.tileHeight * (dims.c * row)
       match src1St with
-      | .l2 base bytes => l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
+      | .l2 base bytes =>
+        if mt.src1L2Win.rowOffset > 0 || mt.src1L2Win.fullH > 0 || mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then
+          let (effBase, _, _, fullL2Bytes, exactL2Bytes) :=
+            croppedL2SrcGeometry base mt.src1L2Win dims.c dims.h dims.w
+          l2Accs := l2Accs.push {
+            lo := effBase, hi := effBase + fullL2Bytes, isWrite := false, role := .src1L2,
+            readEnd := effBase + exactL2Bytes
+          }
+        else
+          l2Accs := l2Accs.push { lo := base, hi := base + bytes, isWrite := false, role := .src1L2 }
       | .dramScratch off _ =>
         l2Accs := l2Accs.push { lo := lp.srcStageBase, hi := lp.srcStageBase + sz, isWrite := true, role := .src1Stage }
         dramAccs := dramAccs.push { resource := .scratch, lo := off, hi := off + dramSpanDims dims.c dims.h dims.w, isWrite := false, port := .src1Dma }
@@ -648,9 +692,12 @@ def buildPreparedEmitTasks (mp : MachineProgram) :
     | _, _ =>
       throw s!"internal error: op/tilePlan mismatch on task '{mt.name}'"
 
-    let src1L2Prod? := match src1St with
-      | .l2 base bytes => findL2Prod l2Writers base bytes
-      | _ => none
+    let src1L2Prod? :=
+      if mt.src1L2Win.rowOffset > 0 || mt.src1L2Win.fullH > 0 ||
+         mt.src1L2Win.colOffset > 0 || mt.src1L2Win.fullW > 0 then none
+      else match src1St with
+        | .l2 base bytes => findL2Prod l2Writers base bytes
+        | _ => none
     if let .l2 base bytes := resSt then
       l2Writers := l2Writers.push (base, bytes, i)
 

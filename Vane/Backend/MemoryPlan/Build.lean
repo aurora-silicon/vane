@@ -209,16 +209,27 @@ def buildMachineProgram
         let inSh ← getSh iv pt.name
         let winH := if win.fullH > 0 then
           match pt.op with
-          | .neConv kh _ _ _ (.strip ptop pbot) .. =>
-            if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
-          | .neConv kh _ _ _ (.explicit ptop _ pbot _) .. =>
-            if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
+          | .neConv kh kw sh sw pad _ _ _ _ _ _ _ _ _ _ vy _ =>
+            if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+              pt.outShape.h / max 1 vy
+            else if kh == 2 && kw == 2 && sh == 2 && sw == 2 then
+              2 * pt.outShape.h
+            else match pad with
+              | .strip ptop pbot => if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
+              | .explicit ptop _ pbot _ => if kh == 3 then pt.outShape.h + 2 - ptop - pbot else pt.outShape.h
+              | _ => pt.outShape.h
           | _ => pt.outShape.h
           else inSh.h
         let winW := if win.fullW > 0 then
           match pt.op with
-          | .neConv _ kw _ _ (.explicit _ pleft _ pright) .. =>
-            if kw == 3 then pt.outShape.w + 2 - pleft - pright else pt.outShape.w
+          | .neConv kh kw sh sw pad _ _ _ _ _ _ _ _ _ hx _ _ =>
+            if kh == 1 && kw == 1 && sh == 1 && sw == 1 then
+              pt.outShape.w / max 1 hx
+            else if kh == 2 && kw == 2 && sh == 2 && sw == 2 then
+              2 * pt.outShape.w
+            else match pad with
+              | .explicit _ pleft _ pright => if kw == 3 then pt.outShape.w + 2 - pleft - pright else pt.outShape.w
+              | _ => pt.outShape.w
           | _ => pt.outShape.w
           else inSh.w
         let winSh : Shape4D := { inSh with h := winH, w := winW }
@@ -374,6 +385,15 @@ def buildMachineProgram
         let rRes := if !resIsL2Buf then [{ base := pr.resStageBase, bytes := 2048 }] else []
         rSrc ++ rRes
 
+    let (hwSrc1Win, hwSrc2Win) := match pt.op with
+      | .pe (.binary _ true) _ => (pt.src2Win, pt.src1Win)
+      | _ => (pt.src1Win, pt.src2Win)
+    let src2IsL2Buf := match inBufs[1]? with
+      | some b2 => isBufferL2 buffers b2
+      | none => false
+    let (hwSrc1IsL2, hwSrc2IsL2) := match pt.op with
+      | .pe (.binary _ true) _ => (src2IsL2Buf, src1IsL2Buf)
+      | _ => (src1IsL2Buf, src2IsL2Buf)
     machineTasks := machineTasks.push {
       id := ti
       name := pt.name
@@ -388,7 +408,8 @@ def buildMachineProgram
       outShape := pt.outShape
       tempL2 := tempL2
       liveL2Mask := l2Mask
-      src1L2Win := if src1IsL2Buf then pt.src1Win else {}
+      src1L2Win := if hwSrc1IsL2 then hwSrc1Win else {}
+      src2L2Win := if hwSrc2IsL2 then hwSrc2Win else {}
     }
 
   -- 5b. Compute Linux kernel `ane_hx_dma_tile` / `ane_hx_dma_fits` upper bounds for every

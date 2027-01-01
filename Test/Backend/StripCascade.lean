@@ -36,6 +36,28 @@ private def mkDenoiseGraphSpec (target : Target) (h w : Nat) (stripMode : Vane.G
   ]
 }
 
+private def mkTestW2x2 (cin cout seed : Nat) : ByteArray :=
+  u16ArrayToBytes (Array.ofFn (n := cout * cin * 4) fun i =>
+    if (i.val + seed) % 3 == 0 then 0x3400 else 0x3800)
+
+private def mkTestWPhase1x1 (cin cout seed : Nat) : ByteArray :=
+  u16ArrayToBytes (Array.ofFn (n := cout * 4 * cin) fun i =>
+    if (i.val + seed) % 3 == 0 then 0x3400 else 0x3800)
+
+/-- Append one FSR 4.0.3 residual block (`conv3x3 -> conv1x1 -> conv1x1 -> pe_add(in, proj)`). -/
+private def pushResBlock (nodes : Array Vane.Graph.GraphNode) (pfx inp : String) (c seed : Nat) :
+    Array Vane.Graph.GraphNode × String :=
+  let n0 := s!"{pfx}_c3"
+  let n1 := s!"{pfx}_c1a"
+  let n2 := s!"{pfx}_c1b"
+  let n3 := s!"{pfx}_add"
+  let out := nodes
+    |>.push { id := n0, inputs := #[inp], op := .conv3x3 .dense c c 1 .same (mkTestW3x3 c c false) (some (mkTestBias c)) .relu }
+    |>.push { id := n1, inputs := #[n0],  op := .conv1x1 c c (mkTestW1x1 c c seed) (some (mkTestBias c)) .relu }
+    |>.push { id := n2, inputs := #[n1],  op := .conv1x1 c c (mkTestW1x1 c c (seed + 1)) (some (mkTestBias c)) .none }
+    |>.push { id := n3, inputs := #[n2, inp], op := .pe2 .add false }
+  (out, n3)
+
 public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult) := do
   let mut tasks : Array (Unit → TestResult) := #[]
 
@@ -297,9 +319,9 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
     pure ()
   ) "requires stride=1 and pad=same")
 
-  tasks := tasks.push (fun () => checkErr "m5a neg: fixed strip height on skip-halo mismatch graph rejected" (do
-    let _ ← Vane.Graph.compileGraph {
-      target := .h17, stripMode := .fixed 4
+  tasks := tasks.push (fun () => checkOk "m5a: fixed strip height on skip-halo internal L2-crop residual graph (C=8, H=16, W=16) succeeds with 0B scratch" (do
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .fixed 4
       inputs := #[{ name := "x", shape := { c := 8, h := 16, w := 16 } }]
       nodes := #[
         { id := "c0", inputs := #["x"], op := .conv3x3 .dense 8 8 1 .same (mkTestW3x3 8 8 false) none .relu },
@@ -307,8 +329,24 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
         { id := "add", inputs := #["c1", "c0"], op := .pe2 .add false }
       ]
     }
+    let _ ← verifyCompiledGraph g 12
+    if g.stripCount != 4 || g.scratchBytes != 0 then
+      throw s!"expected 4 strips and 0B scratch, got strips={g.stripCount}, scratch={g.scratchBytes}B"
     pure ()
-  ) "skip-halo interval mismatch")
+  ))
+
+  tasks := tasks.push (fun () => checkErr "m5a neg: unaligned internal skip-halo L2 row crop (C=1, H=16, W=8) rejected" (do
+    let _ ← Vane.Graph.compileGraph {
+      target := .h17, stripMode := .fixed 4
+      inputs := #[{ name := "x", shape := { c := 1, h := 16, w := 8 } }]
+      nodes := #[
+        { id := "c0", inputs := #["x"], op := .conv3x3 .dense 1 1 1 .same (mkTestW3x3 1 1 false) none .relu },
+        { id := "c1", inputs := #["c0"], op := .conv3x3 .dense 1 1 1 .same (mkTestW3x3 1 1 false) none .relu },
+        { id := "add", inputs := #["c1", "c0"], op := .pe2 .add false }
+      ]
+    }
+    pure ()
+  ) "64B-aligned L2 row offset")
 
   tasks := tasks.push (fun () => checkErr "m5a neg: fixed strip height on broadcast pe2 graph rejected" (do
     let _ ← Vane.Graph.compileGraph {
@@ -368,6 +406,137 @@ public def runStripCascadeTests (parallel : Bool := true) : IO (Array TestResult
     -- Task 0 reads h=4 rows (extent=256); setting src1BaseLo = 13*64 = 832 gives 832 + 256 = 1088 > 1024.
     tamperTaskReg baseC1StripConv.hwx baseC1StripConv.info 0 regSrc1BaseLo (13 * 64)
   ) "exceeds")
+
+  -- 13. Positive: all 5 scale-decomposed FSR 4.0.3 U-Net stage topologies + 3-stage middle (T09..T40) on H17
+  --     auto-strip to 0 B DRAM scratch and pass full HWX verification!
+  tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 1 Enc (T00..T08, conv2x2 s=2 + 2 ResBlocks) H17 auto-strip achieves 0B scratch" (do
+    let nodes : Array Vane.Graph.GraphNode := #[
+      { id := "down1", inputs := #["x"], op := .conv 2 2 .dense 16 32 2 2 .valid (mkTestW2x2 16 32 1) (some (mkTestBias 32)) .relu }
+    ]
+    let (nodes1, r1) := pushResBlock nodes "s1_r1" "down1" 32 3
+    let (nodes2, _) := pushResBlock nodes1 "s1_r2" r1 32 7
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .auto
+      inputs := #[{ name := "x", shape := { c := 16, h := 128, w := 512 } }]
+      nodes := nodes2
+    }
+    let _ ← verifyCompiledGraph g g.taskCount
+    if g.stripCount <= 1 || g.taskCount != g.stripCount * 9 || g.scratchBytes != 0 then
+      throw s!"Stage 1 Enc: expected stripCount>1, 9*S tasks, 0B scratch; got strips={g.stripCount}, tasks={g.taskCount}, scratch={g.scratchBytes}B"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 2 Enc (T09..T17, conv2x2 s=2 + 2 ResBlocks) H17 auto-strip achieves 0B scratch" (do
+    let nodes : Array Vane.Graph.GraphNode := #[
+      { id := "down2", inputs := #["p2"], op := .conv 2 2 .dense 32 64 2 2 .valid (mkTestW2x2 32 64 2) (some (mkTestBias 64)) .relu }
+    ]
+    let (nodes1, r1) := pushResBlock nodes "s2_r1" "down2" 64 5
+    let (nodes2, _) := pushResBlock nodes1 "s2_r2" r1 64 9
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .auto
+      inputs := #[{ name := "p2", shape := { c := 32, h := 128, w := 512 } }]
+      nodes := nodes2
+    }
+    let _ ← verifyCompiledGraph g g.taskCount
+    if g.stripCount <= 1 || g.taskCount != g.stripCount * 9 || g.scratchBytes != 0 then
+      throw s!"Stage 2 Enc: expected stripCount>1, 9*S tasks, 0B scratch; got strips={g.stripCount}, tasks={g.taskCount}, scratch={g.scratchBytes}B"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Bottleneck (T18..T30, conv2x2 s=2 + 3 ResBlocks) H17 auto-strip achieves 0B scratch" (do
+    let nodes : Array Vane.Graph.GraphNode := #[
+      { id := "down3", inputs := #["p5"], op := .conv 2 2 .dense 64 64 2 2 .valid (mkTestW2x2 64 64 3) (some (mkTestBias 64)) .relu }
+    ]
+    let (nodes1, r1) := pushResBlock nodes "bn_r1" "down3" 64 11
+    let (nodes2, r2) := pushResBlock nodes1 "bn_r2" r1 64 13
+    let (nodes3, _) := pushResBlock nodes2 "bn_r3" r2 64 15
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .auto
+      inputs := #[{ name := "p5", shape := { c := 64, h := 128, w := 256 } }]
+      nodes := nodes3
+    }
+    let _ ← verifyCompiledGraph g g.taskCount
+    if g.stripCount <= 1 || g.taskCount != g.stripCount * 13 || g.scratchBytes != 0 then
+      throw s!"Bottleneck: expected stripCount>1, 13*S tasks, 0B scratch; got strips={g.stripCount}, tasks={g.taskCount}, scratch={g.scratchBytes}B"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 2 Dec (T31..T40, 2-input phase_conv1x1 + pe_add + 2 ResBlocks) H17 auto-strip achieves 0B scratch" (do
+    let nodes : Array Vane.Graph.GraphNode := #[
+      { id := "up2", inputs := #["p9"], op := .conv1x1 64 64 (mkTestWPhase1x1 64 64 4) (some (mkTestBias (64 * 4))) .none none 2 2 false },
+      { id := "fuse2", inputs := #["p5", "up2"], op := .pe2 .add false }
+    ]
+    let (nodes1, r1) := pushResBlock nodes "d2_r1" "fuse2" 64 17
+    let (nodes2, _) := pushResBlock nodes1 "d2_r2" r1 64 19
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .auto
+      inputs := #[
+        { name := "p9", shape := { c := 64, h := 32, w := 128 } },
+        { name := "p5", shape := { c := 64, h := 64, w := 256 } }
+      ]
+      nodes := nodes2
+    }
+    let _ ← verifyCompiledGraph g g.taskCount
+    if g.stripCount <= 1 || g.taskCount != g.stripCount * 10 || g.scratchBytes != 0 then
+      throw s!"Stage 2 Dec: expected stripCount>1, 10*S tasks, 0B scratch; got strips={g.stripCount}, tasks={g.taskCount}, scratch={g.scratchBytes}B"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 Stage 1 Dec (T41..T51, 2-input phase_conv1x1 + pe_add + 2 ResBlocks + phase_conv1x1) H17 auto-strip achieves 0B scratch" (do
+    let nodes : Array Vane.Graph.GraphNode := #[
+      { id := "up1", inputs := #["p11"], op := .conv1x1 64 32 (mkTestWPhase1x1 64 32 6) (some (mkTestBias (32 * 4))) .none none 2 2 false },
+      { id := "fuse1", inputs := #["p2", "up1"], op := .pe2 .add false }
+    ]
+    let (nodes1, r1) := pushResBlock nodes "d1_r1" "fuse1" 32 21
+    let (nodes2, r2) := pushResBlock nodes1 "d1_r2" r1 32 23
+    let nodes3 := nodes2.push {
+      id := "out_up", inputs := #[r2],
+      op := .conv1x1 32 16 (mkTestWPhase1x1 32 16 8) (some (mkTestBias (16 * 4))) .none none 2 2 false
+    }
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .auto
+      inputs := #[
+        { name := "p11", shape := { c := 64, h := 32, w := 128 } },
+        { name := "p2",  shape := { c := 32, h := 64, w := 256 } }
+      ]
+      nodes := nodes3
+    }
+    let _ ← verifyCompiledGraph g g.taskCount
+    if g.stripCount <= 1 || g.taskCount != g.stripCount * 11 || g.scratchBytes != 0 then
+      throw s!"Stage 1 Dec: expected stripCount>1, 11*S tasks, 0B scratch; got strips={g.stripCount}, tasks={g.taskCount}, scratch={g.scratchBytes}B"
+    if g.stripHeight % 2 != 0 then
+      throw s!"Stage 1 Dec: expected even stripHeight for vy=2 output, got {g.stripHeight}"
+    pure ()
+  ))
+
+  tasks := tasks.push (fun () => checkOk "m5a: FSR 4.0.3 3-Stage Middle (T09..T40 fused Stage 2 Enc + Bottleneck + Stage 2 Dec) H17 auto-strip achieves 0B scratch" (do
+    let nodes : Array Vane.Graph.GraphNode := #[
+      { id := "down2", inputs := #["p2"], op := .conv 2 2 .dense 32 32 2 2 .valid (mkTestW2x2 32 32 2) (some (mkTestBias 32)) .relu }
+    ]
+    let (nodes, r1) := pushResBlock nodes "m_s2_r1" "down2" 32 5
+    let (nodes, p5) := pushResBlock nodes "m_s2_r2" r1 32 7
+    let nodes := nodes.push {
+      id := "down3", inputs := #[p5],
+      op := .conv 2 2 .dense 32 64 2 2 .valid (mkTestW2x2 32 64 9) (some (mkTestBias 64)) .relu
+    }
+    let (nodes, b1) := pushResBlock nodes "m_bn_r1" "down3" 64 11
+    let (nodes, b2) := pushResBlock nodes "m_bn_r2" b1 64 13
+    let (nodes, p9) := pushResBlock nodes "m_bn_r3" b2 64 15
+    let nodes := nodes
+      |>.push { id := "up2", inputs := #[p9], op := .conv1x1 64 32 (mkTestWPhase1x1 64 32 17) (some (mkTestBias (32 * 4))) .none none 2 2 false }
+      |>.push { id := "fuse2", inputs := #[p5, "up2"], op := .pe2 .add false }
+    let (nodes, d1) := pushResBlock nodes "m_d2_r1" "fuse2" 32 19
+    let (nodes, _) := pushResBlock nodes "m_d2_r2" d1 32 21
+    let g ← Vane.Graph.compileGraph {
+      target := .h17, defaultPlacement := .auto, stripMode := .auto
+      inputs := #[{ name := "p2", shape := { c := 32, h := 128, w := 512 } }]
+      nodes := nodes
+    }
+    let _ ← verifyCompiledGraph g g.taskCount
+    if g.stripCount <= 1 || g.taskCount != g.stripCount * 32 || g.scratchBytes != 0 then
+      throw s!"3-Stage Middle: expected stripCount>1, 32*S tasks, 0B scratch; got strips={g.stripCount}, tasks={g.taskCount}, scratch={g.scratchBytes}B"
+    pure ()
+  ))
 
   runTasks parallel tasks
 

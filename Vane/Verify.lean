@@ -1886,14 +1886,14 @@ def verifyConvTaskMulti
       let sfw := s.width.toNat
       if sfh == 0 || sfh > 65535 || sfw == 0 || sfw > 65535 then
         throw s!"{prefixMsg}: bound input surface dims ({sfh}x{sfw}) outside 1..65535"
-      if (kw == 1 || (kw == 3 && sx == 1)) && hinReg > sfh then
+      if (kw == 1 || (kw == 3 && sx == 1) || (kh == 2 && kw == 2 && sy == 2 && sx == 2)) && hinReg > sfh then
         throw s!"{prefixMsg}: Hin={hinReg} exceeds bound input surface height {sfh}"
-      if (kw == 1 || (kw == 3 && sx == 1)) && winReg > sfw then
+      if (kw == 1 || (kw == 3 && sx == 1) || (kh == 2 && kw == 2 && sy == 2 && sx == 2)) && winReg > sfw then
         throw s!"{prefixMsg}: Win={winReg} exceeds bound input surface width {sfw}"
   let (fullH, fullW) := match src1DmaTarget? with
     | some (_, .surface s, _) =>
-      (if kw == 1 || (kw == 3 && sx == 1) then hinReg else s.height.toNat,
-       if kw == 1 || (kw == 3 && sx == 1) then winReg else s.width.toNat)
+      (if kw == 1 || (kw == 3 && sx == 1) || (kh == 2 && kw == 2 && sy == 2 && sx == 2) then hinReg else s.height.toNat,
+       if kw == 1 || (kw == 3 && sx == 1) || (kh == 2 && kw == 2 && sy == 2 && sx == 2) then winReg else s.width.toNat)
     | _ => (hinReg, winReg)
 
   let resDmaTarget? ← vResolveResPort info task.writes resIsL2 isLast true false false

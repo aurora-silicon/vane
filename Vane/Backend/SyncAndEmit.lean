@@ -177,42 +177,51 @@ private def isTextSizeExceededError (msg : String) : Bool :=
   (msg.splitOn "task stream size").length > 1
 
 private def evalInteriorStripPlan
-    (prog : AneProgram) (hFull : Nat) (radii : Array Nat) (h : Nat) : Option (Nat × Nat) :=
-  if h == 0 || h > hFull then none
+    (prog : AneProgram) (hFull : Nat) (radii : Array Nat) (h : Nat) (outAlign : Nat := 1) : Option (Nat × Nat) :=
+  let step := max 1 outAlign
+  if h == 0 || h > hFull || h % step != 0 then none
   else
-    let y0 := (hFull - h) / 2
+    let y0 := (((hFull - h) / 2) / step) * step
     let y1 := y0 + h
-    match Vane.Backend.Cascade.buildSingleInteriorStripAne prog hFull radii y0 y1 with
-    | .error _ => none
-    | .ok stripProg =>
-      match Vane.Backend.MemoryPlan.planMemory stripProg with
+    if y1 > hFull then none
+    else
+      match Vane.Backend.Cascade.buildSingleInteriorStripAne prog hFull radii y0 y1 with
       | .error _ => none
-      | .ok mp =>
-        some (mp.witness.scratchPlaced.length, mp.scratchBytes)
+      | .ok stripProg =>
+        match Vane.Backend.MemoryPlan.planMemory stripProg with
+        | .error _ => none
+        | .ok mp =>
+          some (mp.witness.scratchPlaced.length, mp.scratchBytes)
 
 private def chooseAutoStripHeightExact
-    (prog : AneProgram) (hFull : Nat) (radii : Array Nat) (minH : Nat) : Option Nat := Id.run do
-  if minH == 0 || minH >= hFull then
+    (prog : AneProgram) (hFull : Nat) (radii : Array Nat) (minH : Nat) (outAlign : Nat := 1) : Option Nat := Id.run do
+  let step := max 1 outAlign
+  let minHA := alignUp minH step
+  if minHA == 0 || minHA >= hFull then
     return none
-  if evalInteriorStripPlan prog hFull radii minH == some (0, 0) then
-    let mut lo := minH
-    let mut hi := hFull - 1
-    let mut best := minH
+  if evalInteriorStripPlan prog hFull radii minHA step == some (0, 0) then
+    let mut lo := minHA / step
+    let mut hi := (hFull - step) / step
+    let mut best := lo
     for _ in [:20] do
       if lo > hi then break
       let mid := (lo + hi) / 2
-      if evalInteriorStripPlan prog hFull radii mid == some (0, 0) then
+      if evalInteriorStripPlan prog hFull radii (mid * step) step == some (0, 0) then
         best := mid
         lo := mid + 1
       else
         if mid == 0 then break
         hi := mid - 1
-    return some best
+    return some (best * step)
 
   let mut best? : Option (Nat × Nat × Nat) := none
   let mut worseStreak : Nat := 0
-  for h in [minH : hFull] do
-    match evalInteriorStripPlan prog hFull radii h with
+  let loK := minHA / step
+  let hiK := hFull / step
+  for k in [loK : hiK] do
+    let h := k * step
+    if h == 0 || h >= hFull then continue
+    match evalInteriorStripPlan prog hFull radii h step with
     | none =>
       worseStreak := worseStreak + 1
       if best?.isSome && worseStreak >= 4 then break
@@ -441,8 +450,9 @@ def compileAneProgram
       let maxStrips := maxTasks / m
       let mut h1dResult? : Option (AneProgram × CompiledMachineProgram) := none
       if maxStrips > 1 then
-        let minH := ceilDiv hFull maxStrips
-        if let some startH := chooseAutoStripHeightExact aneSplit hFull radii minH then
+        let outAlign := Vane.Backend.Cascade.hStripOutputAlign aneSplit
+        let minH := alignUp (ceilDiv hFull maxStrips) outAlign
+        if let some startH := chooseAutoStripHeightExact aneSplit hFull radii minH outAlign then
           let mut curH := startH
           for _ in [:256] do
             if h1dResult?.isSome || curH >= hFull then break
@@ -457,7 +467,7 @@ def compileAneProgram
               if isTextSizeExceededError msg then
                 let curS := ceilDiv hFull curH
                 if curS <= 2 then break
-                curH := ceilDiv hFull (curS - 1)
+                curH := alignUp (ceilDiv hFull (curS - 1)) outAlign
               else
                 break
       if let some res := h1dResult? then
