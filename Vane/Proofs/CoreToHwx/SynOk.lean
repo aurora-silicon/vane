@@ -76,7 +76,7 @@ private theorem insertStaticByAlign_map :
   induction ys1 generalizing ys2 with
   | nil =>
     cases ys2 with
-    | nil => simp [insertStaticByAlign, hx]
+    | nil => simp only [insertStaticByAlign, List.map_cons, List.map_nil, hx]
     | cons _ _ => cases hys
   | cons y1 r1 ih =>
     cases ys2 with
@@ -88,8 +88,8 @@ private theorem insertStaticByAlign_map :
       dsimp only [insertStaticByAlign]
       rw [hxD, hyD]
       split
-      · simp [hx, hys.1, hys.2]
-      · simp [hys.1, ih hys.2]
+      · simp only [List.map_cons, hx, hys.1, hys.2]
+      · simp only [List.map_cons, hys.1, ih hys.2]
 
 private theorem sortStaticByAlign_map :
     ∀ {l1 l2 : List DagAneInput},
@@ -119,7 +119,7 @@ private theorem layoutStaticSlotsAux_map :
     dsimp only [layoutStaticSlotsAux]
     rw [hxD]
     have ⟨hRest1, hRest2⟩ := ih (Vane.Binary.alignUp curOff (staticSlotAlign x2.dims) + surfSpan x2.dims) h.2
-    exact ⟨by simp [h.1, hRest1], hRest2⟩
+    exact ⟨by simp only [List.map_cons, h.1, hRest1], hRest2⟩
 
 private theorem staticSlotWordAt_congr {a b : DagAneInput} (hd : a.dims = b.dims) (hs : a.staticData? = b.staticData?)
     (slotOff byteOff : Nat) : staticSlotWordAt a slotOff byteOff = staticSlotWordAt b slotOff byteOff := by
@@ -748,19 +748,11 @@ theorem coreToHwx_concat_shape_elim (xs : List Nat)
     {f4 : Nat → Nat → Nat → Option β} {f3 : Nat → Nat → Nat → Option β} {f2 : Nat → Option β}
     (h : (match xs with | [1, c, h, w] => f4 c h w | [h, m, k] => f3 h m k | [1, c] => f2 c | _ => none) = some r)
     (h4 : ∀ c h w, f4 c h w = some r → P) (h3 : ∀ h m k, f3 h m k = some r → P) (h2 : ∀ c, f2 c = some r → P) : P := by
-  cases xs with | nil => cases h | cons a l1 =>
-  cases l1 with
-  | nil => cases a with | zero => cases h | succ a' => cases a' with | zero => cases h | succ _ => cases h
-  | cons b l2 =>
-    cases l2 with
-    | nil => cases a with | zero => cases h | succ a' => cases a' with | succ _ => cases h | zero => exact h2 b h
-    | cons c l3 =>
-      cases l3 with
-      | nil => rcases a with _ | _ | _ <;> exact h3 _ b c h
-      | cons d l4 =>
-        cases l4 with
-        | cons _ _ => cases a with | zero => cases h | succ a' => cases a' with | zero => cases h | succ _ => cases h
-        | nil => cases a with | zero => cases h | succ a' => cases a' with | succ _ => cases h | zero => exact h4 b c d h
+  split at h
+  · exact h4 _ _ _ h
+  · exact h3 _ _ _ h
+  · exact h2 _ h
+  · cases h
 
 theorem coreToHwx_transpose_shape_elim (a b : List Nat)
     {f2 : Nat → Nat → Option β}
@@ -774,30 +766,11 @@ theorem coreToHwx_transpose_shape_elim (a b : List Nat)
     (h2 : ∀ x1 x2, f2 x1 x2 = some r → P)
     (h3 : ∀ x1 x2 x3 x4 x5 x6, f3 x1 x2 x3 x4 x5 x6 = some r → P)
     (h4 : ∀ x1 x2 x3 x4 x5 x6, f4 x1 x2 x3 x4 x5 x6 = some r → P) : P := by
-  cases a with | nil => cases h | cons a0 al1 =>
-  cases al1 with
-  | nil => cases a0 with | zero => cases h | succ a0' => cases a0' with | zero => cases h | succ _ => cases h
-  | cons a1 al2 =>
-    cases al2 with
-    | nil =>
-      cases a0 with | zero => cases h | succ a0' => cases a0' with | succ _ => cases h | zero =>
-      cases b with | nil => cases h | cons b0 bl1 => cases b0 with | zero => cases h | succ b0' => cases b0' with | succ _ => cases h | zero =>
-      cases bl1 with | nil => cases h | cons b1 bl2 => cases bl2 with | cons _ _ => cases h | nil => exact h2 a1 b1 h
-    | cons a2 al3 =>
-      cases al3 with
-      | nil =>
-        cases b with | nil => rcases a0 with _ | _ | _ <;> cases h | cons b0 bl1 =>
-        cases bl1 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons b1 bl2 =>
-        cases bl2 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons b2 bl3 =>
-        cases bl3 with | cons _ _ => rcases a0 with _ | _ | _ <;> cases h | nil => rcases a0 with _ | _ | _ <;> exact h3 _ a1 a2 b0 b1 b2 h
-      | cons a3 al4 =>
-        cases al4 with
-        | cons _ _ => cases a0 with | zero => cases h | succ a0' => cases a0' with | zero => cases h | succ _ => cases h
-        | nil =>
-          cases a0 with | zero => cases h | succ a0' => cases a0' with | succ _ => cases h | zero =>
-          cases b with | nil => cases h | cons b0 bl1 => cases b0 with | zero => cases h | succ b0' => cases b0' with | succ _ => cases h | zero =>
-          cases bl1 with | nil => cases h | cons b1 bl2 => cases bl2 with | nil => cases h | cons b2 bl3 =>
-          cases bl3 with | nil => cases h | cons b3 bl4 => cases bl4 with | cons _ _ => cases h | nil => exact h4 a1 a2 a3 b1 b2 b3 h
+  split at h
+  · exact h2 _ _ h
+  · exact h3 _ _ _ _ _ _ h
+  · exact h4 _ _ _ _ _ _ h
+  · cases h
 
 theorem coreToHwx_slice_shape_elim (a b c d e : List Nat)
     {f4 : Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Nat → Option β}
@@ -811,49 +784,11 @@ theorem coreToHwx_slice_shape_elim (a b c d e : List Nat)
     (h4 : ∀ x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14, f4 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 = some r → P)
     (h3 : ∀ x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12, f3 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 = some r → P)
     (h2 : ∀ x1 x2 x3 x4 x5, f2 x1 x2 x3 x4 x5 = some r → P) : P := by
-  cases a with | nil => cases h | cons a0 al1 =>
-  cases al1 with
-  | nil => cases a0 with | zero => cases h | succ a0' => cases a0' with | zero => cases h | succ _ => cases h
-  | cons a1 al2 =>
-    cases al2 with
-    | nil =>
-      cases a0 with | zero => cases h | succ a0' => cases a0' with | succ _ => cases h | zero =>
-      cases b with | nil => cases h | cons b0 bl1 => cases b0 with | zero => cases h | succ b0' => cases b0' with | succ _ => cases h | zero =>
-      cases bl1 with | nil => cases h | cons b1 bl2 => cases bl2 with | cons _ _ => cases h | nil =>
-      cases c with | nil => cases h | cons c0 cl1 => cases c0 with | succ _ => cases h | zero =>
-      cases cl1 with | nil => cases h | cons c1 cl2 => cases cl2 with | cons _ _ => cases h | nil =>
-      cases d with | nil => cases h | cons d0 dl1 => cases d0 with | zero => cases h | succ d0' => cases d0' with | succ _ => cases h | zero =>
-      cases dl1 with | nil => cases h | cons d1 dl2 => cases dl2 with | cons _ _ => cases h | nil =>
-      cases e with | nil => cases h | cons e0 el1 => cases e0 with | zero => cases h | succ e0' => cases e0' with | succ _ => cases h | zero =>
-      cases el1 with | nil => cases h | cons e1 el2 => cases el2 with | cons _ _ => cases h | nil =>
-      exact h2 a1 b1 c1 d1 e1 h
-    | cons a2 al3 =>
-      cases al3 with
-      | nil =>
-        cases b with | nil => rcases a0 with _ | _ | _ <;> cases h | cons b0 bl1 => cases bl1 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons b1 bl2 => cases bl2 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons b2 bl3 => cases bl3 with | cons _ _ => rcases a0 with _ | _ | _ <;> cases h | nil =>
-        cases c with | nil => rcases a0 with _ | _ | _ <;> cases h | cons c0 cl1 => cases cl1 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons c1 cl2 => cases cl2 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons c2 cl3 => cases cl3 with | cons _ _ => rcases a0 with _ | _ | _ <;> cases h | nil =>
-        cases d with | nil => rcases a0 with _ | _ | _ <;> cases h | cons d0 dl1 => cases dl1 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons d1 dl2 => cases dl2 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons d2 dl3 => cases dl3 with | cons _ _ => rcases a0 with _ | _ | _ <;> cases h | nil =>
-        cases e with | nil => rcases a0 with _ | _ | _ <;> cases h | cons e0 el1 => cases e0 with | zero => rcases a0 with _ | _ | _ <;> cases h | succ e0' => cases e0' with | succ _ => rcases a0 with _ | _ | _ <;> cases h | zero =>
-        cases el1 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons e1 el2 => cases e1 with | zero => rcases a0 with _ | _ | _ <;> cases h | succ e1' => cases e1' with | succ _ => rcases a0 with _ | _ | _ <;> cases h | zero =>
-        cases el2 with | nil => rcases a0 with _ | _ | _ <;> cases h | cons e2 el3 => cases e2 with | zero => rcases a0 with _ | _ | _ <;> cases h | succ e2' => cases e2' with | succ _ => rcases a0 with _ | _ | _ <;> cases h | zero =>
-        cases el3 with | cons _ _ => rcases a0 with _ | _ | _ <;> cases h | nil =>
-        rcases a0 with _ | _ | _ <;> exact h3 _ a1 a2 b0 b1 b2 c0 c1 c2 d0 d1 d2 h
-      | cons a3 al4 =>
-        cases al4 with
-        | cons _ _ => cases a0 with | zero => cases h | succ a0' => cases a0' with | zero => cases h | succ _ => cases h
-        | nil =>
-          cases a0 with | zero => cases h | succ a0' => cases a0' with | succ _ => cases h | zero =>
-          cases b with | nil => cases h | cons b0 bl1 => cases b0 with | zero => cases h | succ b0' => cases b0' with | succ _ => cases h | zero =>
-          cases bl1 with | nil => cases h | cons b1 bl2 => cases bl2 with | nil => cases h | cons b2 bl3 => cases bl3 with | nil => cases h | cons b3 bl4 => cases bl4 with | cons _ _ => cases h | nil =>
-          cases c with | nil => cases h | cons c0 cl1 => cases c0 with | succ _ => cases h | zero =>
-          cases cl1 with | nil => cases h | cons c1 cl2 => cases cl2 with | nil => cases h | cons c2 cl3 => cases cl3 with | nil => cases h | cons c3 cl4 => cases cl4 with | cons _ _ => cases h | nil =>
-          cases d with | nil => cases h | cons d0 dl1 => cases d0 with | zero => cases h | succ d0' => cases d0' with | succ _ => cases h | zero =>
-          cases dl1 with | nil => cases h | cons d1 dl2 => cases dl2 with | nil => cases h | cons d2 dl3 => cases dl3 with | nil => cases h | cons d3 dl4 => cases dl4 with | cons _ _ => cases h | nil =>
-          cases e with | nil => cases h | cons e0 el1 => cases e0 with | zero => cases h | succ e0' => cases e0' with | succ _ => cases h | zero =>
-          cases el1 with | nil => cases h | cons e1 el2 => cases el2 with | nil => cases h | cons e2 el3 => cases el3 with | nil => cases h | cons e3 el4 =>
-          cases e3 with | zero => cases h | succ e3' => cases e3' with | succ _ => cases h | zero =>
-          cases el4 with | cons _ _ => cases h | nil =>
-          exact h4 a1 a2 a3 b1 b2 b3 c1 c2 c3 d1 d2 d3 e1 e2 h
+  split at h
+  · exact h4 _ _ _ _ _ _ _ _ _ _ _ _ _ _ h
+  · exact h3 _ _ _ _ _ _ _ _ _ _ _ _ h
+  · exact h2 _ _ _ _ _ h
+  · cases h
 end ExtractMatchElims
 
 end Vane.Proofs
