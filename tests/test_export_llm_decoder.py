@@ -491,6 +491,36 @@ class Qwen3ConfigTest(unittest.TestCase):
         q2 = self._load("q2", qwen3_config(model_type="qwen2"))
         self.assertEqual(eld.resolve_mask_value(None, q2), eld.DEFAULT_MASK_VALUE)
 
+    def test_rms_norm_eps_validation_and_fp16_floor(self) -> None:
+        min_f16 = float(np.float16(2.0 ** -24))
+        self.assertEqual(eld._prescaled_rms_eps(1e-8, 1.0), min_f16)
+        self.assertEqual(eld._prescaled_rms_eps(1e-6, 1.0 / 128.0), min_f16)
+        for bad_eps in (0.0, -1e-6, float("nan"), float("inf")):
+            with self.subTest(eps=bad_eps):
+                with self.assertRaisesRegex(ValueError, "rms_norm_eps"):
+                    self._load(f"bad_eps_{bad_eps}", qwen3_config(rms_norm_eps=bad_eps))
+
+    @unittest.skipIf(ort is None, "onnxruntime not installed")
+    def test_tiny_rms_norm_eps_prefill_does_not_underflow_to_nan(self) -> None:
+        d = make_model_dir(self.root, qwen3_config(rms_norm_eps=1e-8, num_hidden_layers=1), seed=2)
+        cfg = eld.load_decoder_config(d)
+        store = SafetensorsStore(d)
+        onnx_bytes = eld.build_decoder_chunk_onnx(
+            cfg, store, 0, 1, 4, 16, "fp16", "pre_tiny_eps", rms_prescale=1.0 / 128.0, qk_norm_prescale=1.0
+        )
+        dm, hkv, hd = cfg.hidden_size, cfg.num_kv_heads, cfg.head_dim
+        feeds = {
+            "x": np.zeros((1, dm, 1, 4), dtype=np.float16),
+            "cos": np.ones((1, 1, hd // 2, 4), dtype=np.float16),
+            "sin": np.zeros((1, 1, hd // 2, 4), dtype=np.float16),
+            "mask": np.zeros((1, 1, 4, 16), dtype=np.float16),
+            "k_cache_0": np.zeros((1, hkv, 12, hd), dtype=np.float16),
+            "v_cache_0": np.zeros((1, hkv, 12, hd), dtype=np.float16),
+        }
+        sess = ort.InferenceSession(onnx_bytes, providers=["CPUExecutionProvider"])
+        for out in sess.run(None, feeds):
+            self.assertTrue(np.all(np.isfinite(out)))
+
 
 @unittest.skipIf(ort is None, "onnxruntime not installed")
 class Qwen3GraphSemanticsTest(unittest.TestCase):

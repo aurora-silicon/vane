@@ -89,7 +89,25 @@ DEFAULT_LN_PRESCALE = 1.0 / 16.0  # 2^-4: prevents FP16 (x - mean)^2 overflow up
 
 
 def _prescaled_ln_eps(eps: float, prescale: float) -> float:
-    return float(np.float16(max(eps * prescale * prescale, 2.0 ** -24)))
+    """Compute FP16-floored epsilon for scale-invariant LayerNorm pre-scaling.
+
+    Both explicit FP16 `Add` encoder LayerNorm and Vane's `LayerNormalization`
+    lowering (`lowerLayerNorm` in `Vane/Frontend/Lower.lean` and
+    `evalOnnxLayerNorm` in `Vane/Spec/OnnxGraphSem.lean`) quantize epsilon via
+    `Float16.floatToF16CanonicalZero` into `.elemUnary (.scalarAdd epsBits)`,
+    so clamping at `2^-24` prevents `epsilon < 2^-25` from underflowing to `0.0`.
+    """
+    eps_f = float(eps)
+    pre_f = float(prescale)
+    if not np.isfinite(eps_f) or eps_f <= 0.0:
+        raise ValueError(f"LayerNorm eps must be positive and finite, got {eps!r}")
+    if not np.isfinite(pre_f) or pre_f <= 0.0:
+        raise ValueError(f"LayerNorm prescale must be positive and finite, got {prescale!r}")
+    with np.errstate(over="ignore"):
+        eps_f16 = np.float16(max(eps_f * pre_f * pre_f, 2.0 ** -24))
+    if not np.isfinite(eps_f16):
+        raise ValueError(f"prescaled LayerNorm eps ({eps_f} * {pre_f}^2) overflows finite FP16")
+    return float(eps_f16)
 
 
 def resolve_hf_model_dir(model_arg: str, cache_root: Path) -> Path:

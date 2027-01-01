@@ -82,14 +82,21 @@ def _align_up(n: int, align: int = DMA_LINE_BYTES) -> int:
     return ((n + align - 1) // align) * align
 
 
+INPUT_SHAPES = [[1, 256, 256, 3]]
+OUTPUT_SHAPES = [[1, 1, 1, 1434], [1, 1, 1, 1], [1, 1]]
+
+
 def canonicalize_fp16(arr: np.ndarray, name: str) -> np.ndarray:
     """Convert array to finite little-endian FP16 with -0.0 canonicalized to +0.0."""
     import numpy as np
 
     arr_np = np.asarray(arr)
-    arr16 = np.ascontiguousarray(np.clip(arr_np, -65504.0, 65504.0), dtype="<f2")
+    if not np.all(np.isfinite(arr_np)):
+        raise ValueError(f"Tensor '{name}' contains non-finite values")
+    with np.errstate(over="ignore"):
+        arr16 = np.ascontiguousarray(arr_np, dtype="<f2")
     if not np.all(np.isfinite(arr16)):
-        raise ValueError(f"Tensor '{name}' contains non-finite values after FP16 cast")
+        raise ValueError(f"Tensor '{name}' overflows finite FP16")
     u = arr16.view(np.uint16).copy()
     u = np.where(u == 0x8000, np.uint16(0x0000), u)
     return u.view("<f2").reshape(arr16.shape)
@@ -141,12 +148,21 @@ def convert_to_opset20_fp16(src_path: Path) -> "onnx.ModelProto":
         if vi.type.tensor_type.elem_type == TensorProto.FLOAT:
             vi.type.tensor_type.elem_type = TensorProto.FLOAT16
 
-    for vi, shape in zip(m.graph.input, [[1, 256, 256, 3]]):
+    if len(m.graph.input) != len(INPUT_SHAPES):
+        raise ValueError(
+            f"Expected {len(INPUT_SHAPES)} graph input(s), got {len(m.graph.input)}"
+        )
+    if len(m.graph.output) != len(OUTPUT_SHAPES):
+        raise ValueError(
+            f"Expected {len(OUTPUT_SHAPES)} graph output(s), got {len(m.graph.output)}"
+        )
+
+    for vi, shape in zip(m.graph.input, INPUT_SHAPES):
         vi.type.tensor_type.shape.ClearField("dim")
         for d in shape:
             vi.type.tensor_type.shape.dim.add().dim_value = d
 
-    for vi, shape in zip(m.graph.output, [[1, 1, 1, 1434], [1, 1, 1, 1], [1, 1]]):
+    for vi, shape in zip(m.graph.output, OUTPUT_SHAPES):
         vi.type.tensor_type.shape.ClearField("dim")
         for d in shape:
             vi.type.tensor_type.shape.dim.add().dim_value = d

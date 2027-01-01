@@ -97,7 +97,25 @@ ANE_W_ALIGN = 32
 
 
 def _prescaled_ln_eps(eps: float, prescale: float) -> float:
-    return float(np.float16(max(eps * prescale * prescale, 2.0 ** -24)))
+    """Compute FP16-floored epsilon for scale-invariant LayerNorm pre-scaling.
+
+    Both explicit FP16 `Add` LayerNorm and Vane's `LayerNormalization` lowering
+    (`lowerLayerNorm` in `Vane/Frontend/Lower.lean` and `evalOnnxLayerNorm` in
+    `Vane/Spec/OnnxGraphSem.lean`) quantize epsilon via
+    `Float16.floatToF16CanonicalZero` into `.elemUnary (.scalarAdd epsBits)`,
+    so clamping at `2^-24` prevents `epsilon < 2^-25` from underflowing to `0.0`.
+    """
+    eps_f = float(eps)
+    pre_f = float(prescale)
+    if not np.isfinite(eps_f) or eps_f <= 0.0:
+        raise ValueError(f"LayerNorm eps must be positive and finite, got {eps!r}")
+    if not np.isfinite(pre_f) or pre_f <= 0.0:
+        raise ValueError(f"LayerNorm prescale must be positive and finite, got {prescale!r}")
+    with np.errstate(over="ignore"):
+        eps_f16 = np.float16(max(eps_f * pre_f * pre_f, 2.0 ** -24))
+    if not np.isfinite(eps_f16):
+        raise ValueError(f"prescaled LayerNorm eps ({eps_f} * {pre_f}^2) overflows finite FP16")
+    return float(eps_f16)
 
 
 def _require_shape(arr: np.ndarray, expected: Tuple[int, ...], label: str) -> None:
@@ -232,14 +250,19 @@ class _TorchZipStore:
                 raise ValueError(f"Scalar tensor '{name}' storage_offset={tref.storage_offset} out of bounds")
             raw_arr = base[tref.storage_offset : tref.storage_offset + 1].reshape(())
         else:
+            if len(tref.size) != len(tref.stride):
+                raise ValueError(
+                    f"Tensor '{name}' size/stride rank mismatch: size={tref.size}, stride={tref.stride}"
+                )
+            if any(d < 0 for d in tref.size):
+                raise ValueError(f"Tensor '{name}' has negative dimension in shape {tref.size}")
+            if any(s < 0 for s in tref.stride):
+                raise ValueError(f"Tensor '{name}' has unsupported negative stride {tref.stride}")
+            if any(d == 0 for d in tref.size):
+                return np.empty(tref.size, dtype=np.float32)
             # Verify maximum accessed element index is within storage bounds
             max_idx = tref.storage_offset
             for d, s in zip(tref.size, tref.stride):
-                if d == 0:
-                    max_idx = tref.storage_offset
-                    break
-                if s < 0:
-                    raise ValueError(f"Tensor '{name}' has unsupported negative stride {tref.stride}")
                 max_idx += (d - 1) * s
             if max_idx >= total_elems:
                 raise ValueError(
@@ -284,6 +307,40 @@ def _parse_simple_yaml_scalar(val: str) -> Any:
         return s
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted YAML `#` comment while preserving `#` inside single/double quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 1  # YAML escaped single quote ''
+                else:
+                    in_single = False
+        else:
+            if ch in ('"', "'") and (i == 0 or line[i - 1].isspace() or line[i - 1] in "[:,{"):
+                if ch == '"':
+                    in_double = True
+                else:
+                    in_single = True
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i]
+        i += 1
+    return line
+
+
 def _parse_nemo_yaml(text: str) -> Dict[str, Any]:
     """Minimal indentation-based YAML reader for NeMo `model_config.yaml` (zero PyYAML)."""
     root: Dict[str, Any] = {}
@@ -292,10 +349,10 @@ def _parse_nemo_yaml(text: str) -> Dict[str, Any]:
     lines = text.splitlines()
     i = 0
     while i < len(lines):
-        raw = lines[i]
+        raw = _strip_yaml_comment(lines[i])
         i += 1
         stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
         indent = len(raw) - len(raw.lstrip(" "))
         is_list_item = stripped.startswith("- ")
@@ -320,9 +377,10 @@ def _parse_nemo_yaml(text: str) -> Dict[str, Any]:
             j = i
             next_is_list = False
             while j < len(lines):
-                ns = lines[j].strip()
-                if ns and not ns.startswith("#"):
-                    next_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+                ns_raw = _strip_yaml_comment(lines[j])
+                ns = ns_raw.strip()
+                if ns:
+                    next_indent = len(ns_raw) - len(ns_raw.lstrip(" "))
                     if next_indent > indent and ns.startswith("- "):
                         next_is_list = True
                     elif next_indent == indent and ns.startswith("- "):

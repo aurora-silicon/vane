@@ -85,8 +85,28 @@ QUANT_CHOICES = ("int4", "pal4", "int8", "pal8", "fp16")
 
 
 def _prescaled_rms_eps(rms_norm_eps: float, rms_prescale: float) -> float:
-    """Compute FP16-clamped epsilon for scale-invariant RMSNorm pre-scaling."""
-    return float(np.float16(max(rms_norm_eps * rms_prescale * rms_prescale, 2.0 ** -24)))
+    """Compute FP16-floored epsilon for scale-invariant RMSNorm pre-scaling.
+
+    Both the explicit FP16 `Add` prefill path (`w_len > 1`) and Vane's
+    `RMSNormalization` lowering (`lowerRmsNorm` in `Vane/Frontend/Lower.lean`
+    and `evalOnnxRmsNorm` in `Vane/Spec/OnnxGraphSem.lean`) quantize epsilon
+    to IEEE-754 binary16 via `Float16.floatToF16CanonicalZero` into
+    `.elemUnary (.scalarAdd epsBits)`. Clamping at the smallest positive FP16
+    subnormal (`2^-24`) prevents `epsilon < 2^-25` from underflowing to `0.0`.
+    """
+    eps = float(rms_norm_eps)
+    prescale = float(rms_prescale)
+    if not np.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"rms_norm_eps must be positive and finite, got {rms_norm_eps!r}")
+    if not np.isfinite(prescale) or prescale <= 0.0:
+        raise ValueError(f"rms_prescale must be positive and finite, got {rms_prescale!r}")
+    with np.errstate(over="ignore"):
+        eps_f16 = np.float16(max(eps * prescale * prescale, 2.0 ** -24))
+    if not np.isfinite(eps_f16):
+        raise ValueError(
+            f"prescaled rms_norm_eps ({eps} * {prescale}^2) overflows finite FP16"
+        )
+    return float(eps_f16)
 
 
 DEFAULT_QK_NORM_PRESCALE = 0.25
@@ -297,6 +317,8 @@ def load_decoder_config(model_dir: Path) -> DecoderConfig:
         raise ValueError(f"head_dim must be a positive even integer, got {head_dim}")
     vocab_size = int(cfg["vocab_size"])
     rms_norm_eps = float(cfg.get("rms_norm_eps", 1e-5))
+    if not np.isfinite(rms_norm_eps) or rms_norm_eps <= 0.0:
+        raise ValueError(f"rms_norm_eps must be positive and finite, got {rms_norm_eps!r}")
     rope_theta = _parse_rope_theta(cfg)
 
     eos_ids: List[int] = []
@@ -492,8 +514,9 @@ def build_decoder_chunk_onnx(
     p_len = ctx_len - w_len
 
     use_prescale = rms_prescale != 1.0 and (layer_start + layer_count - 1) >= 1
+    eps_unscaled = _prescaled_rms_eps(cfg.rms_norm_eps, 1.0)
     eps_prescaled = _prescaled_rms_eps(cfg.rms_norm_eps, rms_prescale)
-    qk_eps = _prescaled_rms_eps(cfg.rms_norm_eps, qk_norm_prescale) if qk_norm_prescale != 1.0 else cfg.rms_norm_eps
+    qk_eps = _prescaled_rms_eps(cfg.rms_norm_eps, qk_norm_prescale)
 
     inits: List[Tuple[str, np.ndarray]] = [
         ("attn_scale", canonicalize_fp16(np.array([head_dim ** -0.5], dtype="<f2"), "attn_scale")),
@@ -501,7 +524,7 @@ def build_decoder_chunk_onnx(
     if use_prescale:
         inits.append(("rms_alpha", canonicalize_fp16(np.array([rms_prescale], dtype="<f2"), "rms_alpha")))
     if w_len > 1:
-        inits.append(("rms_eps", canonicalize_fp16(np.array([cfg.rms_norm_eps], dtype="<f2"), "rms_eps")))
+        inits.append(("rms_eps", canonicalize_fp16(np.array([eps_unscaled], dtype="<f2"), "rms_eps")))
         if use_prescale:
             inits.append(("rms_eps_s", canonicalize_fp16(np.array([eps_prescaled], dtype="<f2"), "rms_eps_s")))
     extra: List[bytes] = [
@@ -549,7 +572,7 @@ def build_decoder_chunk_onnx(
         if prescale:
             rms_in = f"{pfx}_xs"
             nodes.append(_pb_node("Mul", f"{pfx}_pre", [inp, "rms_alpha"], [rms_in]))
-        eps_val = eps_prescaled if prescale else cfg.rms_norm_eps
+        eps_val = eps_prescaled if prescale else eps_unscaled
         eps_nm = "rms_eps_s" if prescale else "rms_eps"
         if w_len == 1:
             # For W=1 ([1, D, 1, 1]), opset-23 RMSNormalization(axis=1) reduces
@@ -793,12 +816,11 @@ def build_final_norm_onnx(
     inits: List[Tuple[str, np.ndarray]] = [("norm_sc", canonicalize_fp16(norm_w.reshape(d_model, 1, 1), "norm_sc"))]
     nodes: List[bytes] = []
     rms_in = "x"
-    eps_val = cfg.rms_norm_eps
+    eps_val = _prescaled_rms_eps(cfg.rms_norm_eps, rms_prescale)
     if rms_prescale != 1.0:
         inits.append(("rms_alpha", canonicalize_fp16(np.array([rms_prescale], dtype="<f2"), "rms_alpha")))
         nodes.append(_pb_node("Mul", "fn_pre", ["x", "rms_alpha"], ["x_s"]))
         rms_in = "x_s"
-        eps_val = _prescaled_rms_eps(cfg.rms_norm_eps, rms_prescale)
     nodes.append(
         _pb_node(
             "RMSNormalization",
