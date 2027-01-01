@@ -10,7 +10,7 @@ public section
 
 Shared proof infrastructure factored out of `ServerDecode`, `ServerStepComb`, `SpatialServerDecode`,
 and `LlmStepRules`:
-1. Generic 9-chunk list splitting and indexed lookup lemmas (`list_split9`, `list_append9_getElem`).
+1. Generic 9-chunk list splitting (`list_split9`).
 2. `VaneServerStepReachesTrace` combinators (`reaches_refl`, `reaches_mono`, `with_state`,
    `stepEff_det_cpu`, `reaches_det_cpu`, `stepEff_svc_iff`, `reaches_svc`).
 3. Frozen-code fetch preservation (`fetchMem_eq_of_frozen_bytes`, `frozen_of_keepsFrozen`,
@@ -55,98 +55,6 @@ theorem list_split9 {α : Type} (l : List α) :
   have h2 : (l.drop 40).take 40 ++ l.drop 80 = l.drop 40 := by
     simpa [List.drop_drop] using List.take_append_drop 40 (l.drop 40)
   rw [h8, h7, h6, h5, h4, h3, h2, List.take_append_drop]
-
-private theorem list_getElem_eq_getD {α : Type} (l : List α) (i : Nat) (hi : i < l.length) (d : α) :
-    l[i]'hi = l[i]?.getD d := by
-  rw [List.getElem?_eq_getElem hi]; rfl
-
-theorem list_append9_getElem {α : Type} (d : α) (c0 c1 c2 c3 c4 c5 c6 c7 c8 : List α)
-    (n0 n1 n2 n3 n4 n5 n6 n7 n8 : Nat)
-    (h0 : c0.length = n0) (h1 : c1.length = n1) (h2 : c2.length = n2) (h3 : c3.length = n3)
-    (h4 : c4.length = n4) (h5 : c5.length = n5) (h6 : c6.length = n6) (h7 : c7.length = n7)
-    (_h8 : c8.length = n8) (idx : Nat)
-    (h : idx < (c0 ++ c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c8).length) :
-    (c0 ++ c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ c7 ++ c8)[idx]'h =
-      if idx < n0 then c0[idx]?.getD d
-      else if idx < n0 + n1 then c1[idx - n0]?.getD d
-      else if idx < n0 + n1 + n2 then c2[idx - (n0 + n1)]?.getD d
-      else if idx < n0 + n1 + n2 + n3 then c3[idx - (n0 + n1 + n2)]?.getD d
-      else if idx < n0 + n1 + n2 + n3 + n4 then c4[idx - (n0 + n1 + n2 + n3)]?.getD d
-      else if idx < n0 + n1 + n2 + n3 + n4 + n5 then c5[idx - (n0 + n1 + n2 + n3 + n4)]?.getD d
-      else if idx < n0 + n1 + n2 + n3 + n4 + n5 + n6 then c6[idx - (n0 + n1 + n2 + n3 + n4 + n5)]?.getD d
-      else if idx < n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7 then c7[idx - (n0 + n1 + n2 + n3 + n4 + n5 + n6)]?.getD d
-      else c8[idx - (n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7)]?.getD d := by
-  by_cases b0 : idx < n0
-  · simp only [b0, ↓reduceIte]
-    rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-        List.getElem_append_left (by simp [h0, h1, h2]; omega),
-        List.getElem_append_left (by simp [h0, h1]; omega),
-        List.getElem_append_left (by omega), list_getElem_eq_getD (d := d)]
-  · by_cases b1 : idx < n0 + n1
-    · simp only [b0, b1, ↓reduceIte]
-      rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-          List.getElem_append_left (by simp [h0, h1, h2]; omega),
-          List.getElem_append_left (by simp [h0, h1]; omega),
-          List.getElem_append_right (by omega)]
-      simp only [h0]; exact list_getElem_eq_getD c1 (idx - n0) (by omega) d
-    · by_cases b2 : idx < n0 + n1 + n2
-      · simp only [b0, b1, b2, ↓reduceIte]
-        rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-            List.getElem_append_left (by simp [h0, h1, h2]; omega),
-            List.getElem_append_right (by simp [h0, h1]; omega)]
-        simp only [List.length_append, h0, h1]; exact list_getElem_eq_getD c2 (idx - (n0 + n1)) (by omega) d
-      · by_cases b3 : idx < n0 + n1 + n2 + n3
-        · simp only [b0, b1, b2, b3, ↓reduceIte]
-          rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-              List.getElem_append_left (by simp [h0, h1, h2, h3]; omega),
-              List.getElem_append_right (by simp [h0, h1, h2]; omega)]
-          simp only [List.length_append, h0, h1, h2]; exact list_getElem_eq_getD c3 (idx - (n0 + n1 + n2)) (by omega) d
-        · by_cases b4 : idx < n0 + n1 + n2 + n3 + n4
-          · simp only [b0, b1, b2, b3, b4, ↓reduceIte]
-            rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-                List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-                List.getElem_append_left (by simp [h0, h1, h2, h3, h4]; omega),
-                List.getElem_append_right (by simp [h0, h1, h2, h3]; omega)]
-            simp only [List.length_append, h0, h1, h2, h3]; exact list_getElem_eq_getD c4 (idx - (n0 + n1 + n2 + n3)) (by omega) d
-          · by_cases b5 : idx < n0 + n1 + n2 + n3 + n4 + n5
-            · simp only [b0, b1, b2, b3, b4, b5, ↓reduceIte]
-              rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                  List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-                  List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5]; omega),
-                  List.getElem_append_right (by simp [h0, h1, h2, h3, h4]; omega)]
-              simp only [List.length_append, h0, h1, h2, h3, h4]; exact list_getElem_eq_getD c5 (idx - (n0 + n1 + n2 + n3 + n4)) (by omega) d
-            · by_cases b6 : idx < n0 + n1 + n2 + n3 + n4 + n5 + n6
-              · simp only [b0, b1, b2, b3, b4, b5, b6, ↓reduceIte]
-                rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                    List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6]; omega),
-                    List.getElem_append_right (by simp [h0, h1, h2, h3, h4, h5]; omega)]
-                simp only [List.length_append, h0, h1, h2, h3, h4, h5]; exact list_getElem_eq_getD c6 (idx - (n0 + n1 + n2 + n3 + n4 + n5)) (by omega) d
-              · by_cases b7 : idx < n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7
-                · simp only [b0, b1, b2, b3, b4, b5, b6, b7, ↓reduceIte]
-                  rw [List.getElem_append_left (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega),
-                      List.getElem_append_right (by simp [h0, h1, h2, h3, h4, h5, h6]; omega)]
-                  simp only [List.length_append, h0, h1, h2, h3, h4, h5, h6]; exact list_getElem_eq_getD c7 (idx - (n0 + n1 + n2 + n3 + n4 + n5 + n6)) (by omega) d
-                · simp only [b0, b1, b2, b3, b4, b5, b6, b7, ↓reduceIte]
-                  rw [List.getElem_append_right (by simp [h0, h1, h2, h3, h4, h5, h6, h7]; omega)]
-                  simp only [List.length_append, h0, h1, h2, h3, h4, h5, h6, h7]
-                  exact list_getElem_eq_getD c8 (idx - (n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7))
-                    (by simp [List.length_append, h0, h1, h2, h3, h4, h5, h6, h7] at h; omega) d
 
 -- ============================================================================
 -- 2. `VaneServerStepReachesTrace` Core Combinators & `ProcessRunsTo` Bridge

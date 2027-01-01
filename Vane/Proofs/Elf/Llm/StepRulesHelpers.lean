@@ -1,6 +1,7 @@
 module
 
 public import Vane.Elf.LlmServerEmit
+public import Vane.Proofs.Elf.Core.CodeTree
 import all Vane.Elf.LlmServerEmit
 import all Vane.Elf.LlmServerAsm
 import Vane.Proofs.Elf.Core.StepRules
@@ -25,6 +26,7 @@ open Vane.Spec
 open Vane.Spec.Drivers.AneH17
 open Vane.Spec.VaneMachine
 open Vane.Proofs.Elf.StepRules
+open Vane.Proofs.Elf.Core.CodeTree
 
 @[expose]
 def iterDrop {α : Type} (sz : Nat) : Nat → List α → List α
@@ -188,12 +190,33 @@ def resolvedLlmStartChunkLit : Nat → List AsmInstr
   | 24 => [Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x00#5 0x13#5 0x030#12, Vane.Elf.AArch64.AsmInstr.cmpReg64 0x10#5 0x00#5, Vane.Elf.AArch64.AsmInstr.bCond (Vane.Elf.AArch64.AsmCond.hs) 0x00020#19, Vane.Elf.AArch64.AsmInstr.movReg64 0x00#5 0x11#5, Vane.Elf.AArch64.AsmInstr.bl 0x3fffe73#26, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x00#5 0x11#5 0x004#12, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x01#5 0x13#5 0x02c#12, Vane.Elf.AArch64.AsmInstr.bl 0x3fffe1c#26, Vane.Elf.AArch64.AsmInstr.cbnz64 0x00#5 0x00010#19, Vane.Elf.AArch64.AsmInstr.movReg64 0x0f#5 0x01#5, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x00#5 0x13#5 0x022#12, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x01#5 0x11#5 0x006#12, Vane.Elf.AArch64.AsmInstr.addRegLsl64 0x01#5 0x01#5 0x01#5 0x00#6, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x02#5 0x13#5 0x029#12, Vane.Elf.AArch64.AsmInstr.mul64 0x01#5 0x01#5 0x02#5, Vane.Elf.AArch64.AsmInstr.bl 0x3fffe14#26, Vane.Elf.AArch64.AsmInstr.cbnz64 0x00#5 0x0000d#19, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x00#5 0x11#5 0x005#12, Vane.Elf.AArch64.AsmInstr.ldr64Imm 0x01#5 0x11#5 0x006#12, Vane.Elf.AArch64.AsmInstr.movReg64 0x02#5 0x12#5, Vane.Elf.AArch64.AsmInstr.bl 0x3ffff69#26, Vane.Elf.AArch64.AsmInstr.addImm64 0x10#5 0x10#5 0x001#12, Vane.Elf.AArch64.AsmInstr.addImm64 0x11#5 0x11#5 0x040#12, Vane.Elf.AArch64.AsmInstr.b 0x3ffffe9#26, Vane.Elf.AArch64.AsmInstr.movReg64 0x02#5 0x01#5, Vane.Elf.AArch64.AsmInstr.movReg64 0x01#5 0x10#5, Vane.Elf.AArch64.AsmInstr.movz64 0x00#5 0x0001#16 0x0#2, Vane.Elf.AArch64.AsmInstr.movReg64 0x1e#5 0x1b#5, Vane.Elf.AArch64.AsmInstr.ret, Vane.Elf.AArch64.AsmInstr.addRegLsl64 0x02#5 0x0f#5 0x01#5 0x00#6, Vane.Elf.AArch64.AsmInstr.movReg64 0x01#5 0x10#5, Vane.Elf.AArch64.AsmInstr.movz64 0x00#5 0x0001#16 0x0#2, Vane.Elf.AArch64.AsmInstr.movReg64 0x1e#5 0x1b#5, Vane.Elf.AArch64.AsmInstr.ret, Vane.Elf.AArch64.AsmInstr.movz64 0x00#5 0x0000#16 0x0#2, Vane.Elf.AArch64.AsmInstr.movReg64 0x1e#5 0x1b#5, Vane.Elf.AArch64.AsmInstr.ret]
   | _ => []
 
-@[expose]
-def lookupLlmMeta : List (Nat × Nat × Nat) → Nat → AsmInstr
-  | [], _ => .svc0
-  | (k, _, len) :: rest, idx =>
-    if idx < len then (resolvedLlmStartChunkLit k)[idx]?.getD .svc0
-    else lookupLlmMeta rest (idx - len)
+/-- Balanced depth-5 binary `CodeTree` over all 25 pre-resolved chunks of `llmServerStartInstrs`
+    (`1,103` instructions), giving `O(log 25)` lookup instead of a 25-step linear scan. -/
+@[expose] def llmCodeTree : CodeTree :=
+  .branch 550
+    (.branch 286
+      (.branch 145
+        (.branch 49 (.chunk (resolvedLlmStartChunkLit 0))
+          (.branch 48 (.chunk (resolvedLlmStartChunkLit 1)) (.chunk (resolvedLlmStartChunkLit 2))))
+        (.branch 48 (.chunk (resolvedLlmStartChunkLit 3))
+          (.branch 47 (.chunk (resolvedLlmStartChunkLit 4)) (.chunk (resolvedLlmStartChunkLit 5)))))
+      (.branch 136
+        (.branch 45 (.chunk (resolvedLlmStartChunkLit 6))
+          (.branch 46 (.chunk (resolvedLlmStartChunkLit 7)) (.chunk (resolvedLlmStartChunkLit 8))))
+        (.branch 47 (.chunk (resolvedLlmStartChunkLit 9))
+          (.branch 41 (.chunk (resolvedLlmStartChunkLit 10)) (.chunk (resolvedLlmStartChunkLit 11))))))
+    (.branch 254
+      (.branch 125
+        (.branch 42 (.chunk (resolvedLlmStartChunkLit 12))
+          (.branch 43 (.chunk (resolvedLlmStartChunkLit 13)) (.chunk (resolvedLlmStartChunkLit 14))))
+        (.branch 40 (.chunk (resolvedLlmStartChunkLit 15))
+          (.branch 44 (.chunk (resolvedLlmStartChunkLit 16)) (.chunk (resolvedLlmStartChunkLit 17)))))
+      (.branch 130
+        (.branch 44 (.chunk (resolvedLlmStartChunkLit 18))
+          (.branch 45 (.chunk (resolvedLlmStartChunkLit 19)) (.chunk (resolvedLlmStartChunkLit 20))))
+        (.branch 88
+          (.branch 44 (.chunk (resolvedLlmStartChunkLit 21)) (.chunk (resolvedLlmStartChunkLit 22)))
+          (.branch 44 (.chunk (resolvedLlmStartChunkLit 23)) (.chunk (resolvedLlmStartChunkLit 24))))))
 
 theorem fetchMem_eq_of_frozen_bytes {m m' : Arm64.Memory} {addr : BitVec 64}
     (hk : m.KeepsFrozen m')

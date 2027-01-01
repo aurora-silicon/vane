@@ -27,6 +27,7 @@ open Vane.Proofs.Elf.ServerInv
 open Vane.Proofs.Elf.LlmLeafLoops
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.LlmStepRules
+open Vane.Proofs.Elf.Core.BlockStepper
 open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.Core.VaneSep
 
@@ -108,67 +109,64 @@ private theorem pack_rope_dec_loop_spec {target : TaskStream.Target} {done : Van
       read16_eq_of_read8 fun k hk => hout1 _ fun b hb => by
         simpa [Nat.mul_zero, Nat.zero_add] using (hDisjSrc 0 (Nat.zero_lt_succ _) k hk 0 (Nat.zero_lt_succ _) b hb).2.2.1
     refine ls_cbz_false 828 .x4 0x2c#64 hrun hpc hcode (hx4 ▸ bv64_ofNat_succ_ne_zero (by omega)) ?_
-    refine ls_ldrh 829 .x12 .x6 0#64 cosSrc uc hrun rfl hcode (by rw [setPC_readReg64, hx6, BitVec.add_zero]) hcrCSp.1 rfl ?_
-    refine ls_strh 830 .x12 .x10 0#64 cosDst uc hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, hx10, BitVec.add_zero])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg, bv16_trunc_zext]) hcwC0 ?_
-    refine ls_ldrh 831 .x12 .x7 0#64 sinSrc us hrun rfl hcode1
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx7, BitVec.add_zero])
-      (hf1.canRead hcrSSp.1) hSinRead ?_
-    refine ls_strh 832 .x12 .x11 0#64 sinDst us hrun rfl hcode1
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx11, BitVec.add_zero])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg, bv16_trunc_zext])
-      (hf1.canWrite hcwS0) ?_
-    refine ls_addImm 833 .x6 .x6 2#12 false (cosSrc + 2#64) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx6, Bool.false_eq_true, ↓reduceIte]; rfl) ?_
-    refine ls_addImm 834 .x7 .x7 2#12 false (sinSrc + 2#64) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx7, Bool.false_eq_true, ↓reduceIte]; rfl) ?_
-    refine ls_addImm 835 .x10 .x10 64#12 false (cosDst + 64#64) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx10, Bool.false_eq_true, ↓reduceIte]; rfl) ?_
-    refine ls_addImm 836 .x11 .x11 64#12 false (sinDst + 64#64) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx11, Bool.false_eq_true, ↓reduceIte]; rfl) ?_
-    refine ls_subImm 837 .x4 .x4 1#12 false (BitVec.ofNat 64 rem') hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx4, Bool.false_eq_true, ↓reduceIte]
-          exact bv64_sub_one_ofNat (by omega)) ?_
-    refine ls_b 838 828 0xffffffffffffffd8#64 hrun rfl hcode2 ?_
-    apply srv_with_state; intro s1 hs1
-    have h1_mem : s1.cpu.mem = (s.cpu.mem.write16 cosDst uc).write16 sinDst us := by rw [hs1]; rfl
+    refine ls_block 829 9 hrun rfl hcode (by
+      have h0 := hcrCSp.1; rw [← BitVec.add_zero cosSrc, ← hx6] at h0
+      have h1 := hcwC0; rw [← BitVec.add_zero cosDst, ← hx10] at h1
+      have h2 : (s.cpu.mem.write16 (s.cpu.readReg64 .x10 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x6 + 0#64)).zeroExtend 64 |>.truncate 16)).canRead (s.cpu.readReg64 .x7 + 0#64) 2 = true := by
+        rw [hx10, hx6, hx7, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero, bv16_trunc_zext]; exact hf1.canRead hcrSSp.1
+      have h3 : (s.cpu.mem.write16 (s.cpu.readReg64 .x10 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x6 + 0#64)).zeroExtend 64 |>.truncate 16)).canWrite (s.cpu.readReg64 .x11 + 0#64) 2 = true := by
+        rw [hx10, hx6, hx11, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero, bv16_trunc_zext]; exact hf1.canWrite hcwS0
+      exact ⟨h0, h1, h2, h3, trivial⟩) ?_
+    intro s1b h1brun h1bpc h1bmem _ _ h1bos h1bdev h1breg h1bpres
+    have h1b_mem : s1b.cpu.mem = (s.cpu.mem.write16 cosDst uc).write16 sinDst us := by
+      have hm : s1b.cpu.mem =
+        (s.cpu.mem.write16 (s.cpu.readReg64 .x10 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x6 + 0#64)).zeroExtend 64 |>.truncate 16)).write16
+          (s.cpu.readReg64 .x11 + 0#64)
+          (((s.cpu.mem.write16 (s.cpu.readReg64 .x10 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x6 + 0#64)).zeroExtend 64 |>.truncate 16)).read16 (s.cpu.readReg64 .x7 + 0#64)).zeroExtend 64 |>.truncate 16) := h1bmem
+      rw [hm, hx10, hx6, hx11, hx7, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero,
+          bv16_trunc_zext, bv16_trunc_zext]; exact congrArg (fun v => (s.cpu.mem.write16 cosDst uc).write16 sinDst v) hSinRead
+    refine ls_b 838 828 0xffffffffffffffd8#64 h1brun h1bpc (h1b_mem ▸ hcode2) ?_
     have hSh64 := fun p j b => bv64_stride_shift_mul p 64 j b
     have hSh2 := fun p i k => bv64_stride_shift_mul p 2 i k
-    refine ih (s := s1) (cosSrc := cosSrc + 2#64) (sinSrc := sinSrc + 2#64)
+    refine ih (cosSrc := cosSrc + 2#64) (sinSrc := sinSrc + 2#64)
       (cosDst := cosDst + 64#64) (sinDst := sinDst + 64#64) (retPc := retPc) (by omega)
       (fun i hi k hk j hj b hb => by
         rw [hSh64, hSh64]; exact hDisjCS (i + 1) (Nat.succ_lt_succ hi) k hk (j + 1) (Nat.succ_lt_succ hj) b hb)
       (fun i hi k hk j hj b hb => by
         rw [hSh2, hSh2, hSh64, hSh64]
         exact hDisjSrc (i + 1) (Nat.succ_lt_succ hi) k hk (j + 1) (Nat.succ_lt_succ hj) b hb)
-      (hs1 ▸ hrun) (by rw [hs1]; rfl) (h1_mem ▸ hcode2)
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx29])
-      (h1_mem ▸ hf12.canRead hcrCSp.2) (h1_mem ▸ hf12.canRead hcrSSp.2)
-      (h1_mem ▸ hf12.canWrite hcwC1.2) (h1_mem ▸ hf12.canWrite hcwS1.2) ?_
+      h1brun rfl (h1b_mem ▸ hcode2)
+      (by have h4 : s1b.cpu.readReg64 .x4 = s.cpu.readReg64 .x4 - 1#64 := h1breg 4#5
+          rw [setPC_readReg64, h4, hx4]; exact bv64_sub_one_ofNat (by omega))
+      (by have h6 : s1b.cpu.readReg64 .x6 = s.cpu.readReg64 .x6 + 2#64 := h1breg 6#5
+          rw [setPC_readReg64, h6, hx6])
+      (by have h7 : s1b.cpu.readReg64 .x7 = s.cpu.readReg64 .x7 + 2#64 := h1breg 7#5
+          rw [setPC_readReg64, h7, hx7])
+      (by have h10 : s1b.cpu.readReg64 .x10 = s.cpu.readReg64 .x10 + 64#64 := h1breg 10#5
+          rw [setPC_readReg64, h10, hx10])
+      (by have h11 : s1b.cpu.readReg64 .x11 = s.cpu.readReg64 .x11 + 64#64 := h1breg 11#5
+          rw [setPC_readReg64, h11, hx11])
+      (by rw [setPC_readReg64, h1bpres 29#5 rfl]; exact hx29)
+      (h1b_mem ▸ hf12.canRead hcrCSp.2) (h1b_mem ▸ hf12.canRead hcrSSp.2)
+      (h1b_mem ▸ hf12.canWrite hcwC1.2) (h1b_mem ▸ hf12.canWrite hcwS1.2) ?_
     intro s' hrun' hpc' hf' hvals' hout' hos' hdev' hreg'
-    refine hcont s' hrun' hpc' (hf12.trans (h1_mem ▸ hf')) ?_ ?_
-      (hos'.trans (by rw [hs1]; rfl)) (hdev'.trans (by rw [hs1])) ?_
+    simp only [setPC_mem, h1b_mem] at hf' hvals' hout'
+    refine hcont s' hrun' hpc' (hf12.trans hf') ?_ ?_ (hos'.trans h1bos) (hdev'.trans h1bdev) ?_
     · intro j hj
       cases j with
       | zero =>
         simp only [Nat.mul_zero, BitVec.add_zero]
         constructor
-        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := s1.cpu.mem) fun k hk =>
+        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := (s.cpu.mem.write16 cosDst uc).write16 sinDst us) fun k hk =>
             hout' _ (fun i hi b hb => by rw [hSh64]; exact bv64_add_ne_of_lt (by omega) (by omega) (by omega))
               (fun i hi b hb => by rw [hSh64]; simpa [Nat.mul_zero, Nat.zero_add] using hDisjCS 0 (Nat.zero_lt_succ _) k hk (i + 1) (Nat.succ_lt_succ hi) b hb),
-            h1_mem, read16_eq_of_read8 fun k hk => hout2 _ fun b hb => by
+            read16_eq_of_read8 fun k hk => hout2 _ fun b hb => by
               simpa [Nat.mul_zero, Nat.zero_add] using hDisjCS 0 (Nat.zero_lt_succ _) k hk 0 (Nat.zero_lt_succ _) b hb,
             hrc1]
-        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := s1.cpu.mem) fun k hk =>
+        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := (s.cpu.mem.write16 cosDst uc).write16 sinDst us) fun k hk =>
             hout' _ (fun i hi b hb => by rw [hSh64]; simpa [Nat.mul_zero, Nat.zero_add] using (hDisjCS (i + 1) (Nat.succ_lt_succ hi) b hb 0 (Nat.zero_lt_succ _) k hk).symm)
               (fun i hi b hb => by rw [hSh64]; exact bv64_add_ne_of_lt (by omega) (by omega) (by omega)),
-            h1_mem, hrs2]
+            hrs2]
       | succ j' =>
         rcases hvals' j' (Nat.lt_of_succ_lt_succ hj) with ⟨hvC, hvS⟩
         have hcD := by simpa [Nat.add_zero] using (hSh64 cosDst j' 0).symm
@@ -176,25 +174,24 @@ private theorem pack_rope_dec_loop_spec {target : TaskStream.Target} {done : Van
         have hcS := by simpa [Nat.add_zero] using (hSh2 cosSrc j' 0).symm
         have hsS := by simpa [Nat.add_zero] using (hSh2 sinSrc j' 0).symm
         constructor
-        · rw [hcD, hvC, ← hcS, h1_mem]
+        · rw [hcD, hvC, ← hcS]
           exact read16_eq_of_read8 fun k hk => by
             rw [bv64_add_ofNat_eq,
                 hout2 _ fun b hb => by simpa [Nat.mul_zero, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).2.1,
                 hout1 _ fun b hb => by simpa [Nat.mul_zero, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).1]
-        · rw [hsD, hvS, ← hsS, h1_mem]
+        · rw [hsD, hvS, ← hsS]
           exact read16_eq_of_read8 fun k hk => by
             rw [bv64_add_ofNat_eq,
                 hout2 _ fun b hb => by simpa [Nat.mul_zero, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).2.2.2,
                 hout1 _ fun b hb => by simpa [Nat.mul_zero, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).2.2.1]
     · intro a haC haS
       rw [hout' a (fun j hj k hk => by rw [hSh64]; exact haC (j + 1) (Nat.succ_lt_succ hj) k hk)
-            (fun j hj k hk => by rw [hSh64]; exact haS (j + 1) (Nat.succ_lt_succ hj) k hk), h1_mem,
+            (fun j hj k hk => by rw [hSh64]; exact haS (j + 1) (Nat.succ_lt_succ hj) k hk),
           hout2 a fun b hb => by simpa [Nat.mul_zero, Nat.zero_add] using haS 0 (Nat.zero_lt_succ _) b hb,
           hout1 a fun b hb => by simpa [Nat.mul_zero, Nat.zero_add] using haC 0 (Nat.zero_lt_succ _) b hb]
     · intro r hr1 hr2
-      rw [hreg' r hr1 hr2, hs1]
-      simp (discharger := decide) only [setPC_readReg64, setMem_readReg64,
-        readReg64_writeReg64_callee (hlo := hr1) (hhi := hr2)]
+      rw [hreg' r hr1 hr2, setPC_readReg64, h1bpres r (blockDoesNotWrite_of_callee hr1 hr2 rfl)]
+      rfl
 
 /-- Exact specification of `fn_pack_rope_decode` (`pcAt 809`): zeroes `64 * halfHeadDim` bytes
     in both `cosScratch` and `sinScratch`, then scatters `halfHeadDim` halfwords for `pos` at 64 B stride. -/
@@ -310,36 +307,11 @@ theorem fn_pack_rope_decode_spec {target : TaskStream.Target} {done : VaneState 
   have h2_x29 : s2.cpu.readReg64 (.gpr 29#5) = retPc := by
     rw [h2_reg 29#5 rfl, h1_reg 29#5 rfl]
     simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg]
-  refine ls_ldr64 817 .x4 (.gpr 19#5) 0xc0#64 (cfgPtr + 0xc0#64) (BitVec.ofNat 64 halfHeadDim)
-    hrun2 hpc2 hcode2 (by rw [h2_x19]) hHhd2.1 hHhd2.2.1 ?_
-  refine ls_mul 818 .x5 .x3 .x4 (BitVec.ofNat 64 (pos * halfHeadDim)) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, h2_x3]; exact bv64_mul_ofNat (by omega)) ?_
-  refine ls_addRegLsl 819 .x5 .x5 .x5 0 (BitVec.ofNat 64 byteOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg,
-          Nat.zero_mod, BitVec.shiftLeft_zero, byteOff, bv64_add_self_ofNat]) ?_
-  refine ls_ldr64 820 .x6 (.gpr 19#5) 0xd8#64 (cfgPtr + 0xd8#64) (BitVec.ofNat 64 cosRelOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hCosOff2.1 hCosOff2.2.1 ?_
-  refine ls_addRegLsl 821 .x6 .x6 (.gpr 22#5) 0 (weightsBase + BitVec.ofNat 64 cosRelOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, h2_x22, Nat.zero_mod, BitVec.shiftLeft_zero, BitVec.add_comm]) ?_
-  refine ls_addRegLsl 822 .x6 .x6 .x5 0 cosSrc hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, Nat.zero_mod, BitVec.shiftLeft_zero, cosSrc]) ?_
-  refine ls_ldr64 823 .x7 (.gpr 19#5) 0xe0#64 (cfgPtr + 0xe0#64) (BitVec.ofNat 64 sinRelOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hSinOff2.1 hSinOff2.2.1 ?_
-  refine ls_addRegLsl 824 .x7 .x7 (.gpr 22#5) 0 (weightsBase + BitVec.ofNat 64 sinRelOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, h2_x22, Nat.zero_mod, BitVec.shiftLeft_zero, BitVec.add_comm]) ?_
-  refine ls_addRegLsl 825 .x7 .x7 .x5 0 sinSrc hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, Nat.zero_mod, BitVec.shiftLeft_zero, sinSrc]) ?_
-  refine ls_ldr64 826 .x10 (.gpr 19#5) 0xf8#64 (cfgPtr + 0xf8#64) cosScratch hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hCosDst2.1 hCosDst2.2.1 ?_
-  refine ls_ldr64 827 .x11 (.gpr 19#5) 0x100#64 (cfgPtr + 0x100#64) sinScratch hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hSinDst2.1 hSinDst2.2.1 ?_
-  apply srv_with_state; intro s3 hs3
-  have h3_mem : s3.cpu.mem = s2.cpu.mem := by rw [hs3]; rfl
+  have hHhd2' := hHhd2; have hCosOff2' := hCosOff2; have hSinOff2' := hSinOff2
+  have hCosDst2' := hCosDst2; have hSinDst2' := hSinDst2
+  rw [← h2_x19] at hHhd2' hCosOff2' hSinOff2' hCosDst2' hSinDst2'
+  refine ls_block_ro 817 11 hrun2 hpc2 hcode2 ⟨hHhd2'.1, hCosOff2'.1, hSinOff2'.1, hCosDst2'.1, hSinDst2'.1, trivial⟩ ?_
+  intro s3 h3run h3pc h3mem _ h3os h3dev h3reg h3pres
   refine pack_rope_dec_loop_spec halfHeadDim (s := s3) (cosSrc := cosSrc) (sinSrc := sinSrc)
     (cosDst := cosScratch) (sinDst := sinScratch) (retPc := retPc) h64Lt
     (fun i hi k hk j hj b hb => hDisjCS (64 * i + k) (by omega) (64 * j + b) (by omega))
@@ -348,27 +320,34 @@ theorem fn_pack_rope_decode_spec {target : TaskStream.Target} {done : VaneState 
       rw [bv64_add_ofNat_eq (weightsBase + BitVec.ofNat 64 cosRelOff),
           bv64_add_ofNat_eq (weightsBase + BitVec.ofNat 64 sinRelOff)]
       exact hDisjSrc i hi k hk (64 * j + b) (by omega))
-    (hs3 ▸ hrun2) (by rw [hs3]; rfl) (h3_mem ▸ hcode2)
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x29])
-    (h3_mem ▸ hf12.canRead hcrCos) (h3_mem ▸ hf12.canRead hcrSin)
-    (h3_mem ▸ hf12.canWrite hcwCos) (h3_mem ▸ hf12.canWrite hcwSin) ?_
+    h3run h3pc (h3mem ▸ hcode2)
+    ((h3reg 4#5).trans hHhd2'.2.1)
+    (by have h6 : s3.cpu.readReg64 .x6 =
+          s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xd8#64) + s2.cpu.readReg64 (.gpr 22#5) +
+          (s2.cpu.readReg64 .x3 * s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xc0#64) +
+           s2.cpu.readReg64 .x3 * s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xc0#64)) := h3reg 6#5
+        rw [h6, hCosOff2'.2.1, h2_x22, h2_x3, hHhd2'.2.1, bv64_mul_ofNat (by omega), bv64_add_self_ofNat, BitVec.add_comm (BitVec.ofNat 64 cosRelOff)])
+    (by have h7 : s3.cpu.readReg64 .x7 =
+          s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xe0#64) + s2.cpu.readReg64 (.gpr 22#5) +
+          (s2.cpu.readReg64 .x3 * s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xc0#64) +
+           s2.cpu.readReg64 .x3 * s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xc0#64)) := h3reg 7#5
+        rw [h7, hSinOff2'.2.1, h2_x22, h2_x3, hHhd2'.2.1, bv64_mul_ofNat (by omega), bv64_add_self_ofNat, BitVec.add_comm (BitVec.ofNat 64 sinRelOff)])
+    ((h3reg 10#5).trans hCosDst2'.2.1) ((h3reg 11#5).trans hSinDst2'.2.1)
+    ((h3pres 29#5 rfl).trans h2_x29)
+    (h3mem ▸ hf12.canRead hcrCos) (h3mem ▸ hf12.canRead hcrSin)
+    (h3mem ▸ hf12.canWrite hcwCos) (h3mem ▸ hf12.canWrite hcwSin) ?_
   intro s' hrun' hpc' hf' hvals' hout' hos' hdev' hreg'
-  refine hcont s' hrun' hpc' (hf12.trans (h3_mem ▸ hf')) ?_ ?_ ?_
-    (hos'.trans (by rw [hs3]; exact hos2.trans hos1)) (hdev'.trans (by rw [hs3]; exact hdev2.trans hdev1)) ?_
+  refine hcont s' hrun' hpc' (hf12.trans (h3mem ▸ hf')) ?_ ?_ ?_
+    (hos'.trans (h3os.trans (hos2.trans hos1))) (hdev'.trans (h3dev.trans (hdev2.trans hdev1))) ?_
   · intro j hj
     rcases hvals' j hj with ⟨hvC, hvS⟩
     constructor
-    · rw [hvC, h3_mem]; dsimp only [cosSrc, byteOff]; rw [bv64_add_ofNat_eq]
+    · rw [hvC, h3mem]; dsimp only [cosSrc, byteOff]; rw [bv64_add_ofNat_eq]
       exact read16_eq_of_read8 fun k hk => by
         rw [bv64_add_ofNat_eq, Nat.add_assoc,
             houtS _ fun i hi => (hDisjSrc j hj k hk i hi).2.1,
             houtC _ fun i hi => (hDisjSrc j hj k hk i hi).1]
-    · rw [hvS, h3_mem]; dsimp only [sinSrc, byteOff]; rw [bv64_add_ofNat_eq]
+    · rw [hvS, h3mem]; dsimp only [sinSrc, byteOff]; rw [bv64_add_ofNat_eq]
       exact read16_eq_of_read8 fun k hk => by
         rw [bv64_add_ofNat_eq, Nat.add_assoc,
             houtS _ fun i hi => (hDisjSrc j hj k hk i hi).2.2.2,
@@ -376,19 +355,18 @@ theorem fn_pack_rope_decode_spec {target : TaskStream.Target} {done : VaneState 
   · intro j hj b hb2 hb64
     constructor
     · rw [hout' _ (fun i hi k hk => bv64_add_ne_of_lt (by omega) (by omega) (by omega))
-            (fun i hi k hk => hDisjCS (64 * j + b) (by omega) (64 * i + k) (by omega)), h3_mem,
+            (fun i hi k hk => hDisjCS (64 * j + b) (by omega) (64 * i + k) (by omega)), h3mem,
           houtS _ fun i hi => hDisjCS (64 * j + b) (by omega) i hi]
       exact hzeroC (64 * j + b) (by omega)
     · rw [hout' _ (fun i hi k hk => (hDisjCS (64 * i + k) (by omega) (64 * j + b) (by omega)).symm)
-            (fun i hi k hk => bv64_add_ne_of_lt (by omega) (by omega) (by omega)), h3_mem]
+            (fun i hi k hk => bv64_add_ne_of_lt (by omega) (by omega) (by omega)), h3mem]
       exact hzeroS (64 * j + b) (by omega)
   · intro a haC haS
     rw [hout' a (fun j hj k hk => haC (64 * j + k) (by omega)) (fun j hj k hk => haS (64 * j + k) (by omega)),
-        h3_mem, houtS a haS, houtC a haC]
+        h3mem, houtS a haS, houtC a haC]
   · intro r hr1 hr2
-    rw [hreg' r hr1 hr2, hs3]
-    simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_callee (hlo := hr1) (hhi := hr2)]
-    rw [h2_reg r (regNotIn_of_callee hr1 hr2 rfl), h1_reg r (regNotIn_of_callee hr1 hr2 rfl)]
+    rw [hreg' r hr1 hr2, h3pres r (blockDoesNotWrite_of_callee hr1 hr2 rfl),
+        h2_reg r (regNotIn_of_callee hr1 hr2 rfl), h1_reg r (regNotIn_of_callee hr1 hr2 rfl)]
     simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_callee (hlo := hr1) (hhi := hr2)]
 
 -- ============================================================================
@@ -463,35 +441,25 @@ private theorem pack_rope_pre_inner_spec {target : TaskStream.Target} {done : Va
       read16_eq_of_read8 fun k hk => hout1 _ fun b hb => by
         simpa [Nat.zero_mul, Nat.mul_zero, Nat.zero_add] using (hDisjSrc 0 (Nat.zero_lt_succ _) k hk 0 (Nat.zero_lt_succ _) b hb).2.2.1
     refine ls_cbz_false 869 .x2 0x2c#64 hrun hpc hcode (hx2 ▸ bv64_ofNat_succ_ne_zero hRemLt) ?_
-    refine ls_ldrh 870 .x14 .x12 0#64 cosSrc uc hrun rfl hcode (by rw [setPC_readReg64, hx12, BitVec.add_zero]) hcrCSp.1 rfl ?_
-    refine ls_strh 871 .x14 .x0 0#64 cosDst uc hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, hx0, BitVec.add_zero])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg, bv16_trunc_zext]) hcwC0 ?_
-    refine ls_ldrh 872 .x14 .x13 0#64 sinSrc us hrun rfl hcode1
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx13, BitVec.add_zero])
-      (hf1.canRead hcrSSp.1) hSinRead ?_
-    refine ls_strh 873 .x14 .x1 0#64 sinDst us hrun rfl hcode1
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx1, BitVec.add_zero])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg, bv16_trunc_zext])
-      (hf1.canWrite hcwS0) ?_
-    refine ls_addImm 874 .x12 .x12 2#12 false (cosSrc + 2#64) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx12, Bool.false_eq_true, ↓reduceIte]; rfl) ?_
-    refine ls_addImm 875 .x13 .x13 2#12 false (sinSrc + 2#64) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx13, Bool.false_eq_true, ↓reduceIte]; rfl) ?_
-    refine ls_addRegLsl 876 .x0 .x0 .x6 0 (cosDst + BitVec.ofNat 64 rowBytes) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg,
-            hx0, hx6, Nat.zero_mod, BitVec.shiftLeft_zero]) ?_
-    refine ls_addRegLsl 877 .x1 .x1 .x6 0 (sinDst + BitVec.ofNat 64 rowBytes) hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg,
-            hx1, hx6, Nat.zero_mod, BitVec.shiftLeft_zero]) ?_
-    refine ls_subImm 878 .x2 .x2 1#12 false (BitVec.ofNat 64 rem') hrun rfl hcode2
-      (by simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx2, Bool.false_eq_true, ↓reduceIte]
-          exact bv64_sub_one_ofNat hRemLt) ?_
-    refine ls_b 879 869 0xffffffffffffffd8#64 hrun rfl hcode2 ?_
-    apply srv_with_state; intro s1 hs1
-    have h1_mem : s1.cpu.mem = (s.cpu.mem.write16 cosDst uc).write16 sinDst us := by rw [hs1]; rfl
+    refine ls_block 870 9 hrun rfl hcode (by
+      have h0 := hcrCSp.1; rw [← BitVec.add_zero cosSrc, ← hx12] at h0
+      have h1 := hcwC0; rw [← BitVec.add_zero cosDst, ← hx0] at h1
+      have h2 : (s.cpu.mem.write16 (s.cpu.readReg64 .x0 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x12 + 0#64)).zeroExtend 64 |>.truncate 16)).canRead (s.cpu.readReg64 .x13 + 0#64) 2 = true := by
+        rw [hx0, hx12, hx13, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero, bv16_trunc_zext]; exact hf1.canRead hcrSSp.1
+      have h3 : (s.cpu.mem.write16 (s.cpu.readReg64 .x0 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x12 + 0#64)).zeroExtend 64 |>.truncate 16)).canWrite (s.cpu.readReg64 .x1 + 0#64) 2 = true := by
+        rw [hx0, hx12, hx1, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero, bv16_trunc_zext]; exact hf1.canWrite hcwS0
+      exact ⟨h0, h1, h2, h3, trivial⟩) ?_
+    intro s1b h1brun h1bpc h1bmem _ _ h1bos h1bdev h1breg h1bpres
+    have h1b_mem : s1b.cpu.mem = (s.cpu.mem.write16 cosDst uc).write16 sinDst us := by
+      have hm : s1b.cpu.mem =
+        (s.cpu.mem.write16 (s.cpu.readReg64 .x0 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x12 + 0#64)).zeroExtend 64 |>.truncate 16)).write16
+          (s.cpu.readReg64 .x1 + 0#64)
+          (((s.cpu.mem.write16 (s.cpu.readReg64 .x0 + 0#64) ((s.cpu.mem.read16 (s.cpu.readReg64 .x12 + 0#64)).zeroExtend 64 |>.truncate 16)).read16 (s.cpu.readReg64 .x13 + 0#64)).zeroExtend 64 |>.truncate 16) := h1bmem
+      rw [hm, hx0, hx12, hx1, hx13, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero, BitVec.add_zero,
+          bv16_trunc_zext, bv16_trunc_zext]; exact congrArg (fun v => (s.cpu.mem.write16 cosDst uc).write16 sinDst v) hSinRead
+    refine ls_b 879 869 0xffffffffffffffd8#64 h1brun h1bpc (h1b_mem ▸ hcode2) ?_
     have hSh2 := fun p i k => bv64_stride_shift_mul p 2 i k
-    refine ih (s := s1) (cosSrc := cosSrc + 2#64) (sinSrc := sinSrc + 2#64)
+    refine ih (cosSrc := cosSrc + 2#64) (sinSrc := sinSrc + 2#64)
       (cosDst := cosDst + BitVec.ofNat 64 rowBytes) (sinDst := sinDst + BitVec.ofNat 64 rowBytes)
       (rowBytes := rowBytes) hrb2
       (Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ (Nat.le_succ _)) hMulLt)
@@ -501,46 +469,51 @@ private theorem pack_rope_pre_inner_spec {target : TaskStream.Target} {done : Va
       (fun i hi k hk j hj b hb => by
         rw [hSh2, hSh2, bv64_stride_shift, bv64_stride_shift]
         exact hDisjSrc (i + 1) (Nat.succ_lt_succ hi) k hk (j + 1) (Nat.succ_lt_succ hj) b hb)
-      (hs1 ▸ hrun) (by rw [hs1]; rfl) (h1_mem ▸ hcode2)
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_diff_reg, hx6])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by rw [hs1]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (h1_mem ▸ hf12.canRead hcrCSp.2) (h1_mem ▸ hf12.canRead hcrSSp.2)
+      h1brun rfl (h1b_mem ▸ hcode2)
+      (by have h0 : s1b.cpu.readReg64 .x0 = s.cpu.readReg64 .x0 + s.cpu.readReg64 .x6 := h1breg 0#5
+          rw [setPC_readReg64, h0, hx0, hx6])
+      (by have h1 : s1b.cpu.readReg64 .x1 = s.cpu.readReg64 .x1 + s.cpu.readReg64 .x6 := h1breg 1#5
+          rw [setPC_readReg64, h1, hx1, hx6])
+      (by have h2 : s1b.cpu.readReg64 .x2 = s.cpu.readReg64 .x2 - 1#64 := h1breg 2#5
+          rw [setPC_readReg64, h2, hx2]; exact bv64_sub_one_ofNat hRemLt)
+      (by rw [setPC_readReg64, h1bpres 6#5 rfl]; exact hx6)
+      (by have h12 : s1b.cpu.readReg64 .x12 = s.cpu.readReg64 .x12 + 2#64 := h1breg 12#5
+          rw [setPC_readReg64, h12, hx12])
+      (by have h13 : s1b.cpu.readReg64 .x13 = s.cpu.readReg64 .x13 + 2#64 := h1breg 13#5
+          rw [setPC_readReg64, h13, hx13])
+      (h1b_mem ▸ hf12.canRead hcrCSp.2) (h1b_mem ▸ hf12.canRead hcrSSp.2)
       (fun j hj => by
-        rw [h1_mem]; have := bv64_stride_shift cosDst rowBytes j 0; simp only [Nat.add_zero] at this
+        rw [setPC_mem, h1b_mem]; have := bv64_stride_shift cosDst rowBytes j 0; simp only [Nat.add_zero] at this
         rw [this]; exact hf12.canWrite (hcwC (j + 1) (Nat.succ_lt_succ hj)))
       (fun j hj => by
-        rw [h1_mem]; have := bv64_stride_shift sinDst rowBytes j 0; simp only [Nat.add_zero] at this
+        rw [setPC_mem, h1b_mem]; have := bv64_stride_shift sinDst rowBytes j 0; simp only [Nat.add_zero] at this
         rw [this]; exact hf12.canWrite (hcwS (j + 1) (Nat.succ_lt_succ hj))) ?_
     intro s' hrun' hpc' hf' hvals' hout' hos' hdev' hreg'
-    refine hcont s' hrun' hpc' (hf12.trans (h1_mem ▸ hf')) ?_ ?_
-      (hos'.trans (by rw [hs1]; rfl)) (hdev'.trans (by rw [hs1])) ?_
+    simp only [setPC_mem, h1b_mem] at hf' hvals' hout'
+    refine hcont s' hrun' hpc' (hf12.trans hf') ?_ ?_ (hos'.trans h1bos) (hdev'.trans h1bdev) ?_
     · intro j hj
       cases j with
       | zero =>
         simp only [Nat.zero_mul, Nat.mul_zero, BitVec.add_zero]
         constructor
-        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := s1.cpu.mem) fun k hk =>
+        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := (s.cpu.mem.write16 cosDst uc).write16 sinDst us) fun k hk =>
             hout' _ (fun i hi b hb => by
               rw [bv64_stride_shift]
               exact bv64_add_ne_of_lt (Nat.lt_trans (Nat.lt_of_lt_of_le hk hrb2) hRbLt)
                 (Nat.lt_trans (stride_cell_lt (Nat.succ_lt_succ hi) (Nat.lt_of_lt_of_le hb hrb2)) hMulLt)
                 (stride_cell_ne_zero (Nat.lt_of_lt_of_le hk hrb2)))
               (fun i hi b hb => by rw [bv64_stride_shift]; simpa [Nat.zero_mul, Nat.zero_add] using hDisjCS 0 (Nat.zero_lt_succ _) k hk (i + 1) (Nat.succ_lt_succ hi) b hb),
-            h1_mem, read16_eq_of_read8 fun k hk => hout2 _ fun b hb => by
+            read16_eq_of_read8 fun k hk => hout2 _ fun b hb => by
               simpa [Nat.zero_mul, Nat.zero_add] using hDisjCS 0 (Nat.zero_lt_succ _) k hk 0 (Nat.zero_lt_succ _) b hb,
             hrc1]
-        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := s1.cpu.mem) fun k hk =>
+        · rw [read16_eq_of_read8 (m1 := s'.cpu.mem) (m2 := (s.cpu.mem.write16 cosDst uc).write16 sinDst us) fun k hk =>
             hout' _ (fun i hi b hb => by rw [bv64_stride_shift]; simpa [Nat.zero_mul, Nat.zero_add] using (hDisjCS (i + 1) (Nat.succ_lt_succ hi) b hb 0 (Nat.zero_lt_succ _) k hk).symm)
               (fun i hi b hb => by
                 rw [bv64_stride_shift]
                 exact bv64_add_ne_of_lt (Nat.lt_trans (Nat.lt_of_lt_of_le hk hrb2) hRbLt)
                   (Nat.lt_trans (stride_cell_lt (Nat.succ_lt_succ hi) (Nat.lt_of_lt_of_le hb hrb2)) hMulLt)
                   (stride_cell_ne_zero (Nat.lt_of_lt_of_le hk hrb2))),
-            h1_mem, hrs2]
+            hrs2]
       | succ j' =>
         rcases hvals' j' (Nat.lt_of_succ_lt_succ hj) with ⟨hvC, hvS⟩
         have hcD := by simpa [Nat.add_zero] using (bv64_stride_shift cosDst rowBytes j' 0).symm
@@ -548,24 +521,24 @@ private theorem pack_rope_pre_inner_spec {target : TaskStream.Target} {done : Va
         have hcS := by simpa [Nat.add_zero] using (hSh2 cosSrc j' 0).symm
         have hsS := by simpa [Nat.add_zero] using (hSh2 sinSrc j' 0).symm
         constructor
-        · rw [hcD, hvC, ← hcS, h1_mem]
+        · rw [hcD, hvC, ← hcS]
           exact read16_eq_of_read8 fun k hk => by
             rw [bv64_add_ofNat_eq,
                 hout2 _ fun b hb => by simpa [Nat.zero_mul, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).2.1,
                 hout1 _ fun b hb => by simpa [Nat.zero_mul, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).1]
-        · rw [hsD, hvS, ← hsS, h1_mem]
+        · rw [hsD, hvS, ← hsS]
           exact read16_eq_of_read8 fun k hk => by
             rw [bv64_add_ofNat_eq,
                 hout2 _ fun b hb => by simpa [Nat.zero_mul, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).2.2.2,
                 hout1 _ fun b hb => by simpa [Nat.zero_mul, Nat.zero_add] using (hDisjSrc (j' + 1) hj k hk 0 (Nat.zero_lt_succ _) b hb).2.2.1]
     · intro a haC haS
       rw [hout' a (fun j hj k hk => by rw [bv64_stride_shift]; exact haC (j + 1) (Nat.succ_lt_succ hj) k hk)
-            (fun j hj k hk => by rw [bv64_stride_shift]; exact haS (j + 1) (Nat.succ_lt_succ hj) k hk), h1_mem,
+            (fun j hj k hk => by rw [bv64_stride_shift]; exact haS (j + 1) (Nat.succ_lt_succ hj) k hk),
           hout2 a fun b hb => by simpa [Nat.zero_mul, Nat.zero_add] using haS 0 (Nat.zero_lt_succ _) b hb,
           hout1 a fun b hb => by simpa [Nat.zero_mul, Nat.zero_add] using haC 0 (Nat.zero_lt_succ _) b hb]
     · intro r hr
-      rw [hreg' r hr, hs1]
-      simp (discharger := decide) only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_notIn (h := hr)]
+      rw [hreg' r hr, setPC_readReg64, h1bpres r (blockDoesNotWrite_of_not_contains ((Bool.not_eq_true' _).mp hr) rfl)]
+      rfl
 
 private theorem pack_rope_pre_outer_spec {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
     (remT : Nat) :
@@ -654,34 +627,9 @@ private theorem pack_rope_pre_outer_spec {target : TaskStream.Target} {done : Va
     refine ls_bCond_false 858 .CS 0x60#64 hrun rfl hcode
       (by simp only [setPC_pstate, setPState_pstate, hx10, hx4]
           exact condHolds_cs_ofNat_false (by omega) (by omega) htl) ?_
-    refine ls_addRegLsl 859 .x11 .x3 .x10 0 (BitVec.ofNat 64 (startPos + t)) hrun rfl hcode
-      (by simp only [setPC_readReg64, setPState_readReg64, hx3, hx10, Nat.zero_mod, BitVec.shiftLeft_zero, bv64_add_ofNat_pack]) ?_
-    refine ls_mul 860 .x11 .x11 .x5 (BitVec.ofNat 64 ((startPos + t) * halfHeadDim)) hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg,
-            readReg64_writeReg64_self_reg, hx5]; exact bv64_mul_ofNat (by omega)) ?_
-    refine ls_addRegLsl 861 .x11 .x11 .x11 0 (BitVec.ofNat 64 byteOff) hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg,
-            Nat.zero_mod, BitVec.shiftLeft_zero, byteOff, bv64_add_self_ofNat]) ?_
-    refine ls_addRegLsl 862 .x12 .x7 .x11 0 cosSrc hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg,
-            readReg64_writeReg64_self_reg, hx7, Nat.zero_mod, BitVec.shiftLeft_zero, cosSrc]) ?_
-    refine ls_addRegLsl 863 .x13 .x8 .x11 0 sinSrc hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg,
-            readReg64_writeReg64_self_reg, hx8, Nat.zero_mod, BitVec.shiftLeft_zero, sinSrc]) ?_
-    refine ls_ldr64 864 .x0 (.gpr 19#5) 0xf8#64 (cfgPtr + 0xf8#64) cosScratch hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg, hx19])
-      hCosDst.1 hCosDst.2.1 ?_
-    refine ls_addRegLsl 865 .x0 .x0 .x10 1 cosDst hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg,
-            readReg64_writeReg64_self_reg, hx10, cosDst]; rw [bv64_shl1_ofNat (by omega)]) ?_
-    refine ls_ldr64 866 .x1 (.gpr 19#5) 0x100#64 (cfgPtr + 0x100#64) sinScratch hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg, hx19])
-      hSinDst.1 hSinDst.2.1 ?_
-    refine ls_addRegLsl 867 .x1 .x1 .x10 1 sinDst hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg,
-            readReg64_writeReg64_self_reg, hx10, sinDst]; rw [bv64_shl1_ofNat (by omega)]) ?_
-    refine ls_movReg 868 .x2 .x5 (BitVec.ofNat 64 halfHeadDim) hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg, hx5]) ?_
+    have hCosDst' := hCosDst; have hSinDst' := hSinDst; rw [← hx19] at hCosDst' hSinDst'
+    refine ls_block_ro 859 10 hrun rfl hcode ⟨hCosDst'.1, hSinDst'.1, trivial⟩ ?_
+    intro s0 hrun0 hpc0 hmem0 _ hos0 hdev0 hreg0 hpres0
     have hltD : ∀ t'' < prefillLen, ∀ d'' < halfHeadDim, ∀ k < 2, d'' * rowBytes + 2 * t'' + k < halfHeadDim * rowBytes :=
       fun _ ht'' _ hd'' _ hk => by rw [Nat.add_assoc]; exact stride_cell_lt hd'' (by omega)
     have hltCell : ∀ d < halfHeadDim, ∀ k < 2, 2 * t + (d * rowBytes + k) < halfHeadDim * rowBytes :=
@@ -695,28 +643,36 @@ private theorem pack_rope_pre_outer_spec {target : TaskStream.Target} {done : Va
         dsimp only [cosSrc, sinSrc, cosDst, sinDst, byteOff]
         rw [bv64_add_ofNat_eq, bv64_add_ofNat_eq, bv64_add_ofNat_eq, bv64_add_ofNat_eq]
         exact hDisjSrc t (Nat.le_refl _) htl i hi k hk _ (hltCell j hj b hb))
-      hrun rfl hcode
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg])
-      (by simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_diff_reg, hx6])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-      (hcrCS t (Nat.le_refl _) htl).1 (hcrCS t (Nat.le_refl _) htl).2
+      hrun0 hpc0 (hmem0 ▸ hcode)
+      (by have h0 : s0.cpu.readReg64 .x0 = s.cpu.mem.read64 (s.cpu.readReg64 (.gpr 19#5) + 0xf8#64) + (s.cpu.readReg64 .x10 <<< 1) := hreg0 0#5
+          rw [h0, hCosDst'.2.1, hx10, bv64_shl1_ofNat (by omega)])
+      (by have h1 : s0.cpu.readReg64 .x1 = s.cpu.mem.read64 (s.cpu.readReg64 (.gpr 19#5) + 0x100#64) + (s.cpu.readReg64 .x10 <<< 1) := hreg0 1#5
+          rw [h1, hSinDst'.2.1, hx10, bv64_shl1_ofNat (by omega)])
+      ((hreg0 2#5).trans hx5) ((hpres0 6#5 rfl).trans hx6)
+      (by have h12 : s0.cpu.readReg64 .x12 = s.cpu.readReg64 .x7 +
+            ((s.cpu.readReg64 .x3 + s.cpu.readReg64 .x10) * s.cpu.readReg64 .x5 +
+             (s.cpu.readReg64 .x3 + s.cpu.readReg64 .x10) * s.cpu.readReg64 .x5) := hreg0 12#5
+          rw [h12, hx7, hx3, hx10, hx5, bv64_add_ofNat_pack, bv64_mul_ofNat (by omega), bv64_add_self_ofNat])
+      (by have h13 : s0.cpu.readReg64 .x13 = s.cpu.readReg64 .x8 +
+            ((s.cpu.readReg64 .x3 + s.cpu.readReg64 .x10) * s.cpu.readReg64 .x5 +
+             (s.cpu.readReg64 .x3 + s.cpu.readReg64 .x10) * s.cpu.readReg64 .x5) := hreg0 13#5
+          rw [h13, hx8, hx3, hx10, hx5, bv64_add_ofNat_pack, bv64_mul_ofNat (by omega), bv64_add_self_ofNat])
+      (hmem0 ▸ (hcrCS t (Nat.le_refl _) htl).1) (hmem0 ▸ (hcrCS t (Nat.le_refl _) htl).2)
       (fun d hd => by
-        dsimp only [cosDst]; rw [bv64_add_ofNat_eq]
+        rw [hmem0]; dsimp only [cosDst]; rw [bv64_add_ofNat_eq]
         exact canWrite_sub2 hcwC (by rw [show 2 * t + d * rowBytes + 2 = d * rowBytes + (2 * t + 2) by omega]
                                      exact stride_cell_le hd (by omega)))
       (fun d hd => by
-        dsimp only [sinDst]; rw [bv64_add_ofNat_eq]
+        rw [hmem0]; dsimp only [sinDst]; rw [bv64_add_ofNat_eq]
         exact canWrite_sub2 hcwS (by rw [show 2 * t + d * rowBytes + 2 = d * rowBytes + (2 * t + 2) by omega]
                                      exact stride_cell_le hd (by omega))) ?_
     intro s1 hrun1 hpc1 hf1 hvals1 hout1 hos1 hdev1 hreg1
+    rw [hmem0] at hf1 hvals1 hout1
     have hcode1 := hf1.codeLoaded hcode
     have h1_reg : ∀ r : BitVec 5, regNotIn r [0#5, 1#5, 2#5, 11#5, 12#5, 13#5, 14#5] = true →
         s1.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r) := fun r hr => by
-      rw [hreg1 r (regNotIn_sub hr rfl)]
-      simp (discharger := decide) only [setPC_readReg64, setPState_readReg64, readReg64_writeReg64_notIn (h := hr)]
+      rw [hreg1 r (regNotIn_sub hr rfl), hpres0 r (blockDoesNotWrite_of_not_contains ((Bool.not_eq_true' _).mp hr) rfl)]
+      rfl
     refine ls_addImm 880 .x10 .x10 1#12 false (BitVec.ofNat 64 (t + 1)) hrun1 hpc1 hcode1
       (by rw [h1_reg 10#5 rfl, hx10]; simp only [Bool.false_eq_true, ↓reduceIte, bv64_add_one_ofNat]) ?_
     refine ls_b 881 857 0xffffffffffffffa0#64 hrun1 rfl hcode1 ?_
@@ -744,7 +700,7 @@ private theorem pack_rope_pre_outer_spec {target : TaskStream.Target} {done : Va
       (h2_mem ▸ hf1.canWrite hcwC) (h2_mem ▸ hf1.canWrite hcwS) ?_
     intro s' hrun' hpc' hf' hvals' hout' hos' hdev' hreg'
     refine hcont s' hrun' hpc' (hf1.trans (h2_mem ▸ hf')) ?_ ?_
-      (hos'.trans (by rw [hs2]; exact hos1)) (hdev'.trans (by rw [hs2]; exact hdev1)) ?_
+      (hos'.trans (by rw [hs2]; exact hos1.trans hos0)) (hdev'.trans (by rw [hs2]; exact hdev1.trans hdev0)) ?_
     · intro t' ht1 ht2 d hd
       by_cases heq : t = t'
       · rcases heq with rfl
@@ -925,54 +881,39 @@ theorem fn_pack_rope_prefill_spec {target : TaskStream.Target} {done : VaneState
   have h2_x29 : s2.cpu.readReg64 (.gpr 29#5) = retPc := by
     rw [h2_reg 29#5 rfl, h1_reg 29#5 rfl]
     simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg]
-  refine ls_ldr64 850 .x5 (.gpr 19#5) 0xc0#64 (cfgPtr + 0xc0#64) (BitVec.ofNat 64 halfHeadDim)
-    hrun2 hpc2 hcode2 (by rw [h2_x19]) hHhd2.1 hHhd2.2.1 ?_
-  refine ls_ldr64 851 .x6 (.gpr 19#5) 0x1d0#64 (cfgPtr + 0x1d0#64) (BitVec.ofNat 64 rowBytes) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hRow2.1 hRow2.2.1 ?_
-  refine ls_ldr64 852 .x7 (.gpr 19#5) 0xd8#64 (cfgPtr + 0xd8#64) (BitVec.ofNat 64 cosRelOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hCosOff2.1 hCosOff2.2.1 ?_
-  refine ls_addRegLsl 853 .x7 .x7 (.gpr 22#5) 0 cosBase hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, h2_x22, Nat.zero_mod, BitVec.shiftLeft_zero, BitVec.add_comm, cosBase]) ?_
-  refine ls_ldr64 854 .x8 (.gpr 19#5) 0xe0#64 (cfgPtr + 0xe0#64) (BitVec.ofNat 64 sinRelOff) hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19]) hSinOff2.1 hSinOff2.2.1 ?_
-  refine ls_addRegLsl 855 .x8 .x8 (.gpr 22#5) 0 sinBase hrun2 rfl hcode2
-    (by simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg,
-          readReg64_writeReg64_self_reg, h2_x22, Nat.zero_mod, BitVec.shiftLeft_zero, BitVec.add_comm, sinBase]) ?_
-  refine ls_movz 856 .x10 0#16 0 0#64 hrun2 rfl hcode2 ?_
-  apply srv_with_state; intro s3 hs3
-  have h3_mem : s3.cpu.mem = s2.cpu.mem := by rw [hs3]; rfl
+  have hHhd2' := hHhd2; have hRow2' := hRow2; have hCosOff2' := hCosOff2; have hSinOff2' := hSinOff2
+  rw [← h2_x19] at hHhd2' hRow2' hCosOff2' hSinOff2'
+  refine ls_block_ro 850 7 hrun2 hpc2 hcode2 ⟨hHhd2'.1, hRow2'.1, hCosOff2'.1, hSinOff2'.1, trivial⟩ ?_
+  intro s3 h3run h3pc h3mem _ h3os h3dev h3reg h3pres
   refine pack_rope_pre_outer_spec prefillLen (s := s3) (cfgPtr := cfgPtr) (cosBase := cosBase) (sinBase := sinBase)
     (cosScratch := cosScratch) (sinScratch := sinScratch) (retPc := retPc)
     (t := 0) (startPos := startPos) (prefillLen := prefillLen) (halfHeadDim := halfHeadDim) (rowBytes := rowBytes)
     (Nat.zero_add _) h2p hRowLt hPosMul hMulLt hDisjCS (fun t _ ht => hDisjSrc t ht)
-    (hs3 ▸ hrun2) (by rw [hs3]; rfl) (h3_mem ▸ hcode2)
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x3])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x4])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_self_reg])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x19])
-    (by rw [hs3]; simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_diff_reg, h2_x29])
-    (h3_mem ▸ hCosDst.of_frame hf12) (h3_mem ▸ hSinDst.of_frame hf12)
-    (fun t _ ht => ⟨h3_mem ▸ hf12.canRead (hcrCS t ht).1, h3_mem ▸ hf12.canRead (hcrCS t ht).2⟩)
-    (h3_mem ▸ hf12.canWrite hcwCos) (h3_mem ▸ hf12.canWrite hcwSin) ?_
+    h3run h3pc (h3mem ▸ hcode2)
+    ((h3pres 3#5 rfl).trans h2_x3) ((h3pres 4#5 rfl).trans h2_x4)
+    ((h3reg 5#5).trans hHhd2'.2.1) ((h3reg 6#5).trans hRow2'.2.1)
+    (by have h7 : s3.cpu.readReg64 .x7 = s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xd8#64) + s2.cpu.readReg64 (.gpr 22#5) := h3reg 7#5
+        rw [h7, hCosOff2'.2.1, h2_x22, BitVec.add_comm])
+    (by have h8 : s3.cpu.readReg64 .x8 = s2.cpu.mem.read64 (s2.cpu.readReg64 (.gpr 19#5) + 0xe0#64) + s2.cpu.readReg64 (.gpr 22#5) := h3reg 8#5
+        rw [h8, hSinOff2'.2.1, h2_x22, BitVec.add_comm])
+    (h3reg 10#5) ((h3pres 19#5 rfl).trans h2_x19) ((h3pres 29#5 rfl).trans h2_x29)
+    (h3mem ▸ hCosDst.of_frame hf12) (h3mem ▸ hSinDst.of_frame hf12)
+    (fun t _ ht => ⟨h3mem ▸ hf12.canRead (hcrCS t ht).1, h3mem ▸ hf12.canRead (hcrCS t ht).2⟩)
+    (h3mem ▸ hf12.canWrite hcwCos) (h3mem ▸ hf12.canWrite hcwSin) ?_
   intro s' hrun' hpc' hf' hvals' hout' hos' hdev' hreg'
   have hltT : ∀ t < prefillLen, ∀ d' < halfHeadDim, ∀ k < 2, d' * rowBytes + 2 * t + k < halfHeadDim * rowBytes :=
     fun _ ht _ hd' _ hk => by rw [Nat.add_assoc]; exact stride_cell_lt hd' (by omega)
-  refine hcont s' hrun' hpc' (hf12.trans (h3_mem ▸ hf')) ?_ ?_ ?_
-    (hos'.trans (by rw [hs3]; exact hos2.trans hos1)) (hdev'.trans (by rw [hs3]; exact hdev2.trans hdev1)) ?_
+  refine hcont s' hrun' hpc' (hf12.trans (h3mem ▸ hf')) ?_ ?_ ?_
+    (hos'.trans (h3os.trans (hos2.trans hos1))) (hdev'.trans (h3dev.trans (hdev2.trans hdev1))) ?_
   · intro t ht d hd
     rcases hvals' t (Nat.zero_le _) ht d hd with ⟨hvC, hvS⟩
     constructor
-    · rw [hvC, h3_mem]
+    · rw [hvC, h3mem]
       exact read16_eq_of_read8 fun k hk => by
         rw [bv64_add_ofNat_eq, Nat.add_assoc,
             houtS _ fun i hi => (hDisjSrc t ht d hd k hk i hi).2.1,
             houtC _ fun i hi => (hDisjSrc t ht d hd k hk i hi).1]
-    · rw [hvS, h3_mem]
+    · rw [hvS, h3mem]
       exact read16_eq_of_read8 fun k hk => by
         rw [bv64_add_ofNat_eq, Nat.add_assoc,
             houtS _ fun i hi => (hDisjSrc t ht d hd k hk i hi).2.2.2,
@@ -983,19 +924,18 @@ theorem fn_pack_rope_prefill_spec {target : TaskStream.Target} {done : VaneState
       fun _ ht _ _ _ hk => by rw [Nat.add_assoc]; exact stride_cell_ne hb2 (by omega) (Or.inr (by omega))
     constructor
     · rw [hout' _ (fun t _ ht d' hd' k hk => bv64_add_ne_of_lt (Nat.lt_trans hltB hMulLt) (Nat.lt_trans (hltT t ht d' hd' k hk) hMulLt) (hneCell t ht d' hd' k hk))
-            (fun t _ ht d' hd' k hk => hDisjCS _ hltB _ (hltT t ht d' hd' k hk)), h3_mem,
+            (fun t _ ht d' hd' k hk => hDisjCS _ hltB _ (hltT t ht d' hd' k hk)), h3mem,
           houtS _ fun i hi => hDisjCS _ hltB i hi]
       exact hzeroC (d * rowBytes + b) hltB
     · rw [hout' _ (fun t _ ht d' hd' k hk => (hDisjCS _ (hltT t ht d' hd' k hk) _ hltB).symm)
-            (fun t _ ht d' hd' k hk => bv64_add_ne_of_lt (Nat.lt_trans hltB hMulLt) (Nat.lt_trans (hltT t ht d' hd' k hk) hMulLt) (hneCell t ht d' hd' k hk)), h3_mem]
+            (fun t _ ht d' hd' k hk => bv64_add_ne_of_lt (Nat.lt_trans hltB hMulLt) (Nat.lt_trans (hltT t ht d' hd' k hk) hMulLt) (hneCell t ht d' hd' k hk)), h3mem]
       exact hzeroS (d * rowBytes + b) hltB
   · intro a haC haS
     rw [hout' a (fun t _ ht d' hd' k hk => haC _ (hltT t ht d' hd' k hk))
-          (fun t _ ht d' hd' k hk => haS _ (hltT t ht d' hd' k hk)), h3_mem, houtS a haS, houtC a haC]
+          (fun t _ ht d' hd' k hk => haS _ (hltT t ht d' hd' k hk)), h3mem, houtS a haS, houtC a haC]
   · intro r hr1 hr2
-    rw [hreg' r hr1 hr2, hs3]
-    simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_callee (hlo := hr1) (hhi := hr2)]
-    rw [h2_reg r (regNotIn_of_callee hr1 hr2 rfl), h1_reg r (regNotIn_of_callee hr1 hr2 rfl)]
+    rw [hreg' r hr1 hr2, h3pres r (blockDoesNotWrite_of_callee hr1 hr2 rfl),
+        h2_reg r (regNotIn_of_callee hr1 hr2 rfl), h1_reg r (regNotIn_of_callee hr1 hr2 rfl)]
     simp (discharger := decide) only [setPC_readReg64, readReg64_writeReg64_callee (hlo := hr1) (hhi := hr2)]
 
 end Vane.Proofs.Elf.LlmHostPack

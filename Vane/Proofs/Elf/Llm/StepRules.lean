@@ -1,9 +1,8 @@
 module
 
 public import Vane.Elf.LlmServerEmit
-public import Vane.Proofs.Elf.Core.Plan
 import all Vane.Proofs.Elf.Core.Plan
-public import Vane.Proofs.Elf.Core.Decode
+public import Vane.Proofs.Elf.Core.BlockStepper
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Core.StepComb
 import all Vane.Elf.LlmServerEmit
@@ -42,6 +41,9 @@ open Vane.Spec.VaneMachine
 open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
+open Vane.Proofs.Elf.Core.LeafMem
+open Vane.Proofs.Elf.Core.CodeTree
+open Vane.Proofs.Elf.Core.BlockStepper
 
 -- ============================================================================
 -- 1. Chunked Concrete Assembly & O(1)-Depth Lookup for `llmServerStartAsmItems`
@@ -385,36 +387,48 @@ private theorem resolvedLlmStartChunk_eq_lit :
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl <;> rfl
 
-/-- O(1)-depth chunked instruction lookup into `llmServerStartInstrs` (evaluates directly from
-    pre-resolved literal chunks in O(1) kernel time). -/
+/-- `O(log K)` balanced-tree instruction lookup into `llmServerStartInstrs` (evaluates directly
+    from pre-resolved literal chunks in depth-5 kernel reduction). -/
 def llmServerStartInstrAt (idx : Nat) : AsmInstr :=
-  lookupLlmMeta llmChunkMeta idx
+  llmCodeTree.lookupD idx
 
-private theorem flatten_meta_getElem_eq_lookup (ms : List (Nat × Nat × Nat))
-    (hlens : ∀ m ∈ ms, (resolvedLlmStartChunk m.1).length = m.2.2)
-    (heqs : ∀ m ∈ ms, resolvedLlmStartChunk m.1 = resolvedLlmStartChunkLit m.1)
-    (idx : Nat) (h : idx < (ms.map (fun m => resolvedLlmStartChunk m.1)).flatten.length) :
-    (ms.map (fun m => resolvedLlmStartChunk m.1)).flatten[idx]'h = lookupLlmMeta ms idx := by
-  induction ms generalizing idx with
-  | nil => simp at h
-  | cons m rest ih =>
-    rcases m with ⟨k, st, len⟩
-    simp only [List.map_cons, List.flatten_cons, lookupLlmMeta] at h ⊢
-    have hlen : (resolvedLlmStartChunk k).length = len := hlens (k, st, len) (by simp)
-    have heq : resolvedLlmStartChunk k = resolvedLlmStartChunkLit k := heqs (k, st, len) (by simp)
-    by_cases hlt : idx < len
-    · simp only [hlt, ↓reduceIte]
-      rw [List.getElem_append_left (by omega), ← heq, List.getElem?_eq_getElem (by omega)]
-      rfl
-    · simp only [hlt, ↓reduceIte]
-      rw [List.getElem_append_right (by omega)]
-      simp only [hlen]
-      exact ih (fun m' hm' => hlens m' (by simp [hm'])) (fun m' hm' => heqs m' (by simp [hm'])) (idx - len) (by rw [List.length_append, hlen] at h; omega)
+private theorem llmCodeTree_toList :
+    llmCodeTree.toList = llmServerStartInstrs := by
+  have heq : ∀ m ∈ llmChunkMeta, resolvedLlmStartChunkLit m.1 = resolvedLlmStartChunk m.1 :=
+    fun m hm => (resolvedLlmStartChunk_eq_lit m hm).symm
+  simp only [llmCodeTree, CodeTree.toList, llmServerStartInstrs, llmChunkMeta,
+    List.map_cons, List.map_nil, List.flatten_cons, List.flatten_nil, List.append_nil,
+    List.append_assoc,
+    heq (0, 0, 49) (by decide), heq (1, 49, 48) (by decide), heq (2, 97, 48) (by decide),
+    heq (3, 145, 48) (by decide), heq (4, 193, 47) (by decide), heq (5, 240, 46) (by decide),
+    heq (6, 286, 45) (by decide), heq (7, 331, 46) (by decide), heq (8, 377, 45) (by decide),
+    heq (9, 422, 47) (by decide), heq (10, 469, 41) (by decide), heq (11, 510, 40) (by decide),
+    heq (12, 550, 42) (by decide), heq (13, 592, 43) (by decide), heq (14, 635, 40) (by decide),
+    heq (15, 675, 40) (by decide), heq (16, 715, 44) (by decide), heq (17, 759, 45) (by decide),
+    heq (18, 804, 44) (by decide), heq (19, 848, 45) (by decide), heq (20, 893, 41) (by decide),
+    heq (21, 934, 44) (by decide), heq (22, 978, 44) (by decide), heq (23, 1022, 44) (by decide),
+    heq (24, 1066, 37) (by decide)]
 
-/-- `llmServerStartInstrs[idx]` equals the O(1)-depth chunked lookup `llmServerStartInstrAt idx`. -/
+private theorem llmCodeTree_wf : llmCodeTree.WellFormed := by
+  have hlen : ∀ m ∈ llmChunkMeta, (resolvedLlmStartChunkLit m.1).length = m.2.2 := fun m hm => by
+    rw [← resolvedLlmStartChunk_eq_lit m hm]; exact resolvedLlmStartChunk_lens m hm
+  simp only [llmCodeTree, CodeTree.WellFormed, CodeTree.toList, List.length_append,
+    hlen (0, 0, 49) (by decide), hlen (1, 49, 48) (by decide), hlen (2, 97, 48) (by decide),
+    hlen (3, 145, 48) (by decide), hlen (4, 193, 47) (by decide), hlen (5, 240, 46) (by decide),
+    hlen (6, 286, 45) (by decide), hlen (7, 331, 46) (by decide), hlen (8, 377, 45) (by decide),
+    hlen (9, 422, 47) (by decide), hlen (10, 469, 41) (by decide), hlen (11, 510, 40) (by decide),
+    hlen (12, 550, 42) (by decide), hlen (13, 592, 43) (by decide), hlen (14, 635, 40) (by decide),
+    hlen (15, 675, 40) (by decide), hlen (16, 715, 44) (by decide), hlen (17, 759, 45) (by decide),
+    hlen (18, 804, 44) (by decide), hlen (19, 848, 45) (by decide), hlen (20, 893, 41) (by decide),
+    hlen (21, 934, 44) (by decide), hlen (22, 978, 44) (by decide), hlen (23, 1022, 44) (by decide),
+    and_self]
+
+/-- `llmServerStartInstrs[idx]` equals the balanced-tree lookup `llmServerStartInstrAt idx`. -/
 theorem llmServerStartInstrs_getElem_eq_at (idx : Nat) (h : idx < LLM_START_INSTR_COUNT) :
-    llmServerStartInstrs[idx]'(llmServerStartInstrs_length ▸ h) = llmServerStartInstrAt idx :=
-  flatten_meta_getElem_eq_lookup llmChunkMeta resolvedLlmStartChunk_lens resolvedLlmStartChunk_eq_lit idx (llmServerStartInstrs_length ▸ h)
+    llmServerStartInstrs[idx]'(llmServerStartInstrs_length ▸ h) = llmServerStartInstrAt idx := by
+  have h' : idx < llmCodeTree.toList.length := llmCodeTree_toList.symm ▸ (llmServerStartInstrs_length ▸ h)
+  have heq := CodeTree.lookupD_eq_getElem llmCodeTree_wf idx h'
+  simpa only [llmCodeTree_toList, llmServerStartInstrAt] using heq
 
 -- ============================================================================
 -- 2. Halfword / Word / Doubleword Memory Preservation & Readback Helpers
@@ -1009,5 +1023,71 @@ theorem ls_cbnz_false {target : TaskStream.Target} {done : VaneState → List Va
     (heq : asmInstrToArm64 (llmServerStartInstrAt idx) = .cbz .W64 true rt off := by rfl) :
     VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
   Core.StepComb.step_cbnz_false idx rt off hrun hpc (hcode.fetch_eq hidx heq) hz hnext
+
+private theorem LlmCodeLoaded.slice {m : Arm64.Memory} (hc : LlmCodeLoaded m) (baseIdx len : Nat)
+    (hbound : baseIdx + len ≤ LLM_START_INSTR_COUNT) :
+    CodeSliceLoaded m baseIdx (sliceInstrs llmServerStartInstrAt baseIdx len) :=
+  codeSliceLoaded_sliceInstrs hc.fetch hbound
+
+private theorem LlmCodeLoaded.slice_frozen {m : Arm64.Memory} (hc : LlmCodeLoaded m) (baseIdx len : Nat)
+    (hbound : baseIdx + len ≤ LLM_START_INSTR_COUNT) :
+    ∀ k < (sliceInstrs llmServerStartInstrAt baseIdx len).length, ∀ b < 4,
+      m.Frozen (pcAt (baseIdx + k) + BitVec.ofNat 64 b) := by
+  intro k hk b hb
+  rw [sliceInstrs_length] at hk
+  have haddr : pcAt (baseIdx + k) + BitVec.ofNat 64 b =
+      BitVec.ofNat 64 (ENTRY_VADDR + (4 * (baseIdx + k) + b)) := by
+    unfold pcAt; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add, Nat.add_assoc]
+  rw [haddr]
+  exact hc.frozen (4 * (baseIdx + k) + b) (by unfold LLM_START_INSTR_COUNT at hbound ⊢; omega)
+
+/-- One-shot straight-line stepping combinator for `llmServerStartInstrs` blocks (allowing stores). -/
+theorem ls_block {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
+    {s : VaneState} {tr : List VaneEffect}
+    (baseIdx len : Nat)
+    (hrun : s.cpu.status = .Running) (hpc : s.cpu.pc = pcAt baseIdx) (hcode : LlmCodeLoaded s.cpu.mem)
+    (hpre : blockMemPre (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu))
+    (hnext : ∀ s' : VaneState,
+      s'.cpu.status = .Running →
+      s'.cpu.pc = pcAt (baseIdx + len) →
+      s'.cpu.mem = (evalPureBlock (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).mem →
+      s'.cpu.pstate = (evalPureBlock (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).pstate →
+      MemFramePreserved s.cpu.mem s'.cpu.mem →
+      s'.cpu.os = s.cpu.os →
+      s'.dev = s.dev →
+      (∀ r : BitVec 5, s'.cpu.readReg64 (.gpr r) = (evalPureBlock (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).regs.get r) →
+      (∀ r : BitVec 5, blockDoesNotWrite r (sliceInstrs llmServerStartInstrAt baseIdx len) = true →
+        s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
+      VaneServerStepReachesTrace target done s' tr)
+    (hbound : baseIdx + len ≤ LLM_START_INSTR_COUNT := by decide)
+    (hpure : blockIsPure (sliceInstrs llmServerStartInstrAt baseIdx len) = true := by rfl) :
+    VaneServerStepReachesTrace target done s tr :=
+  reaches_of_evalPureBlock hrun hpc (hcode.slice baseIdx len hbound) hpure
+    (hcode.slice_frozen baseIdx len hbound) hpre fun s' hrun' hpc' =>
+      hnext s' hrun' (sliceInstrs_length llmServerStartInstrAt baseIdx len ▸ hpc')
+
+/-- One-shot straight-line stepping combinator for read-only `llmServerStartInstrs` blocks. -/
+theorem ls_block_ro {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
+    {s : VaneState} {tr : List VaneEffect}
+    (baseIdx len : Nat)
+    (hrun : s.cpu.status = .Running) (hpc : s.cpu.pc = pcAt baseIdx) (hcode : LlmCodeLoaded s.cpu.mem)
+    (hpre : blockMemPre (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu))
+    (hnext : ∀ s' : VaneState,
+      s'.cpu.status = .Running →
+      s'.cpu.pc = pcAt (baseIdx + len) →
+      s'.cpu.mem = s.cpu.mem →
+      s'.cpu.pstate = (evalPureBlock (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).pstate →
+      s'.cpu.os = s.cpu.os →
+      s'.dev = s.dev →
+      (∀ r : BitVec 5, s'.cpu.readReg64 (.gpr r) = (evalPureBlock (sliceInstrs llmServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).regs.get r) →
+      (∀ r : BitVec 5, blockDoesNotWrite r (sliceInstrs llmServerStartInstrAt baseIdx len) = true →
+        s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
+      VaneServerStepReachesTrace target done s' tr)
+    (hbound : baseIdx + len ≤ LLM_START_INSTR_COUNT := by decide)
+    (hpure : blockIsPure (sliceInstrs llmServerStartInstrAt baseIdx len) = true := by rfl)
+    (hro : blockIsReadOnly (sliceInstrs llmServerStartInstrAt baseIdx len) = true := by rfl) :
+    VaneServerStepReachesTrace target done s tr :=
+  reaches_of_evalPureBlock_ro hrun hpc (hcode.slice baseIdx len hbound) hpure hro hpre fun s' hrun' hpc' =>
+    hnext s' hrun' (sliceInstrs_length llmServerStartInstrAt baseIdx len ▸ hpc')
 
 end Vane.Proofs.Elf.LlmStepRules

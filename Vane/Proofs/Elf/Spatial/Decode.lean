@@ -1,8 +1,7 @@
 module
 
 public import Vane.Elf.SpatialServerEmit
-public import Vane.Proofs.Elf.Core.Plan
-public import Vane.Proofs.Elf.Core.Decode
+public import Vane.Proofs.Elf.Core.BlockStepper
 import Vane.Proofs.Elf.ServerStepComb
 import Vane.Proofs.Elf.Llm.StepRules
 import Vane.Proofs.Elf.Core.StepComb
@@ -38,6 +37,9 @@ open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.Core.StepComb
+open Vane.Proofs.Elf.Core.LeafMem
+open Vane.Proofs.Elf.Core.CodeTree
+open Vane.Proofs.Elf.Core.BlockStepper
 
 -- ============================================================================
 -- 1. Label Table & Chunked Concrete Assembly of `spatialServerStartAsmItems`
@@ -194,34 +196,59 @@ theorem spatialServerStartInstrs_length :
   rcases spatialStartChunk_lens with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩
   omega
 
-/-- O(1)-depth chunked instruction lookup into `spatialServerStartInstrs`. -/
+private def spChunkLit4 : List AsmInstr := [
+  .bCond .hs 42#19, .ldr64Imm 0#5 19#5 9#12, .ldr64Imm 1#5 27#5 2#12, .bl 109#26,
+  .ldr64Imm 0#5 19#5 9#12, .ldr64Imm 1#5 27#5 3#12, .ldr64Imm 2#5 19#5 10#12, .ldr64Imm 3#5 27#5 4#12,
+  .ldr64Imm 4#5 27#5 5#12, .ldr64Imm 5#5 27#5 6#12, .ldr64Imm 6#5 27#5 7#12, .ldr64Imm 7#5 19#5 19#12,
+  .ldr64Imm 8#5 19#5 20#12, .bl 113#26, .addImm64 15#5 23#5 256#12, .ldr64Imm 9#5 27#5 1#12,
+  .str64Imm 9#5 15#5 0#12, .movz64 9#5 2#16 0#2, .str64Imm 9#5 15#5 1#12, .ldr64Imm 9#5 27#5 0#12,
+  .addRegLsl64 9#5 20#5 9#5 3#6, .ldr64Imm 0#5 9#5 0#12, .movz64 1#5 25672#16 0#2, .movk64 1#5 16400#16 1#2,
+  .movReg64 2#5 15#5, .movz64 8#5 29#16 0#2, .svc0, .cmpImm64 0#5 0#12,
+  .bCond .lt 66#19, .ldr64Imm 0#5 27#5 9#12, .ldr64Imm 1#5 27#5 8#12, .ldr64Imm 2#5 19#5 21#12,
+  .ldr64Imm 3#5 27#5 10#12, .ldr64Imm 4#5 27#5 11#12, .ldr64Imm 5#5 19#5 22#12, .ldr64Imm 6#5 19#5 23#12,
+  .ldr64Imm 7#5 27#5 12#12, .ldr64Imm 8#5 27#5 13#12, .bl 88#26, .addImm64 26#5 26#5 1#12]
+
+private def spChunkLit5 : List AsmInstr := [
+  .addImm64 27#5 27#5 112#12, .b 67108822#26, .ldr64Imm 15#5 19#5 15#12, .ldr32Imm 9#5 15#5 4#12,
+  .movReg64 0#5 28#5, .cbz64 9#5 3#19, .ldr64Imm 10#5 19#5 16#12, .addRegLsl64 0#5 0#5 10#5 0#6,
+  .ldr64Imm 10#5 19#5 17#12, .addRegLsl64 0#5 0#5 10#5 0#6, .ldr64Imm 1#5 19#5 7#12, .ldr64Imm 2#5 19#5 8#12,
+  .bl 66#26, .movz64 10#5 129#16 0#2, .str32Imm 10#5 15#5 8#12, .str32Imm 31#5 15#5 9#12,
+  .ldr64Imm 10#5 15#5 1#12, .str64Imm 10#5 15#5 5#12, .str32Imm 9#5 15#5 12#12, .b 15#26,
+  .movz64 11#5 1#16 0#2, .b 6#26, .movz64 11#5 2#16 0#2, .b 4#26,
+  .movz64 11#5 3#16 0#2, .b 2#26, .movz64 11#5 5#16 0#2, .ldr64Imm 15#5 19#5 15#12,
+  .movz64 10#5 255#16 0#2, .str32Imm 10#5 15#5 8#12, .str32Imm 31#5 15#5 9#12, .ldr64Imm 10#5 15#5 1#12,
+  .str64Imm 10#5 15#5 5#12]
+
+private theorem spChunkLit4_eq : spChunkLit4 = resolvedSpatialStartChunk 145 4 := rfl
+private theorem spChunkLit5_eq : spChunkLit5 = resolvedSpatialStartChunk 185 5 := rfl
+
+private def spatialCodeTree : CodeTree :=
+  .branch 145
+    (.branch 76
+      (.branch 39 (.chunk (resolvedSpatialStartChunk 0 0)) (.chunk (resolvedSpatialStartChunk 39 1)))
+      (.branch 34 (.chunk (resolvedSpatialStartChunk 76 2)) (.chunk (resolvedSpatialStartChunk 110 3))))
+    (.branch 73
+      (.branch 40 (.chunk spChunkLit4) (.chunk spChunkLit5))
+      (.branch 64
+        (.branch 32 (.chunk (resolvedSpatialStartChunk 218 6)) (.chunk (resolvedSpatialStartChunk 250 7)))
+        (CodeTree.ofList (resolvedSpatialStartChunk 282 8))))
+
+/-- `O(log K)` balanced-tree instruction lookup into `spatialServerStartInstrs`. -/
 def spatialServerStartInstrAt (idx : Nat) : AsmInstr :=
-  if idx < 39 then (resolvedSpatialStartChunk 0 0)[idx]?.getD .svc0
-  else if idx < 76 then (resolvedSpatialStartChunk 39 1)[idx - 39]?.getD .svc0
-  else if idx < 110 then (resolvedSpatialStartChunk 76 2)[idx - 76]?.getD .svc0
-  else if idx < 145 then (resolvedSpatialStartChunk 110 3)[idx - 110]?.getD .svc0
-  else if idx < 185 then (resolvedSpatialStartChunk 145 4)[idx - 145]?.getD .svc0
-  else if idx < 218 then (resolvedSpatialStartChunk 185 5)[idx - 185]?.getD .svc0
-  else if idx < 250 then (resolvedSpatialStartChunk 218 6)[idx - 218]?.getD .svc0
-  else if idx < 282 then (resolvedSpatialStartChunk 250 7)[idx - 250]?.getD .svc0
-  else (resolvedSpatialStartChunk 282 8)[idx - 282]?.getD .svc0
+  spatialCodeTree.lookupD idx
 
 theorem spatialServerStartInstrs_getElem_eq_at (idx : Nat) (h : idx < spatialServerStartInstrs.length) :
     spatialServerStartInstrs[idx]'h = spatialServerStartInstrAt idx := by
   rcases spatialStartChunk_lens with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩
-  unfold spatialServerStartInstrs at h ⊢
-  unfold spatialServerStartInstrAt
-  generalize resolvedSpatialStartChunk 0 0 = c0 at h0 h ⊢
-  generalize resolvedSpatialStartChunk 39 1 = c1 at h1 h ⊢
-  generalize resolvedSpatialStartChunk 76 2 = c2 at h2 h ⊢
-  generalize resolvedSpatialStartChunk 110 3 = c3 at h3 h ⊢
-  generalize resolvedSpatialStartChunk 145 4 = c4 at h4 h ⊢
-  generalize resolvedSpatialStartChunk 185 5 = c5 at h5 h ⊢
-  generalize resolvedSpatialStartChunk 218 6 = c6 at h6 h ⊢
-  generalize resolvedSpatialStartChunk 250 7 = c7 at h7 h ⊢
-  generalize resolvedSpatialStartChunk 282 8 = c8 at h8 h ⊢
-  exact list_append9_getElem .svc0 c0 c1 c2 c3 c4 c5 c6 c7 c8 39 37 34 35 40 33 32 32 13
-    h0 h1 h2 h3 h4 h5 h6 h7 h8 idx h
+  have hto : spatialCodeTree.toList = spatialServerStartInstrs := by
+    simp only [spatialCodeTree, spatialServerStartInstrs, CodeTree.toList, CodeTree.ofList_toList,
+      spChunkLit4_eq, spChunkLit5_eq, List.append_assoc]
+  have hwf : spatialCodeTree.WellFormed := by
+    simp only [spatialCodeTree, CodeTree.WellFormed, CodeTree.toList, CodeTree.ofList_wf,
+      spChunkLit4_eq, spChunkLit5_eq, List.length_append, h0, h1, h2, h3, h4, h5, h6, h7, and_self]
+  have h' : idx < spatialCodeTree.toList.length := hto.symm ▸ h
+  have heq := CodeTree.lookupD_eq_getElem hwf idx h'
+  simpa only [hto, spatialServerStartInstrAt] using heq
 
 theorem encodeInstrs_spatialServerStartInstrs_size :
     (encodeInstrs spatialServerStartInstrs).size = 1180 := by
@@ -563,5 +590,34 @@ theorem sp_cbz_false {target : TaskStream.Target} {done : VaneState → List Van
     (heq : asmInstrToArm64 (spatialServerStartInstrAt idx) = .cbz .W64 false rt off := by rfl) :
     VaneServerStepReachesTrace target done ⟨cpu, dev⟩ tr :=
   step_cbz_false idx rt off hrun hpc (hcode.fetch_eq hidx heq) hnz hnext
+
+private theorem SpCodeLoaded.slice {m : Arm64.Memory} (hc : SpCodeLoaded m) (baseIdx len : Nat)
+    (hbound : baseIdx + len ≤ SP_START_INSTR_COUNT) :
+    CodeSliceLoaded m baseIdx (sliceInstrs spatialServerStartInstrAt baseIdx len) :=
+  codeSliceLoaded_sliceInstrs hc.fetch hbound
+
+/-- One-shot straight-line stepping combinator for read-only `spatialServerStartInstrs` blocks. -/
+theorem sp_block_ro {target : TaskStream.Target} {done : VaneState → List VaneEffect → Prop}
+    {s : VaneState} {tr : List VaneEffect}
+    (baseIdx len : Nat)
+    (hrun : s.cpu.status = .Running) (hpc : s.cpu.pc = pcAt baseIdx) (hcode : SpCodeLoaded s.cpu.mem)
+    (hpre : blockMemPre (sliceInstrs spatialServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu))
+    (hnext : ∀ s' : VaneState,
+      s'.cpu.status = .Running →
+      s'.cpu.pc = pcAt (baseIdx + len) →
+      s'.cpu.mem = s.cpu.mem →
+      s'.cpu.pstate = (evalPureBlock (sliceInstrs spatialServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).pstate →
+      s'.cpu.os = s.cpu.os →
+      s'.dev = s.dev →
+      (∀ r : BitVec 5, s'.cpu.readReg64 (.gpr r) = (evalPureBlock (sliceInstrs spatialServerStartInstrAt baseIdx len) (BlockState.ofCpu s.cpu)).regs.get r) →
+      (∀ r : BitVec 5, blockDoesNotWrite r (sliceInstrs spatialServerStartInstrAt baseIdx len) = true →
+        s'.cpu.readReg64 (.gpr r) = s.cpu.readReg64 (.gpr r)) →
+      VaneServerStepReachesTrace target done s' tr)
+    (hbound : baseIdx + len ≤ SP_START_INSTR_COUNT := by decide)
+    (hpure : blockIsPure (sliceInstrs spatialServerStartInstrAt baseIdx len) = true := by rfl)
+    (hro : blockIsReadOnly (sliceInstrs spatialServerStartInstrAt baseIdx len) = true := by rfl) :
+    VaneServerStepReachesTrace target done s tr :=
+  reaches_of_evalPureBlock_ro hrun hpc (hcode.slice baseIdx len hbound) hpure hro hpre fun s' hrun' hpc' =>
+    hnext s' hrun' (sliceInstrs_length spatialServerStartInstrAt baseIdx len ▸ hpc')
 
 end Vane.Proofs.Elf.SpatialServerDecode

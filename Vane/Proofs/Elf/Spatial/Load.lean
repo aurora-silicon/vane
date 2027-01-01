@@ -36,6 +36,7 @@ open Vane.Elf
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
+open Vane.Proofs.Elf.Core.CodeTree
 open Vane.Proofs.Elf.Core.LeafMem
 open Vane.Proofs.Elf.Core.LoadLoopComb
 open Vane.Proofs.Elf.ServerLoader
@@ -67,18 +68,18 @@ private theorem spMemOk_of_frame {chain vt buf srv} {P : SpatialServerPlan chain
     SpatialMemOk P ctx m' := h.of_perm_meta_frozen hf.1 hf.2.1 hf.2.2
 
 private theorem spPhase0Fetches {m : Arm64.Memory} (hc : SpCodeLoaded m) : OnnxPhase0InitFetches m :=
-  fun k hk => by match k with | 0|1|2|3|4|5|6|7|8 => exact hc.fetch _ (by decide) | _ + 9 => omega
+  fetch_table_of_check hc.fetch rfl
 
 theorem spOpenAneFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
     ServerOpenAneFdFetches m 9 10#5 0x8c#64 0x370#64 :=
-  fun k hk => by match k with | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14 => exact hc.fetch _ (by decide) | _ + 15 => omega
+  fetch_table_of_check hc.fetch rfl
 
 private theorem spPopulateFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) : OnnxPopulateLoadArgsFetches m 27 :=
-  fun k hk => by match k with | 0|1|2|3|4|5|6|7 => exact hc.fetch _ (by decide) | _ + 8 => omega
+  fetch_table_of_check hc.fetch rfl
 
 private theorem spIoctlLoadFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
     ServerIoctlH16LoadExtFetches m 35 10#5 26#5 32#12 0x314#64 0xffffffffffffff74#64 :=
-  fun k hk => by match k with | 0|1|2|3|4|5|6|7|8|9 => exact hc.fetch _ (by decide) | _ + 10 => omega
+  fetch_table_of_check hc.fetch rfl
 
 /-- Pre-`mmap` startup invariant for the spatially-tiled server after loading `loaded ≤ numSlots` slots. -/
 structure SpPreMmapInv {chain vt buf srv} (P : SpatialServerPlan chain vt buf srv)

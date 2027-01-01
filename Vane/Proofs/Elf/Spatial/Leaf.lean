@@ -3,7 +3,6 @@ module
 public import Vane.Proofs.Elf.Spatial.Decode
 public import Vane.Proofs.Elf.Llm.LeafLoops.Mem
 import all Vane.Proofs.Elf.Spatial.Decode
-import Vane.Proofs.Elf.Core.LeafMem
 import Vane.Proofs.Elf.ServerStepComb
 
 public section

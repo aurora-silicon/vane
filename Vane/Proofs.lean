@@ -233,6 +233,8 @@ public import Vane.Proofs.Elf.Core.Layout
 public import Vane.Proofs.Elf.Core.Loader
 public import Vane.Proofs.Elf.Core.StepRules
 public import Vane.Proofs.Elf.Core.StepComb
+public import Vane.Proofs.Elf.Core.CodeTree
+public import Vane.Proofs.Elf.Core.BlockStepper
 public import Vane.Proofs.Elf.Core.VaneSep.RA
 public import Vane.Proofs.Elf.Core.VaneSep.Model
 public import Vane.Proofs.Elf.Core.VaneSep.Frame

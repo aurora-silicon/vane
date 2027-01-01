@@ -240,7 +240,7 @@ private theorem notDpImm_of_mask {w m a : BitVec 32} (hw : w &&& m = a)
 -- ============================================================================
 
 /-- Exact `Arm64.CondCode` corresponding to each `AsmCond`. -/
-def asmCondToArm64 : AsmCond → Arm64.CondCode
+@[expose] def asmCondToArm64 : AsmCond → Arm64.CondCode
   | .eq => .EQ
   | .ne => .NE
   | .hs => .CS
@@ -255,7 +255,7 @@ theorem condCode_ofBits_asmCond (c : AsmCond) :
   cases c <;> rfl
 
 /-- Exact `Arm64.Instr` decoded from `encodeInstr i`. -/
-def asmInstrToArm64 : AsmInstr → Arm64.Instr
+@[expose] def asmInstrToArm64 : AsmInstr → Arm64.Instr
   | .movz64 rd imm16 hw => .moveWide .W64 .MOVZ (Reg.fromZRBits rd) imm16 (hw.toNat * 16)
   | .movk64 rd imm16 hw => .moveWide .W64 .MOVK (Reg.fromZRBits rd) imm16 (hw.toNat * 16)
   | .movn64 rd imm16 hw => .moveWide .W64 .MOVN (Reg.fromZRBits rd) imm16 (hw.toNat * 16)

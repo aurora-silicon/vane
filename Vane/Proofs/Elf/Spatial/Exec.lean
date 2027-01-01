@@ -47,6 +47,7 @@ open Vane.Proofs.Elf.ServerSyscalls
 open Vane.Proofs.Elf.ServerLoader
 open Vane.Proofs.Elf.ServerInv
 open Vane.Proofs.Elf.SpatialServerDecode
+open Vane.Proofs.Elf.Core.BlockStepper
 open Vane.Proofs.Elf.SpatialServerPlan
 open Vane.Proofs.Elf.SpatialServerLayout
 open Vane.Proofs.Elf.SpatialServerLoader
@@ -54,189 +55,6 @@ open Vane.Proofs.Elf.SpatialServerLeaf
 open Vane.Proofs.Elf.SpatialServerSurface
 open Vane.Proofs.Elf.SpatialServerInv
 open Vane.Proofs.Elf.SpatialServerStep
-
-private theorem sp_tile_step_prep_ioctl_p1 {target : TaskStream.Target} {chain vt buf srv}
-    {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
-    {done : VaneState → List VaneEffect → Prop} {shmBase : BitVec 64}
-    {ti : Nat} (hti : ti < vt.tiled.tiles.size)
-    {s159 : VaneState} {tr : List VaneEffect}
-    (hinv159 : SpatialExecInv P ctx s159 P.L.numSlots shmBase)
-    (hpc159 : s159.cpu.pc = pcAt 159)
-    (hx27 : s159.cpu.readReg64 Reg.x27 = rodataAddr (P.L.tileTableOff + 112 * ti))
-    (hcont : ∀ s164,
-      let pIdx := (vt.tiled.tiles[ti]'hti).programIdx
-      let execOff := P.L.loadArgsBssOff + 256
-      let execAddr := spBssAddr P.L execOff
-      let bufTblAddr := rodataAddr (P.L.progBufTablesOff + 32 * pIdx)
-      let mE2 := (s159.cpu.mem.write64 execAddr bufTblAddr).write64 (spBssAddr P.L (execOff + 8)) 2#64
-      s164.cpu.status = .Running →
-      s164.cpu.pc = pcAt 164 →
-      s164.cpu.mem = mE2 →
-      SpatialMemOk P ctx mE2 →
-      s164.cpu.os = s159.cpu.os →
-      s164.dev = s159.dev →
-      s164.cpu.readReg64 .x15 = execAddr →
-      (∀ r : BitVec 5, r ≠ 9#5 → r ≠ 15#5 →
-        s164.cpu.readReg64 (.gpr r) = s159.cpu.readReg64 (.gpr r)) →
-      VaneServerStepReachesTrace target done s164 tr) :
-    VaneServerStepReachesTrace target done s159 tr := by
-  have hB := spBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have htiS : ti < P.L.tileSteps.length := P.tiles_size ▸ hti
-  let t := vt.tiled.tiles[ti]'hti
-  let pIdx := t.programIdx
-  let execOff := P.L.loadArgsBssOff + 256
-  let execAddr := spBssAddr P.L execOff
-  let bufTblAddr := rodataAddr (P.L.progBufTablesOff + 32 * pIdx)
-  rcases P.tile_valid ti hti with ⟨_, _, _, _, _, _, _, hStEq⟩
-  have hT1 := spTileTable_read64 hinv159.memOk htiS 1 (by decide)
-  have hStProg : (P.L.tileSteps[ti]'htiS).programIdx = pIdx := by rw [hStEq]
-  refine sp_addImm 159 .x15 .x23 256#12 false execAddr hinv159.running hpc159 hinv159.memOk.codeLoaded
-    (by rw [hinv159.x23_eq]; exact spBssAddr_add P.L P.L.loadArgsBssOff 256) ?_
-  refine sp_ldr64 160 .x9 .x27 8#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 1)) bufTblAddr
-    hinv159.running rfl hinv159.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hx27, rodataAddr_add])
-    hT1.2 (by simpa [hStProg, bufTblAddr, rodataAddr, Nat.add_assoc] using hT1.1) ?_
-  have hwE0 : s159.cpu.mem.canWrite execAddr 8 = true := hinv159.memOk.canWrite_bss (by dsimp only [execOff]; omega)
-  let mE1 := s159.cpu.mem.write64 execAddr bufTblAddr
-  have hmemE1 : SpatialMemOk P ctx mE1 := hinv159.memOk.write64 _ hwE0
-  refine sp_str64 161 .x9 .x15 0#64 execAddr bufTblAddr hinv159.running rfl hinv159.memOk.codeLoaded
-    (by simp [readReg64_writeReg64_gpr]) (by simp [readReg64_writeReg64_gpr]) hwE0 ?_
-  apply srv_with_state; intro s162 hs162
-  have h162_run : s162.cpu.status = .Running := by rw [hs162]; exact hinv159.running
-  have h162_mem : s162.cpu.mem = mE1 := by rw [hs162]; rfl
-  have h162_os : s162.cpu.os = s159.cpu.os := by rw [hs162]; rfl
-  have h162_dev : s162.dev = s159.dev := by rw [hs162]
-  have h162_x15 : s162.cpu.readReg64 .x15 = execAddr := by rw [hs162]; simp [readReg64_writeReg64_gpr]
-  have h162_reg : ∀ r : BitVec 5, r ≠ 9#5 → r ≠ 15#5 →
-      s162.cpu.readReg64 (.gpr r) = s159.cpu.readReg64 (.gpr r) := fun r h9 h15 => by
-    rw [hs162]; by_cases h31 : r = 31#5; · subst h31; rfl
-    · simp [readReg64_writeReg64_gpr, beq_false_of_ne h31, beq_false_of_ne h9, beq_false_of_ne h15]
-  refine sp_movz 162 .x9 2#16 0 2#64 h162_run (by rw [hs162]; rfl) (h162_mem ▸ hmemE1.codeLoaded) ?_
-  have hwE8 : mE1.canWrite (spBssAddr P.L (execOff + 8)) 8 = true := hmemE1.canWrite_bss (by dsimp only [execOff]; omega)
-  let mE2 := mE1.write64 (spBssAddr P.L (execOff + 8)) 2#64
-  have hmemE2 : SpatialMemOk P ctx mE2 := hmemE1.write64 _ hwE8
-  refine sp_str64 163 .x9 .x15 8#64 (spBssAddr P.L (execOff + 8)) 2#64 h162_run rfl (h162_mem ▸ hmemE1.codeLoaded)
-    (by simp [readReg64_writeReg64_gpr, h162_x15]; exact spBssAddr_add P.L execOff 8)
-    (by simp [readReg64_writeReg64_gpr]) (h162_mem ▸ hwE8) ?_
-  apply srv_with_state; intro s164 hs164
-  exact hcont s164 (by rw [hs164]; exact h162_run) (by rw [hs164]; rfl)
-    (by rw [hs164]; simp only [setPC_mem, writeReg64_mem, setMem_mem, h162_mem]; rfl)
-    hmemE2 (by rw [hs164]; exact h162_os)
-    (by rw [hs164]; exact h162_dev) (by rw [hs164]; simp [readReg64_writeReg64_gpr, h162_x15]; rfl)
-    (fun r h9 h15 => by
-      rw [hs164]; by_cases h31 : r = 31#5; · subst h31; rfl
-      · simp only [setPC_readReg64, setMem_readReg64, readReg64_writeReg64_gpr,
-          beq_false_of_ne h31, beq_false_of_ne h9, Bool.false_eq_true, ↓reduceIte]
-        exact h162_reg r h9 h15)
-
-private theorem sp_tile_step_prep_ioctl_p2 {target : TaskStream.Target} {chain vt buf srv}
-    {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
-    {done : VaneState → List VaneEffect → Prop} {shmBase : BitVec 64}
-    {ti : Nat} (hti : ti < vt.tiled.tiles.size)
-    (hp : (vt.tiled.tiles[ti]'hti).programIdx < P.L.numSlots)
-    {s159 s164 : VaneState} {tr : List VaneEffect}
-    (hinv159 : SpatialExecInv P ctx s159 P.L.numSlots shmBase)
-    (hx27 : s159.cpu.readReg64 Reg.x27 = rodataAddr (P.L.tileTableOff + 112 * ti))
-    (h164_run : s164.cpu.status = .Running)
-    (h164_pc : s164.cpu.pc = pcAt 164)
-    (h164_mem : s164.cpu.mem =
-      (s159.cpu.mem.write64 (spBssAddr P.L (P.L.loadArgsBssOff + 256))
-        (rodataAddr (P.L.progBufTablesOff + 32 * (vt.tiled.tiles[ti]'hti).programIdx))).write64
-        (spBssAddr P.L (P.L.loadArgsBssOff + 256 + 8)) 2#64)
-    (hmemE2 : SpatialMemOk P ctx
-      ((s159.cpu.mem.write64 (spBssAddr P.L (P.L.loadArgsBssOff + 256))
-        (rodataAddr (P.L.progBufTablesOff + 32 * (vt.tiled.tiles[ti]'hti).programIdx))).write64
-        (spBssAddr P.L (P.L.loadArgsBssOff + 256 + 8)) 2#64))
-    (h164_os : s164.cpu.os = s159.cpu.os)
-    (h164_dev : s164.dev = s159.dev)
-    (h164_x15 : s164.cpu.readReg64 .x15 = spBssAddr P.L (P.L.loadArgsBssOff + 256))
-    (h164_reg : ∀ r : BitVec 5, r ≠ 9#5 → r ≠ 15#5 →
-      s164.cpu.readReg64 (.gpr r) = s159.cpu.readReg64 (.gpr r))
-    (hcont : ∀ sPreEx,
-      let pIdx := (vt.tiled.tiles[ti]'hti).programIdx
-      let execOff := P.L.loadArgsBssOff + 256
-      let execAddr := spBssAddr P.L execOff
-      let bufTblAddr := rodataAddr (P.L.progBufTablesOff + 32 * pIdx)
-      let mE2 := (s159.cpu.mem.write64 execAddr bufTblAddr).write64 (spBssAddr P.L (execOff + 8)) 2#64
-      sPreEx.cpu.status = .Running →
-      sPreEx.cpu.pc = pcAt 171 →
-      sPreEx.cpu.mem = mE2 →
-      SpatialMemOk P ctx mE2 →
-      sPreEx.cpu.os = s159.cpu.os →
-      sPreEx.dev = s159.dev →
-      sPreEx.cpu.readReg64 Reg.x8 = SYS_IOCTL →
-      sPreEx.cpu.readReg64 Reg.x0 = BitVec.ofNat 64 (4 + pIdx) →
-      (sPreEx.cpu.readReg64 Reg.x1).truncate 32 = IOCTL_ANE_H16_EXEC →
-      sPreEx.cpu.readReg64 Reg.x2 = execAddr →
-      (∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 → r ≠ 9#5 → r ≠ 15#5 →
-        sPreEx.cpu.readReg64 (.gpr r) = s159.cpu.readReg64 (.gpr r)) →
-      VaneServerStepReachesTrace target done sPreEx tr) :
-    VaneServerStepReachesTrace target done s164 tr := by
-  have hB := spBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
-  have htiS : ti < P.L.tileSteps.length := P.tiles_size ▸ hti
-  have hSlotsLe := P.L.numSlots_le; unfold SPATIAL_MAX_SERVER_SLOTS at hSlotsLe
-  let t := vt.tiled.tiles[ti]'hti
-  let pIdx := t.programIdx
-  have hp' : pIdx < P.L.numSlots := hp
-  let execOff := P.L.loadArgsBssOff + 256
-  let execAddr := spBssAddr P.L execOff
-  let bufTblAddr := rodataAddr (P.L.progBufTablesOff + 32 * pIdx)
-  let mE1 := s159.cpu.mem.write64 execAddr bufTblAddr
-  let mE2 := mE1.write64 (spBssAddr P.L (execOff + 8)) 2#64
-  rcases P.tile_valid ti hti with ⟨_, _, _, _, _, _, _, hStEq⟩
-  have hStProg : (P.L.tileSteps[ti]'htiS).programIdx = pIdx := by rw [hStEq]
-  have hT0' := spTileTable_read64 hmemE2 htiS 0 (by decide)
-  refine sp_ldr64 164 .x9 .x27 0#64 (rodataAddr (P.L.tileTableOff + 112 * ti)) (BitVec.ofNat 64 pIdx)
-    h164_run h164_pc (h164_mem ▸ hmemE2.codeLoaded) (by rw [h164_reg 27#5 (by decide) (by decide), hx27]; simp)
-    (h164_mem ▸ hT0'.2) (by rw [h164_mem]; simpa [hStProg] using hT0'.1) ?_
-  refine sp_addRegLsl 165 .x9 .x20 .x9 3 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * pIdx)) h164_run rfl (h164_mem ▸ hmemE2.codeLoaded)
-    (by
-      simp only [setPC_readReg64, readReg64_writeReg64_gpr,
-        show (20#5 == 31#5) = false by decide, show (20#5 == 9#5) = false by decide,
-        show (9#5 == 31#5) = false by decide, show (9#5 == 9#5) = true by decide,
-        Bool.false_eq_true, ↓reduceIte, h164_reg 20#5 (by decide) (by decide), hinv159.x20_eq]
-      have hsh : BitVec.ofNat 64 pIdx <<< (3 % 64) = BitVec.ofNat 64 (8 * pIdx) := by
-        apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
-          Nat.mod_eq_of_lt (show pIdx < 2 ^ 64 by omega), Nat.shiftLeft_eq]
-        rw [show 2 ^ (3 % 64) = 8 by decide, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
-      rw [hsh, spBssAddr_add]) ?_
-  have hFdE2 : mE2.read64 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * pIdx)) = BitVec.ofNat 64 (4 + pIdx) := by
-    rw [← hinv159.slotFdsMem pIdx hp]; apply read64_eq_of_read8; intro b hb
-    rw [spBssAddr_add]; dsimp only [mE2, mE1]
-    rw [spRead8_write64_out _ _ (by dsimp only [execOff]; omega) (by omega) (by dsimp only [execOff]; omega),
-        spRead8_write64_out _ _ (by dsimp only [execOff]; omega) (by omega) (by dsimp only [execOff]; omega)]
-  refine sp_ldr64 166 .x0 .x9 0#64 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * pIdx)) (BitVec.ofNat 64 (4 + pIdx))
-    h164_run rfl (h164_mem ▸ hmemE2.codeLoaded) (by simp [readReg64_writeReg64_gpr])
-    (h164_mem ▸ hmemE2.canRead_bss (by omega)) (h164_mem ▸ hFdE2) ?_
-  apply srv_with_state; intro s167 hs167
-  have h167_run : s167.cpu.status = .Running := by rw [hs167]; exact h164_run
-  have h167_mem : s167.cpu.mem = mE2 := by rw [hs167]; exact h164_mem
-  have h167_os : s167.cpu.os = s159.cpu.os := by rw [hs167]; exact h164_os
-  have h167_dev : s167.dev = s159.dev := by rw [hs167]; exact h164_dev
-  have h167_x0 : s167.cpu.readReg64 .x0 = BitVec.ofNat 64 (4 + pIdx) := by rw [hs167]; simp [readReg64_writeReg64_gpr]
-  have h167_x15 : s167.cpu.readReg64 .x15 = execAddr := by rw [hs167]; simp [readReg64_writeReg64_gpr, h164_x15]; rfl
-  have h167_reg : ∀ r : BitVec 5, r ≠ 0#5 → r ≠ 9#5 → r ≠ 15#5 →
-      s167.cpu.readReg64 (.gpr r) = s159.cpu.readReg64 (.gpr r) := fun r h0 h9 h15 => by
-    rw [hs167]; by_cases h31 : r = 31#5; · subst h31; rfl
-    · simp only [setPC_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-        beq_false_of_ne h0, beq_false_of_ne h9, Bool.false_eq_true, ↓reduceIte]
-      exact h164_reg r h9 h15
-  refine sp_movz 167 .x1 0x6448#16 0 0x6448#64 h167_run (by rw [hs167]; rfl) (h167_mem ▸ hmemE2.codeLoaded) ?_
-  refine sp_movk 168 .x1 0x4010#16 16 0x40106448#64 h167_run rfl (h167_mem ▸ hmemE2.codeLoaded) (by simp [readReg64_writeReg64_gpr]) ?_
-  refine sp_movReg 169 .x2 .x15 execAddr h167_run rfl (h167_mem ▸ hmemE2.codeLoaded) (by simp [readReg64_writeReg64_gpr, h167_x15]) ?_
-  refine sp_movz 170 .x8 29#16 0 SYS_IOCTL h167_run rfl (h167_mem ▸ hmemE2.codeLoaded) ?_
-  apply srv_with_state; intro sPreEx hsPreEx
-  exact hcont sPreEx (by rw [hsPreEx]; exact h167_run) (by rw [hsPreEx]; rfl)
-    (by rw [hsPreEx]; exact h167_mem) hmemE2 (by rw [hsPreEx]; exact h167_os) (by rw [hsPreEx]; exact h167_dev)
-    (by rw [hsPreEx]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreEx]; simp [readReg64_writeReg64_gpr, h167_x0]; rfl)
-    (by rw [hsPreEx]; simp [readReg64_writeReg64_gpr]; decide)
-    (by rw [hsPreEx]; simp [readReg64_writeReg64_gpr]; rfl)
-    (fun r h0 h1 h2 h8 h9 h15 => by
-      rw [hsPreEx]; by_cases h31 : r = 31#5; · subst h31; rfl
-      · simp only [setPC_readReg64, readReg64_writeReg64_gpr, beq_false_of_ne h31,
-          beq_false_of_ne h1, beq_false_of_ne h2, beq_false_of_ne h8,
-          Bool.false_eq_true, ↓reduceIte]
-        exact h167_reg r h0 h9 h15)
 
 private theorem sp_tile_step_prep_ioctl {target : TaskStream.Target} {chain vt buf srv}
     {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
@@ -266,9 +84,104 @@ private theorem sp_tile_step_prep_ioctl {target : TaskStream.Target} {chain vt b
       (∀ r : BitVec 5, r ≠ 0#5 → r ≠ 1#5 → r ≠ 2#5 → r ≠ 8#5 → r ≠ 9#5 → r ≠ 15#5 →
         sPreEx.cpu.readReg64 (.gpr r) = s159.cpu.readReg64 (.gpr r)) →
       VaneServerStepReachesTrace target done sPreEx tr) :
-    VaneServerStepReachesTrace target done s159 tr :=
-  sp_tile_step_prep_ioctl_p1 hti hinv159 hpc159 hx27 fun _ hrun hpc hmem hmemOk hos hdev hx15 hreg =>
-    sp_tile_step_prep_ioctl_p2 hti hp hinv159 hx27 hrun hpc hmem hmemOk hos hdev hx15 hreg hcont
+    VaneServerStepReachesTrace target done s159 tr := by
+  have hB := spBss_bounds P; have hMax := P.L.userEnd_le; have hMaxV : MAX_USER_END = 2 ^ 37 := rfl
+  have htiS : ti < P.L.tileSteps.length := P.tiles_size ▸ hti
+  have hSlotsLe := P.L.numSlots_le; unfold SPATIAL_MAX_SERVER_SLOTS at hSlotsLe
+  let t := vt.tiled.tiles[ti]'hti
+  let pIdx := t.programIdx
+  have hp' : pIdx < P.L.numSlots := hp
+  let execOff := P.L.loadArgsBssOff + 256
+  let execAddr := spBssAddr P.L execOff
+  let bufTblAddr := rodataAddr (P.L.progBufTablesOff + 32 * pIdx)
+  rcases P.tile_valid ti hti with ⟨_, _, _, _, _, _, _, hStEq⟩
+  have hStProg : (P.L.tileSteps[ti]'htiS).programIdx = pIdx := by rw [hStEq]
+  have hT1 := spTileTable_read64 hinv159.memOk htiS 1 (by decide)
+  have hExecEq : s159.cpu.readReg64 (.gpr 23#5) + 256#64 = execAddr := by
+    rw [hinv159.x23_eq]; exact spBssAddr_add P.L P.L.loadArgsBssOff 256
+  have hT1Addr : s159.cpu.readReg64 (.gpr 27#5) + 8#64 = rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 1) := by
+    rw [hx27, show (8#64 : BitVec 64) = BitVec.ofNat 64 (8 * 1) from rfl, rodataAddr_add]
+  have hT1Val : s159.cpu.mem.read64 (s159.cpu.readReg64 (.gpr 27#5) + 8#64) = bufTblAddr := by
+    rw [hT1Addr]; simpa [hStProg, bufTblAddr, rodataAddr, Nat.add_assoc] using hT1.1
+  have hwE0 : s159.cpu.mem.canWrite execAddr 8 = true := hinv159.memOk.canWrite_bss (by dsimp only [execOff]; omega)
+  let mE1 := s159.cpu.mem.write64 execAddr bufTblAddr
+  have hmemE1 : SpatialMemOk P ctx mE1 := hinv159.memOk.write64 _ hwE0
+  have hwE8 : mE1.canWrite (spBssAddr P.L (execOff + 8)) 8 = true := hmemE1.canWrite_bss (by dsimp only [execOff]; omega)
+  let mE2 := mE1.write64 (spBssAddr P.L (execOff + 8)) 2#64
+  have hmemE2 : SpatialMemOk P ctx mE2 := hmemE1.write64 _ hwE8
+  have hExec8 : execAddr + 8#64 = spBssAddr P.L (execOff + 8) := spBssAddr_add P.L execOff 8
+  have hpre0 : s159.cpu.mem.canRead (s159.cpu.readReg64 (.gpr 27#5) + (BitVec.zeroExtend 64 1#12 <<< 3)) 8 = true := by
+    rw [show (BitVec.zeroExtend 64 1#12 <<< 3 : BitVec 64) = 8#64 from rfl, hT1Addr]; exact hT1.2
+  refine sp_block_ro 159 2 hinv159.running hpc159 hinv159.memOk.codeLoaded ⟨hpre0, trivial⟩ ?_
+  intro s161 h161_run h161_pc h161_mem _ h161_os h161_dev h161_reg h161_pres
+  have h161_x15 : s161.cpu.readReg64 .x15 = execAddr := (h161_reg 15#5).trans hExecEq
+  have h161_x9 : s161.cpu.readReg64 .x9 = bufTblAddr := by
+    have h9 : s161.cpu.readReg64 .x9 = s159.cpu.mem.read64 (s159.cpu.readReg64 (.gpr 27#5) + 8#64) := h161_reg 9#5
+    rw [h9, hT1Val]
+  refine sp_str64 161 .x9 .x15 0#64 execAddr bufTblAddr h161_run h161_pc
+    (h161_mem ▸ hinv159.memOk.codeLoaded) (by rw [h161_x15, BitVec.add_zero]) h161_x9 (h161_mem ▸ hwE0) ?_
+  refine sp_movz 162 .x9 2#16 0 2#64 h161_run rfl (by simpa [h161_mem, mE1] using hmemE1.codeLoaded) ?_
+  refine sp_str64 163 .x9 .x15 8#64 (spBssAddr P.L (execOff + 8)) 2#64 h161_run rfl
+    (by simpa [h161_mem, mE1] using hmemE1.codeLoaded)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr]; simp [h161_x15, hExec8])
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr]; rfl)
+    (by simpa [h161_mem, mE1] using hwE8) ?_
+  apply srv_with_state; intro s164 hs164
+  have h164_run : s164.cpu.status = .Running := by rw [hs164]; exact h161_run
+  have h164_pc : s164.cpu.pc = pcAt 164 := by rw [hs164]; rfl
+  have hm164 : s164.cpu.mem = mE2 := by rw [hs164]; simpa [mE2, mE1] using congrArg (fun m => (m.write64 execAddr bufTblAddr).write64 (spBssAddr P.L (execOff + 8)) 2#64) h161_mem
+  have h164_os : s164.cpu.os = s159.cpu.os := by rw [hs164]; exact h161_os
+  have h164_dev : s164.dev = s159.dev := by rw [hs164]; exact h161_dev
+  have h164_reg_ne9 : ∀ r : BitVec 5, r ≠ 9#5 → s164.cpu.readReg64 (.gpr r) = s161.cpu.readReg64 (.gpr r) := fun r hr => by
+    rw [hs164, setPC_readReg64, setMem_readReg64, setPC_readReg64, readReg64_writeReg64_gpr]
+    by_cases h31 : r = 31#5
+    · subst h31; rfl
+    · simp [h31, hr]
+  have h164_x15 : s164.cpu.readReg64 .x15 = execAddr := (h164_reg_ne9 15#5 (by decide)).trans h161_x15
+  have h164_x20 : s164.cpu.readReg64 (.gpr 20#5) = spBssAddr P.L P.L.slotFdsBssOff :=
+    (h164_reg_ne9 20#5 (by decide)).trans ((h161_pres 20#5 rfl).trans hinv159.x20_eq)
+  have h164_x27 : s164.cpu.readReg64 (.gpr 27#5) = rodataAddr (P.L.tileTableOff + 112 * ti) :=
+    (h164_reg_ne9 27#5 (by decide)).trans ((h161_pres 27#5 rfl).trans hx27)
+  have hT0' := spTileTable_read64 hmemE2 htiS 0 (by decide)
+  have hT0Val : mE2.read64 (rodataAddr (P.L.tileTableOff + 112 * ti)) = BitVec.ofNat 64 pIdx := by
+    simpa [hStProg] using hT0'.1
+  have hsh : BitVec.ofNat 64 pIdx <<< (3 % 64) = BitVec.ofNat 64 (8 * pIdx) := by
+    apply BitVec.eq_of_toNat_eq; simp only [BitVec.toNat_shiftLeft, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (show pIdx < 2 ^ 64 by omega), Nat.shiftLeft_eq]
+    rw [show 2 ^ (3 % 64) = 8 by decide, Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; omega
+  have hFdAddr : s164.cpu.readReg64 (.gpr 20#5) + (s164.cpu.mem.read64 (s164.cpu.readReg64 (.gpr 27#5) + 0#64) <<< (3 % 64)) =
+      spBssAddr P.L (P.L.slotFdsBssOff + 8 * pIdx) := by
+    rw [h164_x20, hm164, h164_x27, BitVec.add_zero, hT0Val, hsh, spBssAddr_add]
+  have hFdE2 : mE2.read64 (spBssAddr P.L (P.L.slotFdsBssOff + 8 * pIdx)) = BitVec.ofNat 64 (4 + pIdx) := by
+    rw [← hinv159.slotFdsMem pIdx hp]; apply read64_eq_of_read8; intro b hb
+    rw [spBssAddr_add]; dsimp only [mE2, mE1]
+    rw [spRead8_write64_out _ _ (by dsimp only [execOff]; omega) (by omega) (by dsimp only [execOff]; omega),
+        spRead8_write64_out _ _ (by dsimp only [execOff]; omega) (by omega) (by dsimp only [execOff]; omega)]
+  have hpre3 : s164.cpu.mem.canRead (s164.cpu.readReg64 (.gpr 27#5) + 0#64) 8 = true := by
+    rw [hm164, h164_x27, BitVec.add_zero]; simpa using hT0'.2
+  have hpre4 : s164.cpu.mem.canRead ((s164.cpu.readReg64 (.gpr 20#5) +
+      (s164.cpu.mem.read64 (s164.cpu.readReg64 (.gpr 27#5) + 0#64) <<< (3 % 64))) + 0#64) 8 = true := by
+    rw [hFdAddr, BitVec.add_zero, hm164]; exact hmemE2.canRead_bss (by omega)
+  refine sp_block_ro 164 7 h164_run h164_pc (hm164 ▸ hmemE2.codeLoaded) ⟨hpre3, hpre4, trivial⟩ ?_
+  intro sPreEx hPreEx_run hPreEx_pc hPreEx_mem _ hPreEx_os hPreEx_dev hPreEx_reg hPreEx_pres
+  refine hcont sPreEx hPreEx_run hPreEx_pc (hPreEx_mem.trans hm164) hmemE2
+    (hPreEx_os.trans h164_os) (hPreEx_dev.trans h164_dev)
+    (hPreEx_reg 8#5)
+    (by have h0 : sPreEx.cpu.readReg64 .x0 = s164.cpu.mem.read64 ((s164.cpu.readReg64 (.gpr 20#5) +
+            (s164.cpu.mem.read64 (s164.cpu.readReg64 (.gpr 27#5) + 0#64) <<< (3 % 64))) + 0#64) := hPreEx_reg 0#5
+        rw [h0, hFdAddr, BitVec.add_zero, hm164, hFdE2])
+    (by have h1 : sPreEx.cpu.readReg64 .x1 =
+          (((0x6448#16).zeroExtend 64 <<< 0 &&& ~~~(0xffff#64 <<< 16)) ||| ((0x4010#16).zeroExtend 64 <<< 16)) := hPreEx_reg 1#5
+        rw [h1]; decide)
+    ((hPreEx_reg 2#5).trans h164_x15)
+    (fun r h0 h1 h2 h8 h9 h15 =>
+      (hPreEx_pres r (blockDoesNotWrite_of_not_contains (allowed := [0#5, 1#5, 2#5, 8#5, 9#5])
+        (by simp only [List.contains_cons, List.contains_nil, beq_false_of_ne h0, beq_false_of_ne h1,
+              beq_false_of_ne h2, beq_false_of_ne h8, beq_false_of_ne h9, Bool.or_false]) rfl)).trans
+      ((h164_reg_ne9 r h9).trans
+        (h161_pres r (blockDoesNotWrite_of_not_contains (allowed := [9#5, 15#5])
+          (by simp only [List.contains_cons, List.contains_nil, beq_false_of_ne h9, beq_false_of_ne h15,
+                Bool.or_false]) rfl))))
 
 private theorem sp_tile_step_ioctl {target : TaskStream.Target} {chain vt buf srv}
     {P : SpatialServerPlan chain vt buf srv} {ctx : SpatialLoadedCtx P}
@@ -595,33 +508,24 @@ private theorem sp_tile_step_stitch {target : TaskStream.Target} {chain vt buf s
   have hT13 := spTileTable_read64 hPost_inv.memOk htiS 13 (by decide)
   let outSrcOff := P.L.tileOutBufBssOff + t.cropY * surfRow tileOutD + 2 * t.cropX
   let outDstOff := P.L.outBaseBssOff + t.outY0 * surfRow fullOutD + 2 * t.outX0
-  refine sp_ldr64 174 .x0 .x27 0x48#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 9)) (spBssAddr P.L outDstOff)
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [hPost_x27, rodataAddr_add])
-    hT9.2 (by simpa [hStEq, spBssAddr, outDstOff, fullOutD] using hT9.1) ?_
-  refine sp_ldr64 175 .x1 .x27 0x40#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 8)) (spBssAddr P.L outSrcOff)
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_x27, rodataAddr_add])
-    hT8.2 (by simpa [hStEq, spBssAddr, outSrcOff, tileOutD] using hT8.1) ?_
-  refine sp_ldr64 176 .x2 .x19 0xa8#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 21)) (BitVec.ofNat 64 P.L.totalOutC)
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_inv.x19_eq]; unfold CFG_VADDR; decide) hcfg21.2 hcfg21.1 ?_
-  refine sp_ldr64 177 .x3 .x27 0x50#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 10)) (BitVec.ofNat 64 t.outH)
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_x27, rodataAddr_add])
-    hT10.2 (by simpa [hStEq] using hT10.1) ?_
-  refine sp_ldr64 178 .x4 .x27 0x58#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 11)) (BitVec.ofNat 64 (2 * t.outW))
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_x27, rodataAddr_add])
-    hT11.2 (by simpa [hStEq] using hT11.1) ?_
-  refine sp_ldr64 179 .x5 .x19 0xb0#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 22)) (BitVec.ofNat 64 (surfPlane fullOutD))
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_inv.x19_eq]; unfold CFG_VADDR; decide) hcfg22.2 hcfg22.1 ?_
-  refine sp_ldr64 180 .x6 .x19 0xb8#64 (BitVec.ofNat 64 (CFG_VADDR + 8 * 23)) (BitVec.ofNat 64 (surfRow fullOutD))
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_inv.x19_eq]; unfold CFG_VADDR; decide) hcfg23.2 hcfg23.1 ?_
-  refine sp_ldr64 181 .x7 .x27 0x60#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 12)) (BitVec.ofNat 64 (surfPlane tileOutD))
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_x27, rodataAddr_add])
-    hT12.2 (by simpa [hStEq, tileOutD] using hT12.1) ?_
-  refine sp_ldr64 182 .x8 .x27 0x68#64 (rodataAddr (P.L.tileTableOff + 112 * ti + 8 * 13)) (BitVec.ofNat 64 (surfRow tileOutD))
-    hPost_inv.running rfl hPost_inv.memOk.codeLoaded (by simp [readReg64_writeReg64_gpr, hPost_x27, rodataAddr_add])
-    hT13.2 (by simpa [hStEq, tileOutD] using hT13.1) ?_
-  refine sp_bl 183 271 0x160#64 hPost_inv.running rfl hPost_inv.memOk.codeLoaded ?_
-  apply srv_with_state; intro sPreS hsPreS
-  have hPreS_mem : sPreS.cpu.mem = sPost.cpu.mem := by rw [hsPreS]; rfl
+  have hTAddr : ∀ k : Nat, sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * k) =
+      rodataAddr (P.L.tileTableOff + 112 * ti + 8 * k) := fun k => by rw [hPost_x27, rodataAddr_add]
+  have hCfgAddr : ∀ k : Nat, sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * k) =
+      BitVec.ofNat 64 (CFG_VADDR + 8 * k) := fun k => by
+    rw [hPost_inv.x19_eq]; apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+  have hrT : ∀ (k : Nat) (hk : k < 14), sPost.cpu.mem.canRead (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * k)) 8 = true :=
+    fun k hk => by rw [hTAddr k]; exact (spTileTable_read64 hPost_inv.memOk htiS k hk).2
+  have hrC21 : sPost.cpu.mem.canRead (sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * 21)) 8 = true := by
+    rw [hCfgAddr 21]; exact hcfg21.2
+  have hrC22 : sPost.cpu.mem.canRead (sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * 22)) 8 = true := by
+    rw [hCfgAddr 22]; exact hcfg22.2
+  have hrC23 : sPost.cpu.mem.canRead (sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * 23)) 8 = true := by
+    rw [hCfgAddr 23]; exact hcfg23.2
+  refine sp_block_ro 174 9 hPost_inv.running rfl hPost_inv.memOk.codeLoaded
+    ⟨hrT 9 (by decide), hrT 8 (by decide), hrC21, hrT 10 (by decide), hrT 11 (by decide),
+     hrC22, hrC23, hrT 12 (by decide), hrT 13 (by decide), trivial⟩ ?_
+  intro s183 h183_run h183_pc h183_mem _ h183_os h183_dev h183_reg h183_pres
+  refine sp_bl 183 271 0x160#64 h183_run h183_pc (h183_mem ▸ hPost_inv.memOk.codeLoaded) ?_
   have hFullOutSpanEq : P.L.totalOutputBytes = surfSpan fullOutD := P.totalOutputBytes_eq
   have hOutPos := P.fullOut_pos
   have hDstRowGe : 2 * t.outW ≤ surfRow fullOutD :=
@@ -663,35 +567,51 @@ private theorem sp_tile_step_stitch {target : TaskStream.Target} {chain vt buf s
       have hd := hDstBound p1 hp1 r1 hr1; have hs := hSrcBound p2 hp2 r2 hr2
       rw [spBssAddr_add, spBssAddr_add]
       exact bss_addr_ne_of_disjoint (by omega) (by omega) (by dsimp only [outDstOff, outSrcOff]; omega))
-    (by rw [hsPreS]; exact hPost_inv.running) (by rw [hsPreS]; rfl) (hPreS_mem ▸ hPost_inv.memOk.codeLoaded)
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsPreS]; simp [readReg64_writeReg64_gpr])
-    (fun c hc r hr => by rw [hPreS_mem, spBssAddr_add]; have := hDstBound c hc r hr; exact hPost_inv.memOk.canWrite_bss (by dsimp only [outDstOff]; omega))
-    (fun c hc r hr => by rw [hPreS_mem, spBssAddr_add]; have := hSrcBound c hc r hr; exact hPost_inv.memOk.canRead_bss (by omega)) ?_
+    h183_run rfl (h183_mem ▸ hPost_inv.memOk.codeLoaded)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h0 : s183.cpu.readReg64 .x0 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * 9)) := h183_reg 0#5
+        rw [h0, hTAddr 9]; simpa [hStEq, spBssAddr, outDstOff, fullOutD] using hT9.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h1 : s183.cpu.readReg64 .x1 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * 8)) := h183_reg 1#5
+        rw [h1, hTAddr 8]; simpa [hStEq, spBssAddr, outSrcOff, tileOutD] using hT8.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h2 : s183.cpu.readReg64 .x2 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * 21)) := h183_reg 2#5
+        rw [h2, hCfgAddr 21]; exact hcfg21.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h3 : s183.cpu.readReg64 .x3 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * 10)) := h183_reg 3#5
+        rw [h3, hTAddr 10]; simpa [hStEq] using hT10.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h4 : s183.cpu.readReg64 .x4 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * 11)) := h183_reg 4#5
+        rw [h4, hTAddr 11]; simpa [hStEq] using hT11.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h5 : s183.cpu.readReg64 .x5 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * 22)) := h183_reg 5#5
+        rw [h5, hCfgAddr 22]; exact hcfg22.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h6 : s183.cpu.readReg64 .x6 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 19#5) + BitVec.ofNat 64 (8 * 23)) := h183_reg 6#5
+        rw [h6, hCfgAddr 23]; exact hcfg23.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h7 : s183.cpu.readReg64 .x7 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * 12)) := h183_reg 7#5
+        rw [h7, hTAddr 12]; simpa [hStEq, tileOutD] using hT12.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]
+        have h8 : s183.cpu.readReg64 .x8 = sPost.cpu.mem.read64 (sPost.cpu.readReg64 (.gpr 27#5) + BitVec.ofNat 64 (8 * 13)) := h183_reg 8#5
+        rw [h8, hTAddr 13]; simpa [hStEq, tileOutD] using hT13.1)
+    (by rw [setPC_readReg64, readReg64_writeReg64_gpr_self _ (by decide)])
+    (fun c hc r hr => by rw [setPC_mem, writeReg64_mem, h183_mem, spBssAddr_add]; have := hDstBound c hc r hr; exact hPost_inv.memOk.canWrite_bss (by dsimp only [outDstOff]; omega))
+    (fun c hc r hr => by rw [setPC_mem, writeReg64_mem, h183_mem, spBssAddr_add]; have := hSrcBound c hc r hr; exact hPost_inv.memOk.canRead_bss (by omega)) ?_
   intro s184 h184_run h184_pc h184_fr h184_cop h184_oth h184_os h184_dev h184_reg
+  simp only [setPC_mem, writeReg64_mem, setPState_mem, h183_mem] at h184_fr h184_cop h184_oth
   have h184_presBelowOut : ∀ off < P.L.outBaseBssOff,
       s184.cpu.mem.read8 (spBssAddr P.L off) = sPost.cpu.mem.read8 (spBssAddr P.L off) := fun off hoff => by
     rw [h184_oth _ (fun c hc r hr b hb => by
-          have := hDstBound c hc r hr; rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by dsimp only [outDstOff]; omega) (by omega) (by dsimp only [outDstOff]; omega)),
-        hPreS_mem]
+          have := hDstBound c hc r hr; rw [spBssAddr_add]; exact bss_addr_ne_of_disjoint (by dsimp only [outDstOff]; omega) (by omega) (by dsimp only [outDstOff]; omega))]
   have h184_inv : SpatialExecInv P ctx s184 P.L.numSlots shmBase :=
     spatialExecInv_of_mem_change hPost_inv h184_run
-      (hPost_inv.memOk.of_perm_meta_frozen (hPreS_mem ▸ h184_fr.1)
-        (fun a => (h184_fr.2.1 a).trans (by rw [hPreS_mem])) (fun a ha => h184_fr.2.2 a (by rw [hPreS_mem]; exact ha)))
-      (hPost_inv.shmMapped.of_perm_meta
-        (fun a => (h184_fr.2.1 a).trans (by rw [hPreS_mem])) (fun a ha => h184_fr.2.2 a (by rw [hPreS_mem]; exact ha)))
+      (hPost_inv.memOk.of_perm_meta_frozen h184_fr.1 h184_fr.2.1 h184_fr.2.2)
+      (hPost_inv.shmMapped.of_perm_meta h184_fr.2.1 h184_fr.2.2)
       (fun k hk => by
         rw [← hPost_inv.slotFdsMem k hk]; apply read64_eq_of_read8; intro b hb
         rw [spBssAddr_add]; exact h184_presBelowOut _ (by omega))
-      (h184_os.trans (by rw [hsPreS]; rfl)) (h184_dev.trans (by rw [hsPreS]))
+      (h184_os.trans h183_os) (h184_dev.trans h183_dev)
       (fun r hr => (h184_reg r (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)
         (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)
         (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)
@@ -702,12 +622,12 @@ private theorem sp_tile_step_stitch {target : TaskStream.Target} {chain vt buf s
         (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)
         (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)
         (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)).trans
-        (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> simp [hsPreS, readReg64_writeReg64_gpr]))
+        (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide)]
+            exact h183_pres r (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> rfl)))
   have h184_shm : shmUnchanged sPost s184 :=
     sp_shmUnchanged_of_readBytes hPost_inv h184_inv fun k hk => by
       rw [h184_oth _ (fun c hc r hr b hb => by
-            have := hDstBound c hc r hr; rw [spBssAddr_add]; exact sp_shm_bss_addr_ne hPost_inv.shmMapped hk (by dsimp only [outDstOff]; omega)),
-          hPreS_mem]
+            have := hDstBound c hc r hr; rw [spBssAddr_add]; exact sp_shm_bss_addr_ne hPost_inv.shmMapped hk (by dsimp only [outDstOff]; omega))]
   have h184_outRef : MemRefinesSpatialOutputs s184.cpu.mem (spBssAddr P.L P.L.outBaseBssOff)
       P.L.totalOutC P.L.fullOutH P.L.fullOutW P.fullDesc.outputs (W.accAt ⟨ti + 1, Nat.succ_lt_succ hti⟩) := by
     rcases W.accStep ⟨ti, hti⟩ with ⟨_, hAccEq⟩
@@ -716,7 +636,7 @@ private theorem sp_tile_step_stitch {target : TaskStream.Target} {chain vt buf s
       ⟨hOutY, hOutX⟩ ⟨hCropY, hCropX⟩ (by change surfSpan fullOutD < 2 ^ 64; omega)
       hEx_outRef (surfaceRefines_refl _) hYSize hEx_tileOutMem
       (fun c hc r hr b hb => by
-        have hcp := h184_cop c hc r hr b hb; rw [hPreS_mem] at hcp
+        have hcp := h184_cop c hc r hr b hb
         have hDstAddr : spBssAddr P.L outDstOff = spBssAddr P.L P.L.outBaseBssOff +
             BitVec.ofNat 64 (t.outY0 * surfRow fullOutD + 2 * t.outX0) := by
           dsimp only [outDstOff]; rw [spBssAddr_add, Nat.add_assoc]
@@ -725,7 +645,7 @@ private theorem sp_tile_step_stitch {target : TaskStream.Target} {chain vt buf s
           dsimp only [outSrcOff]; rw [spBssAddr_add, Nat.add_assoc]
         rw [← hDstAddr, ← hSrcAddr]; exact hcp)
       (fun a ha => by
-        rw [← hPreS_mem]; apply h184_oth a; intro c hc r hr b hb
+        apply h184_oth a; intro c hc r hr b hb
         have hDstAddr : spBssAddr P.L outDstOff = spBssAddr P.L P.L.outBaseBssOff +
             BitVec.ofNat 64 (t.outY0 * surfRow fullOutD + 2 * t.outX0) := by
           dsimp only [outDstOff]; rw [spBssAddr_add, Nat.add_assoc]
@@ -733,28 +653,28 @@ private theorem sp_tile_step_stitch {target : TaskStream.Target} {chain vt buf s
   -- 184..186: increment x26, advance x27 by 112, branch back to tile_loop (144)
   have h184_x26 : s184.cpu.readReg64 .x26 = BitVec.ofNat 64 ti :=
     (h184_reg 26#5 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).trans
-      (by rw [hsPreS]; simp [readReg64_writeReg64_gpr, hPost_x26])
+      (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]; exact (h183_pres 26#5 rfl).trans hPost_x26)
   have h184_x27 : s184.cpu.readReg64 .x27 = rodataAddr (P.L.tileTableOff + 112 * ti) :=
     (h184_reg 27#5 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).trans
-      (by rw [hsPreS]; simp [readReg64_writeReg64_gpr, hPost_x27])
-  refine sp_addImm 184 .x26 .x26 1#12 false (BitVec.ofNat 64 (ti + 1)) h184_inv.running h184_pc h184_inv.memOk.codeLoaded
-    (by rw [h184_x26]; apply BitVec.eq_of_toNat_eq; simp) ?_
-  refine sp_addImm 185 .x27 .x27 112#12 false (rodataAddr (P.L.tileTableOff + 112 * (ti + 1))) h184_inv.running rfl h184_inv.memOk.codeLoaded
-    (by simp [readReg64_writeReg64_gpr, h184_x27, rodataAddr_add]; exact congrArg rodataAddr (by omega)) ?_
-  refine sp_b 186 144 0xffffffffffffff58#64 h184_inv.running rfl h184_inv.memOk.codeLoaded ?_
-  apply srv_with_state; intro sEnd hsEnd
-  have hEnd_inv : SpatialExecInv P ctx sEnd P.L.numSlots shmBase :=
-    spatialExecInv_of_unchanged h184_inv (by rw [hsEnd]; exact h184_inv.running) (by rw [hsEnd]; rfl) (by rw [hsEnd]; rfl)
-      (by rw [hsEnd]) (fun r hr => by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> simp [hsEnd, readReg64_writeReg64_gpr])
-  exact hcont sEnd hEnd_inv (by rw [hsEnd]; rfl)
-    (by rw [hsEnd]; exact h184_os.trans (by rw [hsPreS]; rfl))
-    (by rw [hsEnd]; exact h184_dev.trans (by rw [hsPreS]))
-    (by rw [hsEnd]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsEnd]; simp [readReg64_writeReg64_gpr])
-    (by rw [hsEnd]; exact h184_outRef)
-    (fun off hoff => by rw [hsEnd]; exact h184_presBelowOut off hoff)
+      (by rw [setPC_readReg64, readReg64_writeReg64_gpr_ne _ (by decide)]; exact (h183_pres 27#5 rfl).trans hPost_x27)
+  refine sp_block_ro 184 2 h184_inv.running h184_pc h184_inv.memOk.codeLoaded trivial ?_
+  intro s186 h186_run h186_pc h186_mem _ h186_os h186_dev h186_reg h186_pres
+  refine sp_b 186 144 0xffffffffffffff58#64 h186_run h186_pc (h186_mem ▸ h184_inv.memOk.codeLoaded) ?_
+  have hEnd_inv : SpatialExecInv P ctx ⟨s186.cpu.setPC (pcAt 144), s186.dev⟩ P.L.numSlots shmBase :=
+    spatialExecInv_of_unchanged h184_inv h186_run h186_mem (by rw [setPC_os, h186_os]) (by rw [h186_dev])
+      (fun r hr => h186_pres r (by rcases hr with rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> rfl))
+  exact hcont _ hEnd_inv rfl
+    (h186_os.trans (h184_os.trans h183_os))
+    (h186_dev.trans (h184_dev.trans h183_dev))
+    (by have h26 : s186.cpu.readReg64 .x26 = s184.cpu.readReg64 .x26 + 1#64 := h186_reg 26#5
+        rw [setPC_readReg64, h26, h184_x26]; apply BitVec.eq_of_toNat_eq; simp)
+    (by have h27 : s186.cpu.readReg64 .x27 = s184.cpu.readReg64 .x27 + 112#64 := h186_reg 27#5
+        rw [setPC_readReg64, h27, h184_x27, show (112#64 : BitVec 64) = BitVec.ofNat 64 112 from rfl, rodataAddr_add]
+        exact congrArg rodataAddr (by omega))
+    (h186_mem ▸ h184_outRef)
+    (fun off hoff => by rw [setPC_mem, h186_mem]; exact h184_presBelowOut off hoff)
     (sp_shmUnchanged_trans hPost_inv h184_inv h184_shm
-      (sp_shmUnchanged_of_readBytes h184_inv hEnd_inv fun _ _ => by rw [hsEnd]; rfl))
+      (sp_shmUnchanged_of_readBytes h184_inv hEnd_inv fun _ _ => by rw [setPC_mem, h186_mem]))
 
 -- ============================================================================
 -- 3. Tile Loop (`pcAt 144 → 187`) & Full Frame Execution (`pcAt 139 → 187`)

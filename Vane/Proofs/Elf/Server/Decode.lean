@@ -1,6 +1,7 @@
 module
 
 public import Vane.Elf.ServerEmit
+import Vane.Proofs.Elf.Core.CodeTree
 import all Vane.Elf.ServerEmit
 import all Vane.Proofs.Elf.Core.Decode
 import Vane.Proofs.Elf.Core.StepComb
@@ -22,6 +23,7 @@ open Vane.Elf
 open Vane.Elf.AArch64
 open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.Core.StepComb
+open Vane.Proofs.Elf.Core.CodeTree
 
 -- ============================================================================
 -- 1. Label Table & Chunked Concrete Assembly of `serverStartAsmItems`
@@ -181,25 +183,33 @@ theorem serverStartInstrs_length :
   rcases serverStartChunk_lens with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩
   omega
 
-/-- O(1)-depth chunked instruction lookup into `serverStartInstrs` (evaluates at most one
-    ≤ 38-element chunk in the kernel, eliminating recursion depth blowups for high indices). -/
-def serverStartInstrAt (idx : Nat) : AsmInstr :=
-  if idx < 38 then (resolvedServerStartChunk 0 0)[idx]?.getD .svc0
-  else if idx < 75 then (resolvedServerStartChunk 38 1)[idx - 38]?.getD .svc0
-  else if idx < 110 then (resolvedServerStartChunk 75 2)[idx - 75]?.getD .svc0
-  else if idx < 145 then (resolvedServerStartChunk 110 3)[idx - 110]?.getD .svc0
-  else if idx < 179 then (resolvedServerStartChunk 145 4)[idx - 145]?.getD .svc0
-  else if idx < 212 then (resolvedServerStartChunk 179 5)[idx - 179]?.getD .svc0
-  else if idx < 244 then (resolvedServerStartChunk 212 6)[idx - 212]?.getD .svc0
-  else if idx < 277 then (resolvedServerStartChunk 244 7)[idx - 244]?.getD .svc0
-  else (resolvedServerStartChunk 277 8)[idx - 277]?.getD .svc0
+private def serverCodeTree : CodeTree :=
+  .branch 145
+    (.branch 75
+      (.branch 38 (.chunk (resolvedServerStartChunk 0 0)) (.chunk (resolvedServerStartChunk 38 1)))
+      (.branch 35 (.chunk (resolvedServerStartChunk 75 2)) (.chunk (resolvedServerStartChunk 110 3))))
+    (.branch 67
+      (.branch 34 (.chunk (resolvedServerStartChunk 145 4)) (.chunk (resolvedServerStartChunk 179 5)))
+      (.branch 65
+        (.branch 32 (.chunk (resolvedServerStartChunk 212 6)) (.chunk (resolvedServerStartChunk 244 7)))
+        (.chunk (resolvedServerStartChunk 277 8))))
 
-/-- `serverStartInstrs[idx]` equals the O(1)-depth chunked lookup `serverStartInstrAt idx`. -/
+/-- `O(log K)` balanced-tree instruction lookup into `serverStartInstrs`. -/
+def serverStartInstrAt (idx : Nat) : AsmInstr :=
+  serverCodeTree.lookupD idx
+
+/-- `serverStartInstrs[idx]` equals the balanced-tree lookup `serverStartInstrAt idx`. -/
 theorem serverStartInstrs_getElem_eq_at (idx : Nat) (h : idx < 278) :
     serverStartInstrs[idx]'(serverStartInstrs_length ▸ h) = serverStartInstrAt idx := by
   rcases serverStartChunk_lens with ⟨h0, h1, h2, h3, h4, h5, h6, h7, h8⟩
-  exact list_append9_getElem .svc0 _ _ _ _ _ _ _ _ _ 38 37 35 35 34 33 32 33 1
-    h0 h1 h2 h3 h4 h5 h6 h7 h8 idx (serverStartInstrs_length ▸ h)
+  have hto : serverCodeTree.toList = serverStartInstrs := by
+    simp only [serverCodeTree, serverStartInstrs, CodeTree.toList, List.append_assoc]
+  have hwf : serverCodeTree.WellFormed := by
+    simp only [serverCodeTree, CodeTree.WellFormed, CodeTree.toList, List.length_append,
+      h0, h1, h2, h3, h4, h5, h6, h7, and_self]
+  have h' : idx < serverCodeTree.toList.length := hto.symm ▸ (serverStartInstrs_length ▸ h)
+  have heq := CodeTree.lookupD_eq_getElem hwf idx h'
+  simpa only [hto, serverStartInstrAt] using heq
 
 /-- Concrete byte length of `encodeInstrs serverStartInstrs` (`1112` bytes). -/
 theorem encodeInstrs_serverStartInstrs_size :

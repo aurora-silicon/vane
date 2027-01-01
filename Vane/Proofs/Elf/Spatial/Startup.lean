@@ -31,6 +31,7 @@ open Vane.Elf
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
+open Vane.Proofs.Elf.Core.CodeTree
 open Vane.Proofs.Elf.Core.StartupComb
 open Vane.Proofs.Elf.ServerStepComb
 open Vane.Proofs.Elf.ServerLoader
@@ -43,16 +44,16 @@ open Vane.Proofs.Elf.SpatialServerIo
 open Vane.Proofs.Elf.SpatialServerPayloadIo
 
 private theorem spMmapShmFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
-    ServerMmapShmFetches m 45 0x90#64 0x2e4#64 := fun k hk => by
-  match k with | 0|1|2|3|4|5|6|7|8|9|10 => exact hc.fetch _ (by decide) | _ + 11 => omega
+    ServerMmapShmFetches m 45 0x90#64 0x2e4#64 :=
+  fetch_table_of_check hc.fetch rfl
 
 private theorem spErr3UnmappedFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
-    ShutdownErr3UnmappedFetches m 239 22#5 := fun k hk => by
-  match k with | 0|1|2|3|4|5|6|7 => exact hc.fetch _ (by decide) | _ + 8 => omega
+    ShutdownErr3UnmappedFetches m 239 22#5 :=
+  fetch_table_of_check hc.fetch rfl
 
 private theorem spOnnxShutdownFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
-    OnnxShutdownFetches m 56 78 235 0x20c#64 := fun k hk => by
-  match k with | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14 => exact hc.fetch _ (by decide) | _ + 15 => omega
+    OnnxShutdownFetches m 56 78 235 0x20c#64 :=
+  fetch_table_of_check hc.fetch rfl
 
 -- ============================================================================
 -- 1. Clauses (1) & (2): Load-Once Healthy Startup & Fail-Closed `deviceFault`
@@ -194,7 +195,7 @@ private theorem sp_cleanup_mapped_run {target : TaskStream.Target} {chain vt buf
     (shmBase := shmBase) (exitCode := exitCode) (osBefore := osBefore) (trBefore := trBefore)
     (by decide) hCodeMask hBaseNe0 (by omega) (by omega) hShmEnd (by rcases hDisj with hL | hR <;> omega)
     hInv.running hPc hInv.memOk
-    (fun m hm => show CleanupMappedFetches m 240 0x90#64 22#5 from fun k hk => by match k with | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15 => exact hm.codeLoaded.fetch _ (by decide) | _ + 16 => omega)
+    (fun m hm => show CleanupMappedFetches m 240 0x90#64 22#5 from fetch_table_of_check hm.codeLoaded.fetch rfl)
     (fun m hm k hk => by rw [show BitVec.ofNat 64 (P.L.seg1Vaddr + P.L.slotFdsBssOff) + BitVec.ofNat 64 (8 * k) = spBssAddr P.L (P.L.slotFdsBssOff + 8 * k) by unfold spBssAddr; rw [bv64_add_ofNat, Nat.add_assoc]]; exact hm.canRead_bss (by omega))
     hInv.x19_eq hInv.x20_eq hInv.x21_eq hInv.x28_eq hX22 (hCfgAddr ▸ hcfg18.2) (hCfgAddr ▸ hcfg18.1)
     (fun _ => by rw [hInv.dmabufsNone]) (fun _ => by rw [hInv.fencesNone])

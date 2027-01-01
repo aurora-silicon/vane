@@ -31,6 +31,7 @@ open Vane.Proofs.Elf.Decode
 open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
+open Vane.Proofs.Elf.Core.CodeTree
 open Vane.Proofs.Elf.Core.LeafMem
 open Vane.Proofs.Elf.Core.OnnxFramingComb
 open Vane.Proofs.Elf.ServerStepComb
@@ -48,11 +49,8 @@ open Vane.Proofs.Elf.SpatialServerPayloadIo
 -- ============================================================================
 
 private theorem spResp20Fetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
-    Resp20Fetches m 198 := fun k hk => by
-  match k with
-  | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23 =>
-    exact hc.fetch_eq (by decide) rfl
-  | _ + 24 => omega
+    Resp20Fetches m 198 :=
+  fetch_table_of_check hc.fetch rfl
 
 private theorem spExecInv_after_resp20 {chain vt buf srv} {P : SpatialServerPlan chain vt buf srv}
     {ctx : SpatialLoadedCtx P} {s s' : VaneState} {shmBase : BitVec 64}
