@@ -412,8 +412,28 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
         runStart := runEnd
     pure (plans, peakL2)
 
+  -- Count consumer reads per representative buffer so re-promotion prioritizes highest DRAM traffic savings.
+  let mut useCountOf : Array Nat := Array.replicate n 0
+  for ti in [:n] do
+    for iv in prepTasks[ti]!.inputs do
+      let effIv := match readSubviewOf.find? fun e => e.1 == iv with
+        | some (_, par, _, _) => par
+        | none => iv
+      if let some (.inr prodRep) := lookupAssoc vidToOwner effIv then
+        useCountOf := useCountOf.set! prodRep (useCountOf[prodRep]! + 1)
+
+  let buildL2LiveBufs (ids : Array Nat) : List LiveBuf :=
+    ids.toList.map fun rep => {
+      id := rep
+      bytes := l2ResidentBytes4D bufShapeOf[rep]!
+      first := firstTaskOf[rep]!
+      last := lastTaskOf[rep]!
+      priority := lastTaskOf[rep]! - firstTaskOf[rep]!
+    }
+
   -- Selective L2 <-> DRAM spilling loop (total, bounded by `autoL2.size + 1` iterations!)
   let mut curAutoL2 := autoL2
+  let mut spilledAutoL2 : Array Nat := #[]
   let mut placedL2 : List PlacedBuf := []
   let mut taskPlans : Array MachineTilePlan := #[]
   let mut peakL2 : Nat := 0
@@ -422,14 +442,7 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
 
   for _ in [:autoL2.size + 1] do
     let l2Ids := pinnedL2 ++ curAutoL2
-    let liveBufs : List LiveBuf := l2Ids.toList.map fun rep => {
-      id := rep
-      bytes := l2ResidentBytes4D bufShapeOf[rep]!
-      first := firstTaskOf[rep]!
-      last := lastTaskOf[rep]!
-      priority := lastTaskOf[rep]! - firstTaskOf[rep]!
-    }
-    let trialPlaced := allocateL2Buffers liveBufs
+    let trialPlaced := allocateL2Buffers (buildL2LiveBufs l2Ids)
     let l2Top := topOf trialPlaced
     let attempt : Except (Option Nat × String) (Array MachineTilePlan × Nat) :=
       if l2Top > l2CapacityBytes then
@@ -453,22 +466,37 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           throw s!"forced L2 placement exceeds 2 MiB capacity: {msg}"
         else
           throw s!"graph compilation failed even with all intermediates in DRAM: {msg}"
-      -- Selective spill: pick highest-cost (`bytes * lifetime`, weighted by over-cap hits on aggregate overflow)
-      -- among live auto-L2 candidates at `failTask?` so long skips spill first while hot ops stay in L2!
+      -- Selective spill: track actual placed overflow (`p.hi > l2CapacityBytes`) so fragmentation
+      -- cliffs spill only buffers live during the overflow rather than unrelated tensors.
       let liveAuto : Array Nat := match failTask? with
         | some ft => curAutoL2.filter fun rep => firstTaskOf[rep]! <= ft && ft <= lastTaskOf[rep]!
         | none => #[]
-      let pool : Array Nat := if liveAuto.isEmpty then curAutoL2 else liveAuto
+      let overCapTasks : Array Bool :=
+        if failTask?.isSome then Array.replicate n false
+        else Id.run do
+          let mut flags : Array Bool := Array.replicate n false
+          for p in trialPlaced do
+            if p.hi > l2CapacityBytes then
+              for t in [p.first : p.last + 1] do
+                if t < n then
+                  flags := flags.set! t true
+          return flags
+      let overAuto : Array Nat :=
+        if failTask?.isSome then #[]
+        else curAutoL2.filter fun rep => Id.run do
+          for t in [firstTaskOf[rep]! : lastTaskOf[rep]! + 1] do
+            if t < n && overCapTasks[t]! then return true
+          return false
+      let pool : Array Nat :=
+        if !liveAuto.isEmpty then liveAuto
+        else if !overAuto.isEmpty then overAuto
+        else curAutoL2
       let overCapHits : Nat → Nat :=
         if failTask?.isSome then fun _ => 0
         else fun cand => Id.run do
           let mut cnt := 0
           for t in [firstTaskOf[cand]! : lastTaskOf[cand]! + 1] do
-            let mut sumB := 0
-            for j in l2Ids do
-              if firstTaskOf[j]! <= t && t <= lastTaskOf[j]! then
-                sumB := sumB + l2ResidentBytes4D bufShapeOf[j]!
-            if sumB > l2CapacityBytes then cnt := cnt + 1
+            if t < n && overCapTasks[t]! then cnt := cnt + 1
           return cnt
       let spillCost := fun (rep : Nat) =>
         let bytes := l2ResidentBytes4D bufShapeOf[rep]!
@@ -485,10 +513,33 @@ def planMemory (prog : AneProgram) : Except String MachineProgram := do
           bestHits := h
           bestCost := c
       curAutoL2 := curAutoL2.filter fun x => x != victim
+      spilledAutoL2 := spilledAutoL2.push victim
       dramIds := dramIds.push victim
 
   if !solved then
     throw s!"MemoryPlan: failed to fit within 2 MiB L2: {lastErr}"
+
+  -- Greedy DRAM-traffic-ordered re-promotion pass: recover auto-L2 candidates spilled before a
+  -- larger conflicting tensor was evicted, keeping every accepted plan verified by `tryPlanAll`.
+  if !spilledAutoL2.isEmpty then
+    let dramTrafficOf (rep : Nat) : Nat :=
+      dramScratchBytes4D bufShapeOf[rep]! * (1 + useCountOf[rep]!)
+    let sortedSpilled := spilledAutoL2.toList.mergeSort fun a b =>
+      let ta := dramTrafficOf a
+      let tb := dramTrafficOf b
+      if ta != tb then ta > tb else a < b
+    for cand in sortedSpilled do
+      let trialAuto := curAutoL2.push cand
+      let trialPlaced := allocateL2Buffers (buildL2LiveBufs (pinnedL2 ++ trialAuto))
+      if topOf trialPlaced <= l2CapacityBytes then
+        match tryPlanAll trialPlaced with
+        | .ok (ps, pk) =>
+          curAutoL2 := trialAuto
+          placedL2 := trialPlaced
+          taskPlans := ps
+          peakL2 := pk
+          dramIds := dramIds.filter fun x => x != cand
+        | .error _ => pure ()
 
   -- Pack spilled DRAM intermediates into BAR 3 scratch via `Vane.Alloc.allocate` for interval reuse!
   let dramLiveBufs : List LiveBuf := dramIds.toList.map fun rep => {
