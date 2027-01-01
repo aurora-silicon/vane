@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -134,9 +135,12 @@ def canonicalize_fp16(arr: "np.ndarray", name: str = "tensor") -> "np.ndarray":
     import numpy as np
 
     arr_np = np.asarray(arr)
-    arr16 = np.ascontiguousarray(np.clip(arr_np, -65504.0, 65504.0), dtype="<f2")
+    if not np.all(np.isfinite(arr_np)):
+        raise ValueError(f"Tensor '{name}' contains non-finite values")
+    with np.errstate(over="ignore"):
+        arr16 = np.ascontiguousarray(arr_np, dtype="<f2")
     if not np.all(np.isfinite(arr16)):
-        raise ValueError(f"Tensor '{name}' contains non-finite values after FP16 cast")
+        raise ValueError(f"Tensor '{name}' overflows finite FP16")
     u = arr16.view(np.uint16).copy()
     u = np.where(u == 0x8000, np.uint16(0x0000), u)
     return u.view("<f2").reshape(arr16.shape)
@@ -539,6 +543,431 @@ def _consumer_local_topo(
     return ordered
 
 
+def _to_exact_int(x: object) -> Optional[int]:
+    """Convert an exact integer value (rejecting None, bool, non-finite, or fractional values)."""
+    import numpy as np
+
+    if x is None or isinstance(x, (bool, np.bool_)):
+        return None
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating)):
+        xf = float(x)
+        if not math.isfinite(xf) or not xf.is_integer():
+            return None
+        return int(xf)
+    return None
+
+
+def _to_numeric_float_array(arr: "np.ndarray") -> Optional["np.ndarray"]:
+    """Convert an array to finite float64, returning None if any element is None, bool, or non-numeric."""
+    import numpy as np
+
+    flat = arr.reshape(-1).tolist()
+    vals: List[float] = []
+    for elem in flat:
+        if elem is None or isinstance(elem, (bool, np.bool_)):
+            return None
+        try:
+            v = float(elem)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v):
+            return None
+        vals.append(v)
+    return np.array(vals, dtype=np.float64).reshape(arr.shape)
+
+
+def _to_exact_int_object_array(arr: "np.ndarray") -> Optional["np.ndarray"]:
+    """Return an object array of exact Python ints if `arr` is integer-typed (not bool), else None."""
+    import numpy as np
+
+    if arr.dtype == np.bool_:
+        return None
+    if np.issubdtype(arr.dtype, np.integer):
+        vals = [int(x) for x in arr.reshape(-1).tolist()]
+        return np.array(vals, dtype=object).reshape(arr.shape)
+    if arr.dtype == object:
+        vals = []
+        for x in arr.reshape(-1).tolist():
+            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)):
+                return None
+            vals.append(int(x))
+        return np.array(vals, dtype=object).reshape(arr.shape)
+    return None
+
+
+def _merge_shapes(
+    a: Optional[List[Optional[int]]],
+    b: Optional[List[Optional[int]]],
+) -> Optional[List[Optional[int]]]:
+    """Merge two partial static shapes, failing closed on rank or concrete-dim conflict."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if len(a) != len(b):
+        return None
+    merged: List[Optional[int]] = []
+    for da, db in zip(a, b):
+        if da is not None and db is not None and da != db:
+            return None
+        merged.append(da if da is not None else db)
+    return merged
+
+
+def _resolve_static_shape(
+    tensor_name: str,
+    init_map: Dict[str, "onnx.TensorProto"],
+    prod_map: Dict[str, "onnx.NodeProto"],
+    shape_map: Dict[str, List[Optional[int]]],
+    seen: set,
+) -> Optional[List[Optional[int]]]:
+    """Resolve static dimensions for a tensor (None marks an unknown/dynamic dim)."""
+    known: Optional[List[Optional[int]]] = (
+        list(shape_map[tensor_name]) if tensor_name in shape_map else None
+    )
+    if known is not None and all(d is not None for d in known):
+        return known
+    if tensor_name in init_map:
+        return _merge_shapes(known, [int(d) for d in init_map[tensor_name].dims])
+    if tensor_name in seen:
+        return None
+    if tensor_name not in prod_map:
+        return known
+    seen.add(tensor_name)
+    try:
+        n = prod_map[tensor_name]
+        inferred: Optional[List[Optional[int]]] = None
+        if n.op_type == "Reshape" and len(n.input) >= 2:
+            sh_arr = _resolve_const_array(n.input[1], init_map, prod_map, shape_map, seen)
+            if sh_arr is not None and sh_arr.ndim == 1:
+                in_sh = _resolve_static_shape(n.input[0], init_map, prod_map, shape_map, seen)
+                allowzero = any(a.name == "allowzero" and a.i != 0 for a in n.attribute)
+                out_sh: List[Optional[int]] = []
+                for idx, d_raw in enumerate(sh_arr.tolist()):
+                    d = _to_exact_int(d_raw)
+                    if d is None:
+                        out_sh.append(None)
+                    elif d > 0:
+                        out_sh.append(d)
+                    elif d == 0:
+                        if allowzero:
+                            out_sh.append(0)
+                        elif in_sh is not None and idx < len(in_sh):
+                            out_sh.append(in_sh[idx])
+                        else:
+                            out_sh.append(None)
+                    else:
+                        out_sh.append(None)
+                inferred = out_sh
+        elif n.op_type == "Transpose" and len(n.input) >= 1:
+            in_sh = _resolve_static_shape(n.input[0], init_map, prod_map, shape_map, seen)
+            if in_sh is not None:
+                perm = None
+                for a in n.attribute:
+                    if a.name == "perm":
+                        perm = list(a.ints)
+                        break
+                if perm is None:
+                    perm = list(reversed(range(len(in_sh))))
+                if len(perm) == len(in_sh) and all(0 <= p < len(in_sh) for p in perm):
+                    inferred = [in_sh[p] for p in perm]
+        return _merge_shapes(known, inferred)
+    finally:
+        seen.discard(tensor_name)
+
+
+def _resolve_const_array(
+    tensor_name: str,
+    init_map: Dict[str, "onnx.TensorProto"],
+    prod_map: Dict[str, "onnx.NodeProto"],
+    shape_map: Dict[str, List[Optional[int]]],
+    seen: set,
+) -> Optional["np.ndarray"]:
+    """Resolve a compile-time constant tensor/scalar feeding an attention Sqrt node."""
+    import numpy as np
+    from onnx import numpy_helper
+
+    if not tensor_name or tensor_name in seen:
+        return None
+    if tensor_name in init_map:
+        return np.asarray(numpy_helper.to_array(init_map[tensor_name]))
+    if tensor_name not in prod_map:
+        return None
+    seen.add(tensor_name)
+    try:
+        n = prod_map[tensor_name]
+        if n.op_type == "Constant":
+            for a in n.attribute:
+                if a.name == "value":
+                    return np.asarray(numpy_helper.to_array(a.t))
+                if a.name == "value_float":
+                    return np.array(a.f, dtype=np.float32)
+                if a.name == "value_int":
+                    return np.array(a.i, dtype=np.int64)
+                if a.name == "value_floats":
+                    return np.array(list(a.floats), dtype=np.float32)
+                if a.name == "value_ints":
+                    return np.array(list(a.ints), dtype=np.int64)
+            return None
+        if n.op_type == "Cast" and len(n.input) == 1:
+            arr = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            if arr is None:
+                return None
+            to_dtype = None
+            for a in n.attribute:
+                if a.name == "to":
+                    to_dtype = int(a.i)
+            from onnx import TensorProto
+
+            if to_dtype in (TensorProto.FLOAT, TensorProto.DOUBLE, TensorProto.FLOAT16):
+                f_arr = _to_numeric_float_array(arr)
+                return f_arr if f_arr is not None else arr
+            return arr
+        if n.op_type == "Unsqueeze" and len(n.input) in (1, 2):
+            arr = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            if arr is None or arr.size != 1:
+                return None
+            axes_list: Optional[List[int]] = None
+            if len(n.input) == 2:
+                if n.attribute:
+                    return None
+                ax_arr = _resolve_const_array(n.input[1], init_map, prod_map, shape_map, seen)
+                if ax_arr is None or ax_arr.ndim != 1 or ax_arr.size == 0:
+                    return None
+                parsed_ax: List[int] = []
+                for a_raw in ax_arr.tolist():
+                    ai = _to_exact_int(a_raw)
+                    if ai is None:
+                        return None
+                    parsed_ax.append(ai)
+                axes_list = parsed_ax
+            else:
+                for a in n.attribute:
+                    if a.name == "axes":
+                        axes_list = [int(v) for v in a.ints]
+                    else:
+                        return None
+            if not axes_list:
+                return None
+            out_rank = arr.ndim + len(axes_list)
+            norm_axes: List[int] = []
+            for ax in axes_list:
+                na = ax + out_rank if ax < 0 else ax
+                if not (0 <= na < out_rank) or na in norm_axes:
+                    return None
+                norm_axes.append(na)
+            return np.expand_dims(arr, axis=tuple(sorted(norm_axes)))
+        if n.op_type == "Squeeze" and len(n.input) in (1, 2):
+            arr = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            return arr if arr is not None and arr.size == 1 else None
+        if n.op_type == "Concat" and len(n.input) >= 1:
+            axis: Optional[int] = None
+            for a in n.attribute:
+                if a.name == "axis":
+                    axis = int(a.i)
+                else:
+                    return None
+            if axis not in (0, -1):
+                return None
+            elems: List[object] = []
+            for inp in n.input:
+                part = _resolve_const_array(inp, init_map, prod_map, shape_map, seen)
+                if part is None or part.ndim != 1:
+                    return None
+                elems.extend(part.tolist())
+            return np.array(elems, dtype=object)
+        if n.op_type == "Div" and len(n.input) == 2:
+            if n.attribute:
+                return None
+            a_arr = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            b_arr = _resolve_const_array(n.input[1], init_map, prod_map, shape_map, seen)
+            if a_arr is None or b_arr is None:
+                return None
+            a_i = _to_exact_int_object_array(a_arr)
+            b_i = _to_exact_int_object_array(b_arr)
+            if a_i is not None and b_i is not None:
+                try:
+                    ba, bb = np.broadcast_arrays(a_i, b_i)
+                except ValueError:
+                    return None
+                int64_min = -(1 << 63)
+                int64_max = (1 << 63) - 1
+                quots: List[int] = []
+                for av, bv in zip(ba.reshape(-1).tolist(), bb.reshape(-1).tolist()):
+                    if bv == 0 or (av % bv) != 0:
+                        return None
+                    q = av // bv
+                    if q < int64_min or q > int64_max:
+                        return None
+                    quots.append(q)
+                return np.array(quots, dtype=np.int64).reshape(ba.shape)
+            a_f = _to_numeric_float_array(a_arr)
+            b_f = _to_numeric_float_array(b_arr)
+            if a_f is None or b_f is None:
+                return None
+            if np.any(b_f == 0.0):
+                return None
+            try:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+                    res = np.divide(a_f, b_f)
+            except ValueError:
+                return None
+            if not np.all(np.isfinite(res)):
+                return None
+            return res
+        if n.op_type == "Sqrt" and len(n.input) == 1:
+            if n.attribute:
+                return None
+            a_arr = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            if a_arr is None:
+                return None
+            a_f = _to_numeric_float_array(a_arr)
+            if a_f is None or np.any(a_f <= 0.0):
+                return None
+            res = np.sqrt(a_f)
+            if not np.all(np.isfinite(res)):
+                return None
+            return res
+        if n.op_type == "Shape" and len(n.input) == 1:
+            sh = _resolve_static_shape(n.input[0], init_map, prod_map, shape_map, seen)
+            if sh is None:
+                return None
+            rank = len(sh)
+            start = 0
+            end = rank
+            for a in n.attribute:
+                if a.name == "start":
+                    start = int(a.i)
+                elif a.name == "end":
+                    end = int(a.i)
+                else:
+                    return None
+            if start < 0:
+                start += rank
+            if end < 0:
+                end += rank
+            start = max(0, min(rank, start))
+            end = max(0, min(rank, end))
+            sh = sh[start:end] if start < end else []
+            return np.array(sh, dtype=object)
+        if n.op_type == "Gather" and len(n.input) == 2:
+            axis = 0
+            for a in n.attribute:
+                if a.name == "axis":
+                    axis = int(a.i)
+                else:
+                    return None
+            if axis not in (0, -1):
+                return None
+            idx = _resolve_const_array(n.input[1], init_map, prod_map, shape_map, seen)
+            if idx is None or idx.size != 1:
+                return None
+            i_val = _to_exact_int(idx.reshape(-1)[0])
+            if i_val is None:
+                return None
+            data = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            if data is None:
+                # Shape(x) always outputs a 1D tensor, so Gather(Shape(x), scalar_idx) is
+                # always a 0D dynamic scalar placeholder even when x's static shape is unknown.
+                src_node = prod_map.get(n.input[0])
+                if src_node is not None and src_node.op_type == "Shape" and idx.ndim == 0:
+                    return np.array(None, dtype=object)
+                return None
+            if data.ndim != 1:
+                return None
+            if i_val < 0:
+                i_val += len(data)
+            if not (0 <= i_val < len(data)):
+                return None
+            elem = data[i_val]
+            if idx.ndim == 0:
+                return np.array(elem, dtype=object)
+            return np.array([elem], dtype=object)
+        if n.op_type == "Slice" and len(n.input) >= 3:
+            if n.attribute:
+                return None
+            data = _resolve_const_array(n.input[0], init_map, prod_map, shape_map, seen)
+            starts = _resolve_const_array(n.input[1], init_map, prod_map, shape_map, seen)
+            ends = _resolve_const_array(n.input[2], init_map, prod_map, shape_map, seen)
+            if data is None or starts is None or ends is None or data.ndim != 1:
+                return None
+            if starts.size != 1 or ends.size != 1:
+                return None
+            s_val = _to_exact_int(starts.reshape(-1)[0])
+            e_val = _to_exact_int(ends.reshape(-1)[0])
+            if s_val is None or e_val is None:
+                return None
+            if len(n.input) >= 4 and n.input[3]:
+                axes = _resolve_const_array(n.input[3], init_map, prod_map, shape_map, seen)
+                if axes is None or axes.size != 1:
+                    return None
+                ax_val = _to_exact_int(axes.reshape(-1)[0])
+                if ax_val not in (0, -1):
+                    return None
+            step_val = 1
+            if len(n.input) >= 5 and n.input[4]:
+                steps = _resolve_const_array(n.input[4], init_map, prod_map, shape_map, seen)
+                if steps is None or steps.size != 1:
+                    return None
+                step_val = _to_exact_int(steps.reshape(-1)[0])
+                if step_val is None or step_val == 0:
+                    return None
+            sliced = data[s_val:e_val:step_val]
+            if any(x is None for x in sliced.reshape(-1)):
+                return None
+            return np.array(sliced.tolist())
+        return None
+    finally:
+        seen.discard(tensor_name)
+
+
+def _resolve_albert_sqrt_scalar(
+    node: "onnx.NodeProto",
+    init_map: Dict[str, "onnx.TensorProto"],
+    prod_map: Dict[str, "onnx.NodeProto"],
+    shape_map: Dict[str, List[Optional[int]]],
+) -> float:
+    """Resolve and validate the positive finite scalar input to an ALBERT attention Sqrt node."""
+    import numpy as np
+
+    if len(node.input) != 1 or len(node.output) != 1:
+        raise ValueError(
+            f"Unexpected ALBERT Sqrt node '{node.name}': expected 1 input and 1 output, "
+            f"got {len(node.input)} and {len(node.output)}"
+        )
+    arr = _resolve_const_array(node.input[0], init_map, prod_map, shape_map, set())
+    if arr is None:
+        raise ValueError(
+            f"Cannot statically resolve constant input '{node.input[0]}' for ALBERT Sqrt node '{node.name}'"
+        )
+    if arr.size != 1:
+        raise ValueError(
+            f"Expected scalar constant for ALBERT Sqrt node '{node.name}', got shape {arr.shape}"
+        )
+    raw_val = arr.reshape(-1)[0]
+    if raw_val is None:
+        raise ValueError(
+            f"Dynamic/unknown dimension feeding ALBERT Sqrt node '{node.name}'"
+        )
+    if isinstance(raw_val, (bool, np.bool_)):
+        raise ValueError(
+            f"Boolean constant {raw_val!r} feeding ALBERT Sqrt node '{node.name}'"
+        )
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Non-numeric constant {raw_val!r} feeding ALBERT Sqrt node '{node.name}'"
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(
+            f"Expected positive finite scalar feeding ALBERT Sqrt node '{node.name}', got {val!r}"
+        )
+    return val
+
+
 def extract_chain_fp16(
     m_full: "onnx.ModelProto",
     init_map: Dict[str, "onnx.TensorProto"],
@@ -578,13 +1007,23 @@ def extract_chain_fp16(
 
     raw_nodes = _collect(stop)
 
-    # Fold constant Shape->Slice->Cast(64)->Sqrt(8.0) attention scale in ALBERT (d_h = 64).
+    # Fold constant Shape->Slice->Cast(d_h)->Sqrt(sqrt(d_h)) attention scale in ALBERT.
     folded_fp16: Dict[str, np.ndarray] = {}
     if spec.get("fold_albert_sqrt"):
+        shape_map: Dict[str, List[Optional[int]]] = {}
+        for vi in list(m_full.graph.input) + list(m_full.graph.output) + list(m_full.graph.value_info):
+            if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+                shape_map[vi.name] = [
+                    int(d.dim_value) if d.HasField("dim_value") and d.dim_value > 0 else None
+                    for d in vi.type.tensor_type.shape.dim
+                ]
+        for nm, sh in list(in_specs) + list(out_specs):
+            shape_map[nm] = [int(d) for d in sh]
         for n in raw_nodes:
             if n.op_type == "Sqrt" and "/attention" in n.name and "/Sqrt" in n.name:
+                val = _resolve_albert_sqrt_scalar(n, init_map, prod_map, shape_map)
                 folded_fp16[n.output[0]] = canonicalize_fp16(
-                    np.array([8.0], dtype=np.float32), n.output[0]
+                    np.array([math.sqrt(val)], dtype=np.float32), n.output[0]
                 )
         if folded_fp16:
             raw_nodes = _collect(stop | set(folded_fp16.keys()))
