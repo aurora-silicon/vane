@@ -1,7 +1,6 @@
 module
 
 public import Vane.Proofs.Elf.Llm.StepRules
-import Vane.Proofs.Elf.Core.LeafMem
 import all Vane.Proofs.Elf.Llm.StepRules
 
 /-!

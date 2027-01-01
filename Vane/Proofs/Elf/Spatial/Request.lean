@@ -33,6 +33,7 @@ open Vane.Spec.VaneMachine
 open Vane.Elf
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.StepRules
+open Vane.Proofs.Elf.Core.CodeTree
 open Vane.Proofs.Elf.Core.OnnxFramingComb
 open Vane.Proofs.Elf.Core.OnnxRequestComb
 open Vane.Proofs.Elf.ServerLoadLoop
@@ -48,12 +49,9 @@ open Vane.Proofs.Elf.SpatialServerExec
 
 private theorem spReqDispatchFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
     ReqDispatchFetches m 78 97 198 0x20c#64 0x1b8#64 :=
-  { fetchTag := fun k hk => by match k with | 0|1|2 => exact hc.fetch_eq (by decide) rfl | _+3 => omega
-    fetchSlot := fun k hk => by match k with | 0|1|2|3|4|5|6 => exact hc.fetch_eq (by decide) rfl | _+7 => omega
-    resp20 := fun k hk => by
-      match k with
-      | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23 => exact hc.fetch_eq (by decide) rfl
-      | _ + 24 => omega
+  { fetchTag := fetch_table_of_check hc.fetch rfl
+    fetchSlot := fetch_table_of_check hc.fetch rfl
+    resp20 := fetch_table_of_check hc.fetch rfl
     hBadTag := by unfold pcAt; decide
     hBadSlot := by unfold pcAt; decide }
 

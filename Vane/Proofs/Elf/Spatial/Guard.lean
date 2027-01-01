@@ -33,6 +33,7 @@ open Vane.Proofs.Elf.StepRules
 open Vane.Proofs.Elf.Layout
 open Vane.Proofs.Elf.Plan
 open Vane.Proofs.Elf.GuardBridge
+open Vane.Proofs.Elf.Core.CodeTree
 open Vane.Proofs.Elf.Core.OnnxFramingComb
 open Vane.Proofs.Elf.Core.LeafMem
 open Vane.Proofs.Elf.ServerStepComb
@@ -47,11 +48,7 @@ open Vane.Proofs.Elf.SpatialServerInv
 
 private theorem spFp16GuardFetches {m : Arm64.Memory} (hc : SpCodeLoaded m) :
     Fp16GuardFetches m 104 205 207 0x16c#64 0x13c#64 0x130#64 :=
-  { fetch := fun k hk => by
-      match k with
-      | 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30 =>
-        exact hc.fetch_eq (by decide) rfl
-      | _ + 31 => omega
+  { fetch := fetch_table_of_check hc.fetch rfl
     hErrNan := by unfold pcAt; decide
     hErrNeEq := by unfold pcAt; decide
     hErrNeHi := by unfold pcAt; decide }

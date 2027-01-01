@@ -1,7 +1,6 @@
 module
 
 public import Vane.Proofs.Elf.Spatial.Inv
-public import Vane.Proofs.Elf.Core.LeafMem
 import Vane.Proofs.Elf.Core.IoComb
 import all Vane.Proofs.Elf.Spatial.Decode
 
