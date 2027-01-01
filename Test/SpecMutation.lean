@@ -1,8 +1,8 @@
 module
 
-public import Test.Harness
-public import Vane.Spec.FrozenE2E
-public import Vane.Spec.LlmServer
+public import Test.SpecMutation.Onnx
+public import Test.SpecMutation.ConcNonVacuity
+public import Test.SpecMutation.LlmNonVacuity
 
 @[expose] public section
 
@@ -12,14 +12,18 @@ public import Vane.Spec.LlmServer
 Kernel-checked specification audit suite (0 `sorry`, `[propext, Classical.choice, Quot.sound]`
 only, 0 `Vane.Proofs.*` imports):
 - **Part 1 (Non-Vacuity Witnesses)**: `nonvac_tinyReluGraph_eval`, `nonvac_concTrace_single_ne`,
-  `nonvac_compileOnnxBytes_e2e_sound`, `nonvac_tinyLlmModelSpec_valid`, and
-  `nonvac_llmServer_prefill_and_decode_execs` (`expectedExecs = 1 > 0` for direct `.prefillChunk`
-  and `.decodeBatch`, closing the `.freeSlot` `expectedExecs = 0` gap).
-- **Part 2 (Mutant-Compiler Refutations — 8 Bug Classes, 11 Theorems)**:
+  `nonvac_compileOnnxBytes_e2e_sound`, `nonvac_tinyLlmModelSpec_valid`,
+  `nonvac_llmServer_prefill_and_decode_execs`, plus upgraded multi-task wait-bit `ConcTrace`
+  witnesses (`Test.SpecMutation.ConcNonVacuity`) and full `flags = 0` `LlmServer` decode with
+  proved `LlmModelChunksTotal` (`Test.SpecMutation.LlmNonVacuity`).
+- **Part 2 (Server Mutant-Compiler Refutations — 8 Bug Classes, 11 Theorems)**:
   empty ELF (`mutant1`), 4 KiB `p_align` (`mutant2`), `deviceFault` exit-0 (`mutant3`),
   dropped FP16 NaN guard (`mutant4`), corrupted response & overlapping SHM (`mutant5a`, `mutant5b`),
   broken EOF & truncated-frame shutdown (`mutant6a`, `mutant6b`), LLM `BatchNonInterference` leak
   (`mutant7a`), 4 KiB LLM weights bundle (`mutant7b`), and LLM `deviceFault` exit-0 (`mutant7c`).
+- **Part 3 (ONNX E2E Historical-Bug Mutant Refutations — 6 Bug Classes, 7 Theorems)**:
+  see `Test.SpecMutation.Onnx` (`S_compileOnnxBytes_e2e_sound_eq`, `c8eb63a`, `3d47557`,
+  `e690a74`, `c7f1b29`, `1993c1d`, `a730d52`, `7eb70ec`).
 -/
 
 namespace SpecMutationTests
@@ -27,6 +31,7 @@ namespace SpecMutationTests
 open Vane.TaskStream Vane.Float16 Vane.Pe Vane.Verify Vane.UnifiedChain
 open Vane.Frontend.Onnx Vane.Frontend.Lower Vane.Spec Vane.Spec.Machine
 open Vane.Spec.ConcurrentMachine Vane.Spec.Drivers.AneH17 Vane.Spec.VaneMachine
+open SpecMutationOnnxTests SpecMutationConcNonVacuityTests SpecMutationLlmNonVacuityTests
 
 -- 1. Minimal Static AArch64 ELF64 Harness & Small-Step Execution Engine
 def ehdr0 : List (BitVec 8) := [0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
@@ -582,19 +587,139 @@ theorem mutant7c_llm_device_fault_refuted : ¬ S_compileLlmToServerElf_e2e_sound
   let wt : ExternalWeightsState := { fd := 4#64, size := srv.bundleBytes.size, bytes := byteArrayToBytes srv.bundleBytes, mappedBase := none, mappedLen := 0 }
   exact refute_clause2_exit0 (srvInit := { shm := some shm, weights := some wt, deviceFault := some 19#64 }) ⟨⟨shm, rfl, rfl, rfl, rfl, rfl, rfl, rfl, List.length_replicate⟩, ⟨wt, rfl, rfl, rfl, rfl, rfl, rfl⟩⟩ rfl hClause2
 
+def runChainSeqTraces (chain : VerifiedUnifiedChain) : Except String (Array (List MicroOp)) := do
+  let mut traces : Array (List MicroOp) := #[]
+  for idx in [:unifiedChainStepCount chain] do
+    let some (hwx, info) := unifiedChainStepHwx? chain idx | throw s!"missing step {idx} HWX"
+    let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
+    traces := traces.push (seqTrace fps.size)
+  pure traces
+
+def strHasSubstr (haystack needle : String) : Bool :=
+  (haystack.splitOn needle).length > 1
+
 -- 4. Runtime Confirmation Suite (Wired into `Test/Main.lean`)
 def runSpecMutationTests (parallel : Bool) : IO (Array TestResult) := runTasks parallel #[
   fun () => checkOk "spec-mutation: compileOnnxBytes + evalOnnxBytes + concurrent non-vacuity" (do
     let rawOnnx := pbWrapModel 17 (pbGraph "tiny_relu" #[pbVITyped "x" #[1, 1, 2, 1] onnxFloat16] #[pbVITyped "y" #[1, 1, 2, 1] onnxFloat16] #[] #[pbNode "Relu" "r0" #["x"] #["y"] #[]])
     let chain ← compileOnnxBytes rawOnnx { target := .h17 }; let evalOuts ← evalOnnxBytes rawOnnx { target := .h17 } #[tinyReluInSurf]
-    let some (hwx, info) := unifiedChainStepHwx? chain 0 | throw "missing step 0 HWX"
-    let (_, fps) ← verifyHwxTasksWithFootprints hwx info true
-    let concOuts ← runUnifiedChainConcurrentOnnx chain #[tinyReluInSurf] #[seqTrace fps.size]
+    let traces ← runChainSeqTraces chain
+    let concOuts ← runUnifiedChainConcurrentOnnx chain #[tinyReluInSurf] traces
     if concOuts != evalOuts then throw "runUnifiedChainConcurrentOnnx disagreed with evalOnnxBytes"),
-  fun () => checkOk "spec-mutation: 5 non-vacuity witnesses + 11 mutant refutations kernel-checked" (
+  fun () => checkOk "spec-mutation: ONNX mutant 1 (c8eb63a) Swish alpha=2.0 parse+reject vs alpha=1.0" (do
+    let m ← parseOnnx swishAlpha2OnnxBytes
+    if m != swishAlpha2Model then throw "swishAlpha2OnnxBytes did not decode to swishAlpha2Model"
+    match compileOnnxBytes swishAlpha2OnnxBytes { target := .h17 } with
+    | .ok _ => throw "compileOnnxBytes unexpectedly accepted Swish(alpha=2.0)"
+    | .error e =>
+      if !strHasSubstr e "Swish unsupported alpha" then
+        throw s!"compileOnnxBytes Swish(alpha=2.0) failed with unexpected error: {e}"
+    match evalOnnxBytes swishAlpha2OnnxBytes { target := .h17 } #[surf121Pos] with
+    | .ok _ => throw "evalOnnxBytes unexpectedly accepted Swish(alpha=2.0)"
+    | .error e =>
+      if !strHasSubstr e "Swish unsupported alpha" then
+        throw s!"evalOnnxBytes Swish(alpha=2.0) failed with unexpected error: {e}"
+    let swish1 := pbWrapModel 24 (pbGraph "swish_alpha1" #[pbVITyped "x" #[1, 1, 2, 1] onnxFloat16]
+      #[pbVITyped "y" #[1, 1, 2, 1] onnxFloat16] #[] #[pbNode "Swish" "s0" #["x"] #["y"] #[pbAttrFloat "alpha" 1.0]])
+    let ch1 ← compileOnnxBytes swish1 { target := .h17 }
+    let tr1 ← runChainSeqTraces ch1
+    let c1 ← runUnifiedChainConcurrentOnnx ch1 #[surf121Pos] tr1
+    let e1 ← evalOnnxBytes swish1 { target := .h17 } #[surf121Pos]
+    if c1 != e1 then throw "Swish(alpha=1.0) concurrent output disagreed with evalOnnxBytes"),
+  fun () => checkOk "spec-mutation: ONNX mutant 2 (3d47557) multi-attr Constant parse+reject" (do
+    let m ← parseOnnx multiAttrConstOnnxBytes
+    if m != multiAttrConstModel then throw "multiAttrConstOnnxBytes did not decode to multiAttrConstModel"
+    match compileOnnxBytes multiAttrConstOnnxBytes { target := .h17 } with
+    | .ok _ => throw "compileOnnxBytes unexpectedly accepted multi-attr Constant"
+    | .error e =>
+      if !strHasSubstr e "Constant expects exactly 1 attribute" then
+        throw s!"compileOnnxBytes multi-attr Constant failed with unexpected error: {e}"
+    match evalOnnxBytes multiAttrConstOnnxBytes { target := .h17 } #[surf121Pos] with
+    | .ok _ => throw "evalOnnxBytes unexpectedly accepted multi-attr Constant"
+    | .error e =>
+      if !strHasSubstr e "Constant expects exactly 1 attribute" then
+        throw s!"evalOnnxBytes multi-attr Constant failed with unexpected error: {e}"),
+  fun () => checkOk "spec-mutation: ONNX mutant 3 (e690a74) Transpose 2x2 vs identity elision" (do
+    let m ← parseOnnx transpose2x2OnnxBytes
+    if m != transpose2x2Model then throw "transpose2x2OnnxBytes did not decode to transpose2x2Model"
+    let chain ← compileOnnxBytes transpose2x2OnnxBytes { target := .h17 }
+    let tr ← runChainSeqTraces chain
+    let outs ← runUnifiedChainConcurrentOnnx chain #[transpose2x2InSurf] tr
+    if outs != #[transpose2x2OutSurf] then throw "compiled Transpose(2x2) disagreed with transpose2x2OutSurf"
+    let relu2x2 := pbWrapModel 17 (pbGraph "relu_2x2" #[pbVITyped "x" #[1, 1, 2, 2] onnxFloat16]
+      #[pbVITyped "y" #[1, 1, 2, 2] onnxFloat16] #[] #[pbNode "Relu" "r0" #["x"] #["y"] #[]])
+    let idChain ← compileOnnxBytes relu2x2 { target := .h17 }
+    let idTr ← runChainSeqTraces idChain
+    let idOuts ← runUnifiedChainConcurrentOnnx idChain #[transpose2x2InSurf] idTr
+    if idOuts != #[transpose2x2InSurf] then throw "identity witness Relu(2x2) did not preserve positive input"
+    if idOuts == outs then throw "Transpose(2x2) output unexpectedly matched identity"),
+  fun () => checkOk "spec-mutation: ONNX mutant 4 (c7f1b29) Resize(nearest) 0x7bff/0x0001 bit-exact" (do
+    let m ← parseOnnx resizeNearest2xOnnxBytes
+    if m != resizeNearest2xModel then throw "resizeNearest2xOnnxBytes did not decode to resizeNearest2xModel"
+    let chain ← compileOnnxBytes resizeNearest2xOnnxBytes { target := .h17 }
+    let tr ← runChainSeqTraces chain
+    let outs ← runUnifiedChainConcurrentOnnx chain #[resizeExtremeInSurf] tr
+    if outs != #[resizeExtremeOutSurf] then throw "compiled Resize(nearest) drifted on 0x7bff / 0x0001"
+    if outs == #[resizeDriftOutSurf] then throw "compiled Resize(nearest) exhibited Q15.16 drift"),
+  fun () => checkOk "spec-mutation: ONNX mutants 5 & 6 (1993c1d / a730d52 / 7eb70ec) hazards & ocg" (do
+    if !vIntervalsOverlap 0 64 0 64 then throw "vIntervalsOverlap 0 64 0 64 expected true"
+    match verifyProgramHazards neNeDepKind2Fps with
+    | .ok _ => throw "verifyProgramHazards unexpectedly accepted NE->NE depKind=2 RAW race"
+    | .error e =>
+      if !strHasSubstr e "S5 DRAM hazard [srcReadNE]" then
+        throw s!"verifyProgramHazards neNeDepKind2Fps failed with unexpected error: {e}"
+    verifyProgramHazards neNeDepKind1Fps
+    verifyProgramHazards neToPeWaitFps
+    verifyProgramHazards neToNeWaitFps
+    if vLatestEngBefore neToPeWaitFps .pe 1 != none then throw "vLatestEngBefore neToPeWaitFps .pe 1 expected none"
+    match verifyNePoolTaskMulti 1 false false minimalH17HwxInfo badNePoolOcg3Task with
+    | .ok _ => throw "verifyNePoolTaskMulti unexpectedly accepted ocg=3"
+    | .error e =>
+      if !strHasSubstr e "neTile ocg=3 != expected 0" then
+        throw s!"verifyNePoolTaskMulti badNePoolOcg3Task failed with unexpected error: {e}"
+    match verifyConvTaskMulti 1 false false minimalH17HwxInfo badNeConvOcg5Task with
+    | .ok _ => throw "verifyConvTaskMulti unexpectedly accepted ocg=5"
+    | .error e =>
+      if !strHasSubstr e "ocg=5 exceeds maximum 4" then
+        throw s!"verifyConvTaskMulti badNeConvOcg5Task failed with unexpected error: {e}"
+    match verifyConvTaskMulti 1 false false minimalH17HwxInfo ctrlNeConvOcg0Task with
+    | .ok _ => pure ()
+    | .error e =>
+      if strHasSubstr e "ocg=" || strHasSubstr e "src1Cfg" || strHasSubstr e "resCfg" ||
+         strHasSubstr e "neCfg" || strHasSubstr e "neOp" || strHasSubstr e "BAR slot" then
+        throw s!"ctrlNeConvOcg0Task failed before clearing ocg guard: {e}"),
+  fun () => checkOk "spec-mutation: LLM flags=0 decode non-vacuity chunks parse + compile" (do
+    let mPre ← parseOnnx llmPrefillOnnxBytes
+    if mPre != llmPrefillModel then throw "llmPrefillOnnxBytes mismatch"
+    let mDec ← parseOnnx llmDecodeOnnxBytes
+    if mDec != llmDecodeModel then throw "llmDecodeOnnxBytes mismatch"
+    let mFn ← parseOnnx llmFinalNormOnnxBytes
+    if mFn != llmFinalNormModel then throw "llmFinalNormOnnxBytes mismatch"
+    let mLm ← parseOnnx llmLmHeadOnnxBytes
+    if mLm != llmLmHeadModel then throw "llmLmHeadOnnxBytes mismatch"
+    let _ ← compileOnnxBytes llmPrefillOnnxBytes { target := .h17 }
+    let _ ← compileOnnxBytes llmDecodeOnnxBytes { target := .h17 }
+    let _ ← compileOnnxBytes llmFinalNormOnnxBytes { target := .h17 }
+    let _ ← compileOnnxBytes llmLmHeadOnnxBytes { target := .h17 }
+    pure ()),
+  fun () => checkOk "spec-mutation: 9 non-vacuity witnesses + 18 mutant refutations kernel-checked" (
     let _ : True := by
-      have _ := @nonvac_tinyReluGraph_eval; have _ := @nonvac_concTrace_single_ne; have _ := @nonvac_compileOnnxBytes_e2e_sound; have _ := @nonvac_tinyLlmModelSpec_valid; have _ := @nonvac_llmServer_prefill_and_decode_execs
-      have _ := @mutant1_empty_elf_refuted; have _ := @mutant2_4k_align_elf_refuted; have _ := @mutant3_device_fault_exit0_refuted; have _ := @mutant4_dropped_fp16_nan_guard_refuted; have _ := @mutant5a_corrupted_response_refuted; have _ := @mutant5b_overlapping_shm_layout_refuted
-      have _ := @mutant6a_broken_eof_exit_refuted; have _ := @mutant6b_broken_trunc_exit_refuted; have _ := @mutant7a_llm_batch_noninterference_leak_refuted; have _ := @mutant7b_llm_bundle_align_refuted; have _ := @mutant7c_llm_device_fault_refuted; trivial
+      have _ := @nonvac_tinyReluGraph_eval; have _ := @nonvac_concTrace_single_ne
+      have _ := @nonvac_compileOnnxBytes_e2e_sound; have _ := @nonvac_tinyLlmModelSpec_valid
+      have _ := @nonvac_llmServer_prefill_and_decode_execs
+      have _ := @nonvac_concTrace_ne_to_pe_waitNe5; have _ := @nonvac_concTrace_two_task_waitNe5
+      have _ := @nonvac_fullTinyLlmSpec_valid_and_total; have _ := @nonvac_llmServer_decode_flags0_full_topk
+      have _ := @mutant1_empty_elf_refuted; have _ := @mutant2_4k_align_elf_refuted
+      have _ := @mutant3_device_fault_exit0_refuted; have _ := @mutant4_dropped_fp16_nan_guard_refuted
+      have _ := @mutant5a_corrupted_response_refuted; have _ := @mutant5b_overlapping_shm_layout_refuted
+      have _ := @mutant6a_broken_eof_exit_refuted; have _ := @mutant6b_broken_trunc_exit_refuted
+      have _ := @mutant7a_llm_batch_noninterference_leak_refuted; have _ := @mutant7b_llm_bundle_align_refuted
+      have _ := @mutant7c_llm_device_fault_refuted
+      have _ := @S_compileOnnxBytes_e2e_sound_eq
+      have _ := @onnxMutant1_swish_alpha2_refuted; have _ := @onnxMutant2_multi_attr_constant_refuted
+      have _ := @onnxMutant3_elide_transpose_refuted; have _ := @onnxMutant4_resize_nearest_drift_refuted
+      have _ := @onnxMutant5_dropped_ne_src1dma_barrier_refuted
+      have _ := @onnxMutant6a_nePool_ocg3_refuted; have _ := @onnxMutant6b_neConv_ocg5_refuted
+      trivial
     pure ()) ]
 end SpecMutationTests
